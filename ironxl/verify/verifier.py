@@ -52,6 +52,7 @@ STRUCTURAL = ("plan_integrity", "integrity", "package_parity", "feature_parity",
 SEMANTIC = ("planned_values", "generated_formulas", "link_semantics", "source_reconciliation",
             "historical_provenance", "invariants")
 NUMERICAL = ("calculation", "calc_selfcheck", "new_errors")
+_VIS = re.compile(r"\b(?:_xlfn\.)?(SUBTOTAL|AGGREGATE)\s*\(", re.I)
 
 
 def _now() -> str:
@@ -468,7 +469,7 @@ def verify(output_path: str | Path, plan: Plan, bundle: Bundle, *, run_id: str |
 
     # 11. numerical: independent engines ----------------------------------------------------------------
     incomplete_cells = set(_incomplete(out_model, g_out, plan))
-    indep = _numerical(rep, out_path, out_model, ref_model, fmap, backends, incomplete_cells)
+    indep = _numerical(rep, out_path, out_model, ref_model, fmap, backends, incomplete_cells, g_out)
 
     # 12. invariants ---------------------------------------------------------------------------------
     ev = Evaluator(out_model)
@@ -548,7 +549,7 @@ def _finish(rep: Report, plan: Plan, incomplete: set) -> Report:
     return rep
 
 
-def _numerical(rep, out_path, out_model, ref_model, fmap, backends, incomplete) -> dict:
+def _numerical(rep, out_path, out_model, ref_model, fmap, backends, incomplete, graph) -> dict:
     formula_cells = {(s, r, c): ci for s, r, c, ci in out_model.formula_cells()}
     # built-in oracle: self-consistency only (it is the writer's own engine)
     ev = Evaluator(out_model)
@@ -568,6 +569,15 @@ def _numerical(rep, out_path, out_model, ref_model, fmap, backends, incomplete) 
     chosen = B.available() if backends is None else [b for b in backends if b in ("formulas", "libreoffice")]
     results = [B.run(b, out_path, names) for b in chosen]
     good = [res for res in results if res.available and not res.failed]
+    # the formulas package ignores row visibility: its SUBTOTAL/AGGREGATE results (and everything computed
+    # from them) are not evidence on a workbook with hidden rows
+    if any((d or {}).get("hidden") for sd in out_model.sheets for d in sd.row_dims.values()):
+        blind = {k for k, ci in formula_cells.items() if _VIS.search(ci.formula or "")}
+        blind |= graph.downstream(blind)
+        for res in good:
+            if res.name == "formulas":
+                for k in blind:
+                    res.values.pop(k, None)
     bad_engine = [f"{res.name}: {res.failed}" for res in results if res.failed]
     mismatch, uncovered, new_err = [], set(), []
     agreed: dict = {}

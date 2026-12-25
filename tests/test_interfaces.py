@@ -1,6 +1,7 @@
 """CLI exit codes, MCP server protocol, and the local UI API."""
 import json
 import threading
+import urllib.parse
 import urllib.request
 
 import generator as G
@@ -91,8 +92,25 @@ def test_ui_server_learn_plan_recreate(tmp_path, reference, data2026):
         j = post("/api/plan", {"blueprint": "reference.ixl", "data": ["tb_2026_full.csv", "monthly_2026.csv"],
                                "period": "2026"})
         assert j["status"] == "review"
-        j = post("/api/recreate", {"plan": "plan.json", "allow_partial": True})
-        assert j["report"]["status"] == "review_required"
+        plan1, job1 = j["plan"], j["job"]
+        j2 = post("/api/plan", {"blueprint": "reference.ixl", "data": ["tb_2026_full.csv", "monthly_2026.csv"],
+                                "period": "2026"})
+        assert j2["job"] != job1 and j2["plan"] != plan1                # per-job isolation
+        # without allow_partial a plan needing review is refused outright: nothing is written
+        j = post("/api/recreate", {"plan": plan1})
+        assert j["error"]["error"] == "review_required" and "output" not in j
+        j = post("/api/recreate", {"plan": plan1, "allow_partial": True})
+        assert j["published"] is True and j["report"]["status"] == "review_required"
+        first = j["output"]
+        j = post("/api/recreate", {"plan": plan1, "allow_partial": True})
+        assert j["output"] != first                                     # never overwrites an earlier result
+        assert urllib.request.urlopen(base + "/api/download?name=" + first).read()[:2] == b"PK"
+        # uploads never clobber: same name, different bytes -> new name
+        assert post("/api/upload?name=tb_2026_full.csv", b"other", raw=True)["name"] == "tb_2026_full-2.csv"
+        assert server._ws_path(f"jobs/{job1}/.ironxl-quarantine/x.xlsx")      # quarantined copies inspectable
+        for bad in ("../x", "jobs/../../x", "jobs/job-zz/plan.json", "/etc/passwd", f"jobs/{job1}/a/b"):
+            with pytest.raises(urllib.error.HTTPError):
+                urllib.request.urlopen(base + "/api/download?name=" + urllib.parse.quote(bad))
         req = urllib.request.Request(base + "/", headers={"Host": "evil.example"})
         with pytest.raises(urllib.error.HTTPError):
             urllib.request.urlopen(req)

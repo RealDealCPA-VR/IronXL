@@ -408,6 +408,8 @@ class Report:
     def human(self) -> str:
         icon = {"verified": "VERIFIED", "review_required": "REVIEW REQUIRED", "failed": "FAILED"}[self.status]
         lines = [f"IronXL verification: {icon}", f"  output: {self.output_path}"]
+        if self.statuses:
+            lines.append("  " + " | ".join(f"{k} {v}" for k, v in self.statuses.items()))
         s = self.summary
         if s:
             lines.append("  mapped {mapped} | inserted {inserted} | missing {missing} | quarantined {quarantined} | "

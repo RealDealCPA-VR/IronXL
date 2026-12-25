@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.5.0 — 2026-12-25
+
+Safety release: closes the review of 0.4.0 (false verification, silent data loss, wrong-period carryforward,
+unsafe mappings, destructive structural edits). Behaviour changes are deliberate and fail closed.
+
+- **Independent verification, three statuses.** `structural`, `semantic` and `numerical` are reported separately;
+  a run is `verified` only if all three are. Numerical certification now requires an engine the writer does not use
+  (the `formulas` package, bundled; LibreOffice headless, optional and exercised in CI); the built-in engine is a
+  self-check only. Exact formula comparison through an independent translator (whitespace and literals preserved),
+  generated formulas derived independently, mirror links checked against the record they must point to, styles
+  checked against the *planned* exemplar, positional objects (names, tables, charts, validations, formats, merges,
+  notes) compared exactly, unauthorised deletions, new Excel errors. Mutation suite of 16 seeded corruptions.
+- **Plan integrity and promotion.** Sealed plans (content hash, strict schema), re-derivation before execution,
+  workspace containment of the paths inside a plan, verification in a staging file and atomic promotion; failed
+  output quarantined. `recreate` always verifies (`--verify` is implied).
+- **Period-indexed comparatives.** A comparative column is rolled by the period delta and filled only with data for
+  the period on its label: from the reference column of that period or a `history` dataset; otherwise
+  `historical_unavailable` and blank. Value provenance is recorded and verified.
+- **Non-destructive structure.** 2-D column blocks split side-by-side tables; row insert/delete is preflighted
+  against an occupancy map (foreign cells, merges, tables); every deleted cell is listed and authorised.
+- **Safe mapping.** Globally optimal assignment with "unassigned" option, unit/currency/scale/period/type
+  compatibility, competing candidates → review (rivals now come from raw scores: a higher threshold can no longer
+  hide them), composite identities for repeated keys, duplicate targets never filled, no remaining-column fallback.
+  Thresholds calibrated on a 400-case synthetic corpus and confirmed on 400 held-out cases: 0 wrong bindings
+  (the 0.4.0 defaults made 24/400).
+- **Field-level reconciliation.** Column dispositions and value accounting, unconsumed columns, malformed records
+  and incomplete aggregates surface as review; the verifier re-reads every source independently and reconciles
+  each value to the cell it landed in.
+- **Formula engine.** SUBTOTAL hidden/filtered/nested semantics fixed; XLOOKUP/XMATCH (exact), COUNTIFS,
+  AVERAGEIF(S), MAXIFS/MINIFS, HLOOKUP, IFS, SWITCH, IS*, DATE/YEAR/MONTH/DAY/EDATE/EOMONTH, PMT/PV/FV/NPV, PRODUCT,
+  MEDIAN, SQRT, POWER, LN, EXP, LOG10, SIGN, MID, SUBSTITUTE, EXACT. Unparseable syntax is unverifiable, never a crash.
+- **Sanitised export** (`ironxl export`), **batch execution** (`ironxl batch`), **per-job UI isolation**,
+  `--history` / `--workspace` / `--backend` options, MCP `history` and workspace confinement of plan internals.
+- New dependency: `formulas==1.3.4` (see `docs/security.md`).
+
 ## 0.4.0 — 2026-12-25
 
 First public release of the IronXL engine.

@@ -33,7 +33,9 @@ TOOLS = {
         "description": "Dry-run: map new data files onto a blueprint and write an edit plan (no workbook is written).",
         "inputSchema": {"type": "object", "required": ["blueprint", "data", "out"], "properties": {
             "blueprint": {"type": "string"}, "data": {"type": "array", "items": {"type": "string"}},
-            "period": {"type": "string"}, "out": {"type": "string"}}}},
+            "period": {"type": "string"}, "out": {"type": "string"},
+            "history": {"type": "object", "description": "earlier-period data: {\"2025\": [\"tb_2025.csv\"]}",
+                        "additionalProperties": {"type": "array", "items": {"type": "string"}}}}}},
     "ironxl_recreate": {
         "description": "Apply an approved plan to a fresh copy of the reference and verify the result.",
         "inputSchema": {"type": "object", "required": ["plan", "out"], "properties": {
@@ -75,16 +77,21 @@ def call_tool(name: str, args: dict) -> dict:
             return api.explain_cell(_p(args["blueprint"]), args["cell"])
         return api.inspect(_p(args["blueprint"]))
     if name == "ironxl_plan":
+        hist = {str(y): [_p(f) for f in (fs if isinstance(fs, list) else [fs])]
+                for y, fs in (args.get("history") or {}).items()}
         p = api.plan(_p(args["blueprint"]), [_p(d) for d in args["data"]], period=args.get("period"),
-                     out=_p(args["out"]))
+                     out=_p(args["out"]), history=hist or None)
         return {"plan_id": p.plan_id, "status": p.status, "operations": len(p.operations),
                 "exceptions": to_jsonable(p.exceptions), "plan": args["out"]}
     if name == "ironxl_recreate":
-        res = api.recreate(_p(args["plan"]), _p(args["out"]), allow_partial=bool(args.get("allow_partial")))
-        rep = api.verify(res)
-        return {"run_id": res.run_id, "output": args["out"], "status": rep.status, "report": to_jsonable(rep)}
+        # the workspace also confines the paths *inside* the plan (blueprint, inputs)
+        res = api.recreate(_p(args["plan"]), _p(args["out"]), allow_partial=bool(args.get("allow_partial")),
+                           workspace=_ws())
+        rep = res.report
+        return {"run_id": res.run_id, "output": args["out"], "status": rep.status, "statuses": rep.statuses,
+                "report": to_jsonable(rep)}
     if name == "ironxl_verify":
-        rep = api.verify(_p(args["output"]), plan=_p(args["plan"]))
+        rep = api.verify(_p(args["output"]), plan=_p(args["plan"]), workspace=_ws())
         return to_jsonable(rep)
     if name == "ironxl_diff":
         return api.diff(_p(args["a"]), _p(args["b"]))

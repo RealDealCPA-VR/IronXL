@@ -6,6 +6,10 @@ drops accounts. Prints a markdown table; numbers are measurements on the machine
 not claims.
 
     python benchmarks/bench.py --rows 1000 5000 20000
+    python benchmarks/bench.py --cells 1000000        # ~5 workbook cells per account
+
+``recreate`` includes the full independent verification (recreate never publishes unverified output);
+the ``verify`` column is a second, standalone verification of the published file.
 """
 from __future__ import annotations
 
@@ -79,24 +83,29 @@ def bench(n: int, tmp: Path) -> dict:
     rep = ironxl.verify(res)
     t["verify"] = time.perf_counter() - s
     t["cells"] = len(b.blueprint.cells)
+    t["workbook_cells"] = 5 * n + 6
     t["status"] = rep.status
+    t["engines"] = ",".join(e["name"] for e in rep.calc.get("engines", []) if not e.get("failed")) or "none"
     return t
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--rows", type=int, nargs="+", default=[1000, 5000])
+    ap.add_argument("--cells", type=int, nargs="+", help="target workbook cell counts (overrides --rows)")
     args = ap.parse_args()
+    if args.cells:
+        args.rows = [max(1, c // 5) for c in args.cells]
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
         print(f"machine: {platform.processor() or platform.machine()} | cpus {os.cpu_count()} | "
               f"python {platform.python_version()} | {platform.system()}")
-        print("| accounts | relevant cells | learn s | plan s | recreate s | verify s | status |")
-        print("|---:|---:|---:|---:|---:|---:|---|")
+        print("| accounts | workbook cells | learn s | plan s | recreate+verify s | re-verify s | status | engine |")
+        print("|---:|---:|---:|---:|---:|---:|---|---|")
         for n in args.rows:
             t = bench(n, tmp)
-            print(f"| {n:,} | {t['cells']:,} | {t['learn']:.2f} | {t['plan']:.2f} | {t['recreate']:.2f} | "
-                  f"{t['verify']:.2f} | {t['status']} |", flush=True)
+            print(f"| {n:,} | {t['workbook_cells']:,} | {t['learn']:.2f} | {t['plan']:.2f} | {t['recreate']:.2f} | "
+                  f"{t['verify']:.2f} | {t['status']} | {t['engines']} |", flush=True)
 
 
 if __name__ == "__main__":

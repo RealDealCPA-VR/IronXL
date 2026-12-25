@@ -785,16 +785,26 @@ class PatchedSource:
         self._index: dict[str, dict[tuple[int, int], etree._Element]] = {}
         self._bounds: dict[str, tuple[int, int]] = {}
         wb = p.tree(p.wb_part)
+        pr = wb.find(q("workbookPr"))
+        self.date1904 = pr is not None and pr.get("date1904") in ("1", "true")
         by_index = {str(s["index"]): s["name"] for s in p.sheets.values()}
         self._names = {}
         dns = wb.find(q("definedNames"))
         for dn in (dns if dns is not None else []):
             scope = by_index.get(dn.get("localSheetId")) if dn.get("localSheetId") is not None else None
             self._names[(dn.get("name", "").lower(), scope)] = dn.text or ""
+        self._hidden: dict[str, set[int]] = {}
+        self._filtered: set[str] = set()
         for sheet in p.worksheet_names():
             idx = {}
             mr = mc = 0
-            for row in p._sheet_data(p.sheet_root(sheet)).findall(q("row")):
+            root = p.sheet_root(sheet)
+            if root.find(q("autoFilter")) is not None or root.find(q("tableParts")) is not None:
+                self._filtered.add(sheet)     # conservative: a table may carry an autofilter
+            hid = self._hidden.setdefault(sheet, set())
+            for row in p._sheet_data(root).findall(q("row")):
+                if row.get("hidden") in ("1", "true"):
+                    hid.add(int(row.get("r")))
                 for cel in row.findall(q("c")):
                     r, c = split_cell(cel.get("r"))
                     idx[(r, c)] = cel
@@ -843,6 +853,12 @@ class PatchedSource:
 
     def sheet_names(self):
         return list(self._index)
+
+    def row_hidden(self, sheet, row) -> bool:
+        return row in self._hidden.get(sheet, ())
+
+    def has_filter(self, sheet) -> bool:
+        return sheet in self._filtered
 
     def defined_name(self, name, sheet):
         return self._names.get((name.lower(), sheet)) or self._names.get((name.lower(), None))

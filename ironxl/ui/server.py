@@ -6,6 +6,7 @@ import json
 import re
 import tempfile
 import threading
+import uuid
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -14,6 +15,7 @@ from urllib.parse import parse_qs, urlparse
 from .. import errors as E
 from ..ir.schema import to_jsonable
 from ..runtime import api
+from ..writer.recreate import ReviewRequiredError
 
 HTML = Path(__file__).with_name("index.html")
 MAX_UPLOAD = 128 * 1024 * 1024
@@ -31,10 +33,36 @@ def _safe_name(name: str) -> str:
 
 
 def _ws_path(p: str) -> Path:
-    full = (_State.workspace / Path(p).name).resolve()
-    if full.parent != _State.workspace.resolve():
+    """Resolve a workspace-relative path (``name`` or ``jobs/<id>/name``); anything else is refused."""
+    parts = Path(p).parts
+    if not parts or any(x in ("..", "") or x != _safe_name(x) for x in parts) or Path(p).is_absolute():
+        raise E.InvalidInputError("path outside workspace")
+    in_job = len(parts) >= 3 and parts[0] == "jobs" and _JOB.fullmatch(parts[1]) and \
+        (len(parts) == 3 or (len(parts) == 4 and parts[2] == ".ironxl-quarantine"))
+    if len(parts) > 1 and not in_job:
+        raise E.InvalidInputError("path outside workspace")
+    root = _State.workspace.resolve()
+    full = (root / Path(*parts)).resolve()
+    if root not in full.parents:
         raise E.InvalidInputError("path outside workspace")
     return full
+
+
+_JOB = re.compile(r"job-[0-9a-f]{12}")
+_LOCK = threading.Lock()
+
+
+def _unique(directory: Path, name: str) -> Path:
+    """First free name: never overwrite a file a user or an earlier job owns."""
+    stem, suf = Path(name).stem, Path(name).suffix
+    cand, n = directory / name, 2
+    while cand.exists():
+        cand, n = directory / f"{stem}-{n}{suf}", n + 1
+    return cand
+
+
+def _rel(p: Path) -> str:
+    return p.resolve().relative_to(_State.workspace.resolve()).as_posix()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -100,8 +128,13 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if u.path == "/api/upload":
                 name = _safe_name(parse_qs(u.query).get("name", ["upload.bin"])[0])
-                (_State.workspace / name).write_bytes(body)
-                return self._send(200, {"name": name})
+                with _LOCK:
+                    dst = _State.workspace / name
+                    if dst.exists() and dst.read_bytes() == body:
+                        return self._send(200, {"name": name})          # identical re-upload
+                    dst = _unique(_State.workspace, name)
+                    dst.write_bytes(body)
+                return self._send(200, {"name": dst.name})
             req = json.loads(body or b"{}")
             return self._send(200, self._api(u.path, req))
         except E.IronXLError as exc:
@@ -111,24 +144,48 @@ class Handler(BaseHTTPRequestHandler):
 
     def _api(self, path: str, req: dict):
         W = _ws_path
+        ws = _State.workspace
         if path == "/api/learn":
-            out = W(Path(req["reference"]).stem + ".ixl")
+            with _LOCK:
+                out = _unique(ws, Path(req["reference"]).stem + ".ixl")
+                out.touch()
             b = api.learn(W(req["reference"]), out=out, policy=req.get("policy", "strict"))
             return {"blueprint": out.name, "inspect": api.inspect(b)}
         if path == "/api/plan":
-            out = W("plan.json")
+            job = "job-" + uuid.uuid4().hex[:12]          # every plan is its own job directory
+            jd = ws / "jobs" / job
+            jd.mkdir(parents=True)
+            out = jd / "plan.json"
             p = api.plan(W(req["blueprint"]), [W(d) for d in req["data"]], period=req.get("period") or None, out=out)
-            return {"plan": out.name, "status": p.status, "plan_id": p.plan_id, "ledger": to_jsonable(p.ledger),
-                    "operations": p.operations, "exceptions": to_jsonable(p.exceptions), "incomplete": p.incomplete}
+            return {"job": job, "plan": _rel(out), "status": p.status, "plan_id": p.plan_id,
+                    "ledger": to_jsonable(p.ledger), "operations": p.operations,
+                    "exceptions": to_jsonable(p.exceptions), "incomplete": p.incomplete}
         if path == "/api/amend":
             b = api.amend(W(req["blueprint"]), req["rules"])
             return {"blueprint": req["blueprint"], "version": b.blueprint.version, "inspect": api.inspect(b)}
         if path == "/api/recreate":
-            out = W(req.get("out") or "recreated.xlsx")
-            res = api.recreate(W(req["plan"]), out, allow_partial=bool(req.get("allow_partial")), overwrite=True)
-            rep = api.verify(res, report_out=W(out.name + ".report.json"))
-            return {"output": out.name, "report_file": out.name + ".report.json", "report": to_jsonable(rep),
-                    "human": rep.human()}
+            plan_path = W(req["plan"])
+            jd = plan_path.parent
+            if jd.parent.name != "jobs":
+                raise E.InvalidInputError("plans are executed inside their own job directory")
+            with _LOCK:
+                out = _unique(jd, "recreated.xlsx")
+                report = jd / (out.name + ".report.json")
+            try:
+                res = api.recreate(plan_path, out, allow_partial=bool(req.get("allow_partial")),
+                                   overwrite=False, workspace=ws, report_out=report)
+                rep, published, output = res.report, True, out
+            except (E.VerificationError, ReviewRequiredError) as exc:
+                if "report" not in (exc.details or {}):
+                    raise                               # refused before anything was written
+                # not published: the quarantined file is offered for inspection only, never as a result
+                rep = exc.details["report"]
+                output = Path(exc.details["quarantine"])
+                report = output.parent / (output.stem + ".report.json")
+                return {"job": jd.name, "published": False, "output": _rel(output), "report_file": _rel(report),
+                        "report": rep, "human": exc.message if hasattr(exc, "message") else str(exc)}
+            return {"job": jd.name, "published": published, "output": _rel(output), "report_file": _rel(report),
+                    "report": to_jsonable(rep), "human": rep.human()}
         raise E.InvalidInputError(f"unknown endpoint {path}")
 
 

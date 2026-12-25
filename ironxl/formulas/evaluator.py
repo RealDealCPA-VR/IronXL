@@ -225,7 +225,10 @@ class Evaluator:
         return v
 
     def evaluate(self, formula: str, sheet: str):
-        node = P.parse(formula)
+        try:
+            node = P.parse(formula)
+        except P.ParseError as exc:     # syntax outside the parser (LAMBDA calls, etc.): never guessed
+            raise Unverifiable(f"formula syntax not supported: {exc}") from exc
         return self._eval(node, sheet)
 
     # -- internals ---------------------------------------------------------------------------
@@ -615,7 +618,10 @@ _FUNCS: dict[str, Callable] = {
     "INDEX": _f_index, "MATCH": _f_match, "VLOOKUP": _f_vlookup,
 }
 
-SUPPORTED_FUNCTIONS = sorted(set(_FUNCS) | {"IF", "IFERROR", "IFNA"})
+from . import functions_ext as _ext  # noqa: E402  (registers the extended library)
+
+_ext.install()
+SUPPORTED_FUNCTIONS = sorted({k for k in _FUNCS if not k.startswith("_XLFN.")} | {"IF", "IFERROR", "IFNA"})
 
 
 def values_equal(a, b, *, abs_tol: float = 1e-6, rel_tol: float = 1e-9) -> bool:

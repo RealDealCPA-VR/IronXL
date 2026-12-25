@@ -147,3 +147,27 @@ def test_assignment_is_optimal(n, m, data):
             continue
         best = max(best, sum(scores[i][j] for i, j in enumerate(perm) if j is not None))
     assert total == pytest.approx(best)
+
+
+@pytest.mark.parametrize("auto_accept", [0.8, 0.9, 0.99])
+def test_exact_header_with_a_competing_synonym_is_ambiguous_at_any_threshold(tmp_path, amended, monkeypatch,
+                                                                              auto_accept):
+    """Regression: rivals were drawn from threshold-filtered scores, so raising auto_accept hid them."""
+    from ironxl.mapping import matcher
+    monkeypatch.setattr(matcher, "calibration", lambda: {"auto_accept": auto_accept, "margin": 0.2,
+                                                         "table_margin": 0.15})
+    hdr, rows = _tb_rows()
+    p = _plan(amended, tmp_path, ["balance", "account_name", "category", "amount"], [r + [r[0]] for r in rows])
+    assert "balance" not in _tb_binding(p).field_map
+    assert any(e.kind == "ambiguous_binding" and "balance" in e.id for e in p.exceptions)
+
+
+def test_shipped_calibration_is_measured_and_safe():
+    import json
+    from pathlib import Path
+    from ironxl.mapping import matcher
+    cal = json.loads(Path(matcher.__file__).with_name("calibration.json").read_text())
+    assert cal["source"].startswith("benchmarks/calibrate.py")
+    assert cal["calibration_split"]["wrong"] == 0 and cal["held_out"]["wrong"] == 0
+    assert cal["held_out"]["cases"] >= 200
+    assert matcher.calibration()["auto_accept"] == cal["auto_accept"]

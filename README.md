@@ -38,9 +38,9 @@ Generic AI spreadsheet tools *generate* a new workbook. IronXL does the opposite
 | Starting point | A prompt | **Your approved reference workbook** |
 | Output | A plausible new file | **Your file, surgically patched** (untouched parts byte-identical) |
 | New/missing accounts | Guessed | **Explicit policy** per region; missing data is never silently zero or carried forward |
-| Formulas | Rewritten as text | **Parsed, translated with Excel semantics, re-checked by an independent oracle** |
+| Formulas | Rewritten as text | **Parsed, translated with Excel semantics, recomputed by an independent engine** |
 | Charts, CF, validation, names, comments | Often lost | **Inventoried and remapped**, or the edit is blocked |
-| "Done" means | It opened | **`VERIFIED`**: reconciled to the cent, graph clean, styles preserved, evidence attached |
+| "Done" means | It opened | **`VERIFIED`**: structurally, semantically *and* numerically, by checks that share no code with the writer. Evidence attached |
 | Network / model | Required | **Neither.** Offline, deterministic, replayable |
 
 <img src="docs/assets/divider.svg" width="100%" alt="">
@@ -61,8 +61,10 @@ flowchart LR
     P -->|review| Q{{exception queue}}
     Q -->|rules| C
     P -->|ready| W[Recreate<br/>copy-on-write OOXML patch]
-    W --> V[Verify<br/>independent re-read<br/>parity · reconciliation · oracle]
-    V --> O[(workbook + report.json<br/>exit 0 / 2 / 4)]
+    W --> S[(staging file)]
+    S --> V[Verify<br/>structural · semantic · numerical<br/>independent reader · translator · engine]
+    V -->|verified| O[(workbook + report.json<br/>exit 0)]
+    V -->|review / failed| X[(quarantine<br/>exit 2 / 4)]
 ```
 
 1. **Learn** inventories every package part and feature, builds a sparse cell model, parses every formula, and infers
@@ -74,7 +76,10 @@ flowchart LR
    *proposed*), applies policies for new, absent, null and duplicate records, and emits an immutable, replayable list of operations.
 4. **Recreate** patches the original OOXML: inserts and deletes rows bottom-up, remaps every formula, defined name,
    merged range, CF/DV range, table, chart series and drawing anchor, and writes values as typed numbers or inline strings.
-5. **Verify** re-reads the output with a *different* reader and certifies the run only when every check passes.
+5. **Verify** runs on a staging copy *before* anything is published. It re-reads the output with a different
+   reader, re-derives every expectation with its own formula translator, re-reads the source files itself and
+   recomputes every formula with an independent engine. Only a run that is verified structurally, semantically and
+   numerically is renamed into place. Anything else is quarantined with its evidence.
 
 <p align="center">
   <img src="docs/assets/transform.svg" width="100%" alt="Reference 2025 transformed into recreated 2026 through the blueprint">
@@ -87,7 +92,7 @@ flowchart LR
 ```bash
 git clone https://github.com/RealDealCPA-VR/IronXL.git
 cd IronXL
-pip install -e ".[dev]"          # Python 3.10+; deps: openpyxl (pinned), lxml
+pip install -e ".[dev]"          # Python 3.10+; deps: openpyxl, lxml, formulas (independent calc engine)
 python examples/annual_report/run_example.py
 ```
 
@@ -96,7 +101,9 @@ ironxl learn    reference.xlsx --out report.ixl
 ironxl inspect  report.ixl --cell "TB!C5"           # why is this cell an input?
 ironxl amend    report.ixl --rules rules.json        # approved corrections → blueprint v2
 ironxl plan     report.ixl --data tb_2026_full.csv monthly_2026.csv --period 2026 --out plan.json
-ironxl recreate plan.json --out recreated_2026.xlsx --verify
+ironxl recreate plan.json --out recreated_2026.xlsx     # verified before it is published
+ironxl export   report.ixl --out template.ixl            # data-free template (leak-scanned)
+ironxl batch    close-2026.json                          # many clients: isolated, resumable, routed
 ```
 
 ```python
@@ -105,9 +112,10 @@ import ironxl
 bp     = ironxl.learn("reference.xlsx", out="report.ixl")
 ironxl.amend("report.ixl", "rules.json")             # approved aliases / policies
 plan   = ironxl.plan("report.ixl", data=["tb_2026_full.csv", "monthly_2026.csv"], period="2026")
-result = ironxl.recreate(plan, output="recreated_2026.xlsx")
-report = ironxl.verify(result)
+result = ironxl.recreate(plan, output="recreated_2026.xlsx")   # raises if verification fails
+report = result.report
 assert report.status == "verified"
+print(report.statuses)   # {'structural': 'verified', 'semantic': 'verified', 'numerical': 'verified'}
 ```
 
 <p align="center">
@@ -129,7 +137,7 @@ carries an explicit zero, and has 9 months instead of 12.
 
 ```text
 $ ironxl learn reference.xlsx --out report.ixl
-blueprint bp-34e9d91e0d8d71da v1  (reference.xlsx)
+blueprint bp-23478da4df8a4a04 v1  (reference.xlsx)
   sheets 4 | relevant cells 136 | formulas 34 | regions 5 | period 2025
   - tb-amounts-in-usd-4-86b4d24f: records on TB rows 4-11 (8 records, confidence 0.99)
   - income-statement-revenue-6-02b5e00f: mirror on Income Statement rows 6-7 (2 records, confidence 0.99)
@@ -137,6 +145,7 @@ blueprint bp-34e9d91e0d8d71da v1  (reference.xlsx)
   - income-statement-operating-expenses-16-e05fca0e: mirror on Income Statement rows 16-20 (5 records, confidence 0.99)
   - monthly-monthly-metrics-4-accad814: records on Monthly rows 4-15 (12 records, confidence 0.99)
   * charts x1: editable
+  * comments x1: editable
   * conditional_formats x1: editable
   * data_validations x1: editable
   * defined_names x3: editable
@@ -150,16 +159,16 @@ blueprint bp-34e9d91e0d8d71da v1  (reference.xlsx)
 
 ```text
 $ ironxl amend report.ixl --rules rules.json   # approve: alias Office Rent→Rent, TB expansion, drop absent months, roll comparatives
-blueprint bp-34e9d91e0d8d71da -> v2 (report.ixl)
+blueprint bp-23478da4df8a4a04 -> v2 (report.ixl)
 
 $ ironxl plan report.ixl --data tb_2026.csv monthly_2026.csv --period 2026 --out plan.json
-plan plan-7879cf987efceba7  status: REVIEW
+plan plan-21563b9a3a68f893  status: REVIEW
   records: mapped 16, new 1
   operations: delete_rows 1, insert_rows 2, link_formula 1, set_value 43
   [review] incomplete_output: 6 dependent output(s) are incomplete because inputs are missing
   [review] missing_input: 'Insurance' (TB) is absent from the new data: marked unknown, old value not reused
   [info] inserted: new record 'Software' inserted into TB at row 12
-  [info] no_comparative: no prior-period comparative for new line 'Software' (prior-period column); left blank
+  [info] no_comparative: no FY2025 comparative for new line 'Software' in reference column FY2025 (FY2025); left blank
 ```
 
 `ironxl recreate plan.json --allow-partial` writes a draft that is marked incomplete. It can never be certified.
@@ -170,23 +179,32 @@ plan plan-7879cf987efceba7  status: REVIEW
 
 ```text
 $ ironxl plan report.ixl --data tb_2026_full.csv monthly_2026.csv --period 2026 --out plan.json
-plan plan-0790a2163a8866f2  status: READY
+plan plan-dcb445b043851034  status: READY
 
-$ ironxl recreate plan.json --out recreated_2026.xlsx --verify
+$ ironxl recreate plan.json --out recreated_2026.xlsx
 IronXL verification: VERIFIED
+  structural verified | semantic verified | numerical verified
   mapped 17 | inserted 1 | missing 0 | quarantined 0 | conflicts 0
   formulas changed 10 | rows inserted 2 | rows removed 3
-  calculation: verified via ironxl-builtin/1.0 (32 evaluated, 0 unverifiable)
+  calculation: verified via formulas (32 evaluated, 0 unverifiable)
+  [ok  ] Plan sealed and bound to this blueprint: seal dcb445b043851034 verified
   [ok  ] Package integrity: 19 parts readable; relationships resolve
   [ok  ] Package parity (no silent feature loss): 13 parts byte-identical, 6 edited
   [ok  ] Feature inventory parity: 16 feature instances preserved
-  [ok  ] Untouched cells identical; only planned deltas: 124 reference cells traced through the row map; 44 planned edits
-  [ok  ] Planned values written exactly (decimal): 44 planned cells checked
-  [ok  ] Styles/layout preserved; new rows inherit exemplar style
-  [ok  ] Every source record accounted for; totals reconcile exactly: region totals reconcile to the cent
-  [ok  ] Formula/reference graph consistent: no new #REF!, cycles or dangling names; 10 reference formulas remapped
-  [ok  ] Calculation equivalence (independent oracle): 32 formulas evaluated, 0 mismatches, 0 unverifiable
-  [ok  ] Business invariants / controls: 2 invariants; 0 broken
+  [ok  ] Only explicitly authorised cells deleted: 12 data-bearing cells removed, all authorised by approved rules
+  [ok  ] Untouched cells identical; only planned deltas: 124 reference cells traced through the row map (independent translator); 44 planned edits
+  [ok  ] Planned values written exactly (decimal): 43 planned cells checked
+  [ok  ] Generated formulas exactly as derived independently: 1 generated formulas checked
+  [ok  ] Every statement line links to its own record: 9 mirror links checked
+  [ok  ] Styles preserved; new rows match their planned exemplar: 0 style differences in existing cells, 0 on new rows
+  [ok  ] Names, tables, charts, validation, formats, merges, notes point exactly where expected: 9 positional objects compared
+  [ok  ] Independent source-to-output reconciliation: 18 source records re-read independently; 27 values landed exactly
+  [ok  ] Comparative columns hold data for the period they are labelled with: 8 comparative values checked
+  [ok  ] Formula/reference graph consistent: 32 formulas; no new #REF!, cycles or dangling names; 10 reference formulas remapped
+  [ok  ] Cached results consistent with the built-in engine (self-check): 32 formulas; 0 inconsistent
+  [ok  ] Calculation equivalence (independent engine): 32 formulas recomputed by formulas; 0 mismatches
+  [ok  ] No new Excel errors: 0 formulas newly evaluate to an error
+  [ok  ] Business invariants / controls: 2 invariants; 0 broken (confirmed), 0 need review
 ```
 </details>
 
@@ -200,19 +218,25 @@ hidden control cells recalculated to `0`. The reference file's hash is unchanged
 
 ## ✦ What "verified" means
 
-A run is `verified` only when **every** check passes. Anything uncertain is `review_required`, and anything wrong is `failed`.
+A run is `verified` only when it is verified on **all three** axes, by checks that share no code with the writer.
+Anything not independently established is `review_required`; anything contradicted is `failed`. Failed output is
+never published: it is quarantined next to its evidence.
 
-| Check | Catches |
-|---|---|
-| Package integrity and parity | unreadable parts, broken relationships, **any part silently dropped** |
-| Feature inventory parity | lost charts, names, CF, DV, comments, drawings, tables |
-| Cell parity through the row map | any edit that the plan did not authorise |
-| Planned values (exact `Decimal`) | float drift, wrong cell, formula injection (`=…` text stays text) |
-| Style parity | lost formats in protected cells; new rows that don't match their exemplar |
-| Source reconciliation | dropped, duplicated or invented records; totals off by a cent |
-| Formula graph | new `#REF!`, cycles, dangling names, wrong reference translation |
-| Calculation oracle | cached values that don't match an independent evaluation (unsupported functions → *unverifiable*, never "verified") |
-| Invariants | broken controls such as "TB nets to zero" or "check cell = 0" |
+| Axis | Check | Catches |
+|---|---|---|
+| structural | Plan integrity | a modified, malformed, forged or out-of-workspace plan |
+| structural | Package integrity and parity | unreadable parts, broken relationships, **any part silently dropped** |
+| structural | Authorised deletions | any deleted cell that no approved rule listed, or a record the source still contains |
+| structural | Cell parity (independent translator) | any unplanned edit; formulas compared **exactly**, whitespace and literals included |
+| structural | Positional objects | names, tables, chart series, validations, conditional formats, merges, notes pointing one row off |
+| structural | Styles | lost formats; new rows that don't match their *planned* exemplar |
+| semantic | Planned values (exact `Decimal`) | float drift, wrong cell, formula injection (`=…` text stays text) |
+| semantic | Generated formulas and links | a new line whose formula, or link target record, isn't the one it must be |
+| semantic | Source reconciliation (independent re-read) | dropped, duplicated, invented or stale values; unused source columns |
+| semantic | Period provenance | FY2025 data under an FY2026 label |
+| numerical | Independent engine (`formulas`, LibreOffice) | cached results that don't recompute; new Excel errors. No engine → never `verified` |
+
+Every check is proven by a seeded mutation in `tests/test_verifier_mutations.py`.
 
 Exit codes: **0** verified · **2** review · **3** unsupported or unsafe · **4** verification failure · **5** I/O or invalid input.
 
@@ -228,7 +252,8 @@ Exit codes: **0** verified · **2** review · **3** unsupported or unsafe · **4
 | New record | inserted only where expansion is **authorised**, otherwise quarantined | dropped |
 | Renamed record | exact or approved alias auto-maps; fuzzy match is **proposed** | auto-accepted on similarity alone |
 | Duplicate key | conflict (or `sum` if the policy says so) | last-one-wins |
-| Prior-period column | roll forward / retain / clear by approved policy, otherwise review | guessed |
+| Prior-period column | rolled by the period delta and filled **only with data for the labelled period** (reference column of that year, or a `history` dataset); otherwise review and blank | another year's data under the label |
+| Ambiguous column | two plausible source columns for one field → review | the "best" one silently chosen |
 
 <img src="docs/assets/divider.svg" width="100%" alt="">
 
@@ -236,10 +261,11 @@ Exit codes: **0** verified · **2** review · **3** unsupported or unsafe · **4
 
 | | |
 |---|---|
-| **Python** | `ironxl.learn · inspect · explain_cell · plan · recreate · verify · diff · amend · rollback` |
-| **CLI** | `ironxl learn · inspect · plan · recreate · verify · diff · amend · rollback · capabilities · ui · mcp` |
-| **MCP** | `ironxl mcp`: JSON-RPC over stdio, tools `ironxl_learn/inspect/plan/recreate/verify/diff/amend`, paths confined to `IRONXL_WORKSPACE` |
-| **UI** | `ironxl ui`: local **Learn → Recreate → Results** app on `127.0.0.1` with an exception queue and evidence download |
+| **Python** | `ironxl.learn · inspect · explain_cell · plan · recreate · verify · diff · amend · rollback`, `export_sanitized`, `run_batch` |
+| **CLI** | `ironxl learn · inspect · plan · recreate · verify · diff · amend · rollback · export · batch · capabilities · ui · mcp` |
+| **MCP** | `ironxl mcp`: JSON-RPC over stdio, tools `ironxl_learn/inspect/plan/recreate/verify/diff/amend`, every path (including those inside a plan) confined to `IRONXL_WORKSPACE` |
+| **UI** | `ironxl ui`: local **Learn → Recreate → Results** app on `127.0.0.1`, one isolated job directory per plan, nothing overwritten |
+| **Batch** | `ironxl batch manifest.json`: worker processes, idempotent resume from an fsync'd journal, routing to `verified/ review/ rejected/`, optional all-or-nothing |
 
 ```json
 { "mcpServers": { "ironxl": { "command": "ironxl", "args": ["mcp"], "env": { "IRONXL_WORKSPACE": "/path/to/close" } } } }
@@ -258,6 +284,9 @@ Full reference: [docs/api.md](docs/api.md) · IR: [docs/blueprint-schema.md](doc
 - **No formula injection.** Source text is written as inline strings.
 - **Protection is respected.** Writes to locked cells are blocked, and signed workbooks need explicit consent.
 - **The reference is never mutated.** Outputs are written atomically, with inputs re-hashed immediately before writing.
+- **Plans are sealed.** A plan is hashed, schema-checked and re-derived before it runs; a tampered or forged plan is refused.
+- **Nothing unverified is published.** Verification runs on a staging file; failures go to quarantine.
+- **Shareable templates without client data.** `ironxl export` scrubs and re-learns, then a leak scan refuses the export if any original value survives.
 
 Details: [docs/security.md](docs/security.md)
 
@@ -291,17 +320,18 @@ sanitised blueprint export · optional consented semantic assist.
 ironxl/
   adapters/   guarded package access · data sources
   inventory/  parts · features · capability matrix · cell model
-  formulas/   tokenizer · parser · references · translation · graph · oracle
+  formulas/   tokenizer · parser · references · translation · graph · built-in engine (~70 functions)
   infer/      regions · roles · periods · invariants · compiler
-  ir/         blueprint / plan / report schemas · .ixl bundle
-  mapping/    normalisation · binding · record matching
-  planner/    operations · policies · preconditions
+  ir/         blueprint / plan / report schemas · .ixl bundle · plan sealing
+  mapping/    normalisation · optimal binding · record matching · calibration.json
+  planner/    operations · policies · occupancy/collision analysis
   writer/     OOXML patcher · recreate
-  verify/     independent verifier · diff
-  runtime/    API · CLI · MCP · trace
+  verify/     verifier · independent translator (shadow) · source re-reader · reconciliation ·
+              positional objects · calculation backends (formulas, LibreOffice) · diff
+  runtime/    API · CLI · MCP · batch · sanitised export · trace
   ui/         local three-screen app
 tests/        fixtures (synthetic generator with ground truth) · unit · e2e · security · property
-benchmarks/   synthetic scale benchmark
+benchmarks/   scale benchmark · mapping calibration corpus
 examples/     annual_report: the acceptance scenario
 docs/         architecture · schema · security · API · capability matrix · quality gates
 ```

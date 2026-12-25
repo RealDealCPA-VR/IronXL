@@ -60,6 +60,7 @@ class SheetData:
     max_row: int = 0
     max_col: int = 0
     is_chartsheet: bool = False
+    autofilter: bool = False      # sheet or table autofilter present (hidden rows may be filtered rows)
 
 
 class WorkbookModel:
@@ -103,6 +104,14 @@ class WorkbookModel:
     def used_bounds(self, sheet: str) -> tuple[int, int]:
         sd = self.by_name.get(sheet)
         return (sd.max_row, sd.max_col) if sd else (0, 0)
+
+    def row_hidden(self, sheet: str, row: int) -> bool:
+        sd = self.by_name.get(sheet)
+        return bool(sd and (sd.row_dims.get(row) or {}).get("hidden"))
+
+    def has_filter(self, sheet: str) -> bool:
+        sd = self.by_name.get(sheet)
+        return bool(sd and sd.autofilter)
 
     # helpers ----------------------------------------------------------------------------------
     def get(self, sheet: str, row: int, col: int) -> CellInfo | None:
@@ -239,6 +248,10 @@ def load_model(pkg: SafePackage) -> WorkbookModel:
                                                "formula": list(rule.formula or [])})
         for t in ws.tables.values():
             sd.tables.append({"name": t.name, "ref": t.ref})
+            if getattr(t, "autoFilter", None) is not None:
+                sd.autofilter = True
+        if getattr(ws.auto_filter, "ref", None):
+            sd.autofilter = True
         sheets.append(sd)
     names: dict[tuple[str, str | None], str] = {}
     for n, dn in wb.defined_names.items():

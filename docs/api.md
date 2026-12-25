@@ -11,7 +11,8 @@ bundle = ironxl.learn("reference.xlsx", out="report.ixl", examples=["fy2024.xlsx
 ironxl.inspect("report.ixl")                    # regions, roles, capabilities, evidence, exceptions
 ironxl.explain_cell("report.ixl", "TB!C5")      # role, confidence, reason, provenance, pattern
 
-plan = ironxl.plan("report.ixl", data=["tb_2026.csv", "monthly_2026.csv"], period="2026", out="plan.json")
+plan = ironxl.plan("report.ixl", data=["tb_2026.csv", "monthly_2026.csv"], period="2026", out="plan.json",
+                   history={"2025": ["tb_2025.csv"]})   # data for comparative columns of earlier periods
 plan.status            # ready | review | blocked
 plan.exceptions        # consolidated exception queue with proposals
 plan.ledger            # every source record: mapped | new | quarantined | conflict | aggregated | ignored
@@ -19,17 +20,29 @@ plan.ledger            # every source record: mapped | new | quarantined | confl
 ironxl.amend("report.ixl", {"aliases": {"<region-id>": {"Office Rent": "Rent"}}})   # -> new version
 ironxl.rollback("report.ixl", 1)                                                    # restore v1 as new version
 
-result = ironxl.recreate(plan, output="recreated.xlsx")         # strict: refuses a plan that needs review
-draft  = ironxl.recreate(plan, output="draft.xlsx", allow_partial=True)   # marked incomplete, never certified
-report = ironxl.verify(result, report_out="recreated.report.json")
-report.status          # verified | review_required | failed
+# recreate = write to a private staging file -> verify independently -> atomic rename only if verified
+result = ironxl.recreate(plan, output="recreated.xlsx", workspace="/close/2026")   # strict: review plans refused
+draft  = ironxl.recreate(plan, output="draft.xlsx", allow_partial=True)   # published as review, never certified
+report = result.report                       # also written to recreated.xlsx.report.json
+report.status          # verified | review_required | failed   (failed -> VerificationError, file quarantined)
+report.statuses        # {"structural": ..., "semantic": ..., "numerical": ...}; verified only if all three are
+report.calc["engines"] # independent engines used: formulas, libreoffice
 print(report.human())
+
+ironxl.verify("recreated.xlsx", plan="plan.json", backends=["libreoffice"])   # re-verify any time
+
+from ironxl.runtime.export import export_sanitized
+export_sanitized("report.ixl", "template.ixl", level="values")   # data-free template; refuses on any leak
+
+from ironxl.runtime.batch import run_batch
+run_batch("batch.json")                      # see "Batch" below
 
 ironxl.diff("reference.xlsx", "recreated.xlsx")
 ```
 
 Typed errors (`ironxl.errors`): `InvalidInputError` (5), `UnsafeInputError` (5), `UnsupportedFormatError` (3),
-`UnsupportedOperationError` (3), `PreconditionError` (3), `ReviewRequiredError` (2), `VerificationError` (4).
+`UnsupportedOperationError` (3), `PreconditionError` (3), `PlanIntegrityError` (3: modified, malformed, forged or
+out-of-workspace plan), `ReviewRequiredError` (2), `VerificationError` (4).
 
 ## Rules (`amend`)
 
@@ -44,7 +57,9 @@ Typed errors (`ironxl.errors`): `InvalidInputError` (5), `UnsafeInputError` (5),
   "historical":      {"<region-id>:<field-id>": {"policy": "rollforward|retain|clear"}},
   "role_overrides":  {"Sheet!B7": "assumption"},
   "invariants":      [{"id": "tb-balances", "kind": "zero", "description": "TB nets to zero", "cells": ["Controls!B3"]}],
-  "ignore_keys":     ["Grand Total"]
+  "ignore_keys":     ["Grand Total"],
+  "ignore_columns":  {"<table>|*": ["Notes", "Budget"]},
+  "key_fields":      {"<region-id>": ["group", "key"]}
 }
 ```
 
@@ -55,9 +70,11 @@ Rules are validated (unknown regions/fields/policy values are rejected), merged,
 ```bash
 ironxl learn reference.xlsx --out report.ixl [--examples fy2024.xlsx] [--rules rules.json]
 ironxl inspect report.ixl [--json] [--cell "TB!C5"]
-ironxl plan report.ixl --data tb.csv monthly.csv --period 2026 --out plan.json
-ironxl recreate plan.json --out recreated.xlsx [--allow-partial] [--verify]
-ironxl verify recreated.xlsx --plan plan.json [--report report.json] [--json]
+ironxl plan report.ixl --data tb.csv monthly.csv --period 2026 --out plan.json [--history 2025=tb_2025.csv]
+ironxl recreate plan.json --out recreated.xlsx [--allow-partial] [--workspace DIR] [--backend libreoffice]
+ironxl verify recreated.xlsx --plan plan.json [--report report.json] [--backend formulas] [--json]
+ironxl export report.ixl --out template.ixl [--level values|labels]
+ironxl batch batch.json [--concurrency 8]
 ironxl diff reference.xlsx recreated.xlsx --json
 ironxl amend report.ixl --rules approved-rules.json
 ironxl rollback report.ixl --to 1
@@ -74,11 +91,33 @@ ironxl mcp           # MCP server on stdio
 | 4 | verification failure |
 | 5 | I/O or invalid input |
 
+## Batch
+
+```json
+{
+  "out": "out", "concurrency": 8, "atomic": false,
+  "jobs": [
+    {"id": "acme-2026",   "blueprint": "acme.ixl",   "data": ["acme/tb.csv"], "period": "2026",
+     "history": {"2025": ["acme/tb_2025.csv"]}},
+    {"id": "globex-2026", "blueprint": "globex.ixl", "data": ["globex/tb.csv"], "period": "2026",
+     "allow_partial": true}
+  ]
+}
+```
+
+Results are routed to `out/verified/`, `out/review/` (drafts, only with `allow_partial`) and `out/rejected/<job>/`
+(with `reason.txt` and evidence). A job's key hashes its blueprint and input bytes, parameters and engine version;
+a re-run skips jobs whose key is unchanged and whose routed output still has the recorded hash. The journal
+(`out/.ironxl-batch/journal.jsonl`) is fsync'd after every job, so an interrupted batch resumes. With
+`"atomic": true` nothing is published unless every job verifies. All paths must stay inside the manifest's
+`workspace` (default: the manifest's directory).
+
 ## MCP
 
 `ironxl mcp` (or `ironxl-mcp`) speaks JSON-RPC 2.0 over stdio. Tools: `ironxl_learn`, `ironxl_inspect`,
 `ironxl_plan`, `ironxl_recreate` (recreates and verifies), `ironxl_verify`, `ironxl_diff`, `ironxl_amend`.
-Paths resolve inside `IRONXL_WORKSPACE`.
+Paths resolve inside `IRONXL_WORKSPACE`, including the blueprint and input paths recorded inside a plan.
+`ironxl_plan` accepts `history` (`{"2025": ["tb_2025.csv"]}`).
 
 ```json
 {"mcpServers": {"ironxl": {"command": "ironxl", "args": ["mcp"], "env": {"IRONXL_WORKSPACE": "/path/to/close"}}}}
@@ -88,4 +127,5 @@ Paths resolve inside `IRONXL_WORKSPACE`.
 
 `ironxl ui` opens `http://127.0.0.1:8765` with three screens: **Learn** (regions, fields, policies, capabilities),
 **Recreate** (data upload, dry-run plan, exception queue) and **Results** (status, checks, evidence download).
-No success state is ever shown for an unverified run.
+No success state is ever shown for an unverified run. Every plan runs in its own `jobs/<id>/` directory; nothing
+is overwritten.

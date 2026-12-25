@@ -76,6 +76,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--policy", choices=["strict", "lenient"])
     s.add_argument("--out", required=True)
     s.add_argument("--allow-macro-structural", action="store_true")
+    s.add_argument("--history", action="append", default=[], metavar="YEAR=FILE",
+                   help="data for an earlier period (repeatable), used for comparative columns")
     s.add_argument("--json", action="store_true")
 
     s = sub.add_parser("recreate", help="apply a plan to a fresh copy of the reference")
@@ -83,13 +85,30 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--out", required=True)
     s.add_argument("--allow-partial", action="store_true", help="write a draft for a plan that needs review")
     s.add_argument("--overwrite", action="store_true")
-    s.add_argument("--verify", action="store_true", help="verify immediately and write <out>.report.json")
+    s.add_argument("--verify", action="store_true", help=argparse.SUPPRESS)   # always verified now
+    s.add_argument("--workspace", help="refuse any plan, input or output path outside this directory")
+    s.add_argument("--report", help="evidence file (default <out>.report.json)")
+    s.add_argument("--backend", action="append", choices=["formulas", "libreoffice"],
+                   help="independent calculation engine(s) (default: every one available)")
     s.add_argument("--json", action="store_true")
 
     s = sub.add_parser("verify", help="independently verify an output against its plan")
     s.add_argument("output")
     s.add_argument("--plan", required=True)
     s.add_argument("--report")
+    s.add_argument("--workspace")
+    s.add_argument("--backend", action="append", choices=["formulas", "libreoffice"])
+    s.add_argument("--json", action="store_true")
+
+    s = sub.add_parser("export", help="write a sanitised, data-free template bundle")
+    s.add_argument("blueprint")
+    s.add_argument("--out", required=True)
+    s.add_argument("--level", default="values", choices=["values", "labels"])
+    s.add_argument("--json", action="store_true")
+
+    s = sub.add_parser("batch", help="run a manifest of jobs with isolation, checkpoints and routing")
+    s.add_argument("manifest")
+    s.add_argument("--concurrency", type=int)
     s.add_argument("--json", action="store_true")
 
     s = sub.add_parser("diff", help="diff two workbooks (parts and cells)")
@@ -145,24 +164,45 @@ def _run(a) -> int:
             _print(info, a.json, pretty_json(info))
         return E.EXIT_VERIFIED
     if a.cmd == "plan":
-        p = api.plan(a.blueprint, a.data, period=a.period, policy=a.policy, out=a.out,
+        hist: dict[str, list[str]] = {}
+        for h in a.history:
+            year, sep, f = h.partition("=")
+            if not sep or not year.strip().isdigit():
+                raise E.InvalidInputError(f"--history expects YEAR=FILE, got {h!r}")
+            hist.setdefault(year.strip(), []).append(f)
+        p = api.plan(a.blueprint, a.data, period=a.period, policy=a.policy, out=a.out, history=hist or None,
                      options={"allow_macro_structural": True} if a.allow_macro_structural else None)
         _print(to_jsonable(p), a.json, _plan_human(p) + f"\n  -> {a.out}")
         return {"ready": E.EXIT_VERIFIED, "review": E.EXIT_REVIEW, "blocked": E.EXIT_UNSAFE}[p.status]
     if a.cmd == "recreate":
-        res = api.recreate(a.plan, a.out, allow_partial=a.allow_partial, overwrite=a.overwrite)
-        if a.verify:
-            rep = api.verify(res, report_out=str(a.out) + ".report.json")
-            _print(to_jsonable(rep), a.json, rep.human())
-            return _status_code(rep.status)
-        _print(res.to_dict(), a.json, f"wrote {res.output_path} (sha256 {res.output_sha256[:16]}...)"
-               + ("  [DRAFT - incomplete, review required]" if res.partial else "")
-               + "\nnot yet verified: run `ironxl verify`")
-        return E.EXIT_REVIEW if res.partial else E.EXIT_VERIFIED
+        res = api.recreate(a.plan, a.out, allow_partial=a.allow_partial, overwrite=a.overwrite,
+                           workspace=a.workspace, report_out=a.report, backends=a.backend)
+        rep = res.report
+        _print(to_jsonable(rep), a.json, rep.human() + f"\n  -> {res.output_path}"
+               + ("  [DRAFT - review required, not certified]" if rep.status != "verified" else ""))
+        return _status_code(rep.status)
     if a.cmd == "verify":
-        rep = api.verify(a.output, plan=a.plan, report_out=a.report)
+        rep = api.verify(a.output, plan=a.plan, report_out=a.report, workspace=a.workspace, backends=a.backend)
         _print(to_jsonable(rep), a.json, rep.human())
         return _status_code(rep.status)
+    if a.cmd == "export":
+        from .export import export_sanitized
+        r = export_sanitized(a.blueprint, a.out, level=a.level)
+        _print(r, a.json, f"sanitised ({a.level}) template -> {a.out}: {r['checked_numbers']} numbers and "
+                          f"{r['checked_texts']} labels scanned, 0 leaks")
+        return E.EXIT_VERIFIED
+    if a.cmd == "batch":
+        from .batch import run_batch
+        s_ = run_batch(a.manifest, concurrency=a.concurrency)
+        c = s_["counts"]
+        human = (f"batch {s_['run_id']}: {c['verified']} verified, {c['review']} review, {c['rejected']} rejected, "
+                 f"{c['skipped']} unchanged" + ("" if s_["published"] else " - ATOMIC BATCH ROLLED BACK") + "\n" +
+                 "\n".join(f"  {j['id']:<24} {('skipped' if j.get('skipped') else j['status']):<9} "
+                           f"{j.get('reason') or j.get('final') or ''}" for j in s_["jobs"]))
+        _print(s_, a.json, human)
+        if not s_["published"] or c["rejected"]:
+            return E.EXIT_VERIFY_FAILED
+        return E.EXIT_REVIEW if c["review"] else E.EXIT_VERIFIED
     if a.cmd == "diff":
         d = api.diff(a.a, a.b)
         human = (f"parts: +{len(d['parts']['added'])} -{len(d['parts']['removed'])} ~{len(d['parts']['changed'])}; "

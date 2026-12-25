@@ -117,7 +117,7 @@ def test_evaluator_excel_semantics():
 
 
 def test_evaluator_refuses_unknown_functions():
-    ev = Evaluator(Src({("S", 1, 1): "=XLOOKUP(1,A2:A3,B2:B3)", ("S", 1, 2): "=NOW()"}))
+    ev = Evaluator(Src({("S", 1, 1): "=LAMBDA(x,x)(1)", ("S", 1, 2): "=NOW()"}))
     with pytest.raises(Unverifiable):
         ev.value("S", 1, 1)
     with pytest.raises(Unverifiable):

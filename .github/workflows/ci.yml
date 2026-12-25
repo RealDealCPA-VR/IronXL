@@ -39,4 +39,4 @@ jobs:
       - run: pip install -e ".[dev]"
       - run: python -m pytest -q tests/test_verifier_mutations.py -rs
       - name: LibreOffice backend must not be skipped
-        run: python -c "import ironxl.verify.backends as b; assert 'libreoffice' in b.available()"
+        run: python -c "import importlib; b = importlib.import_module('ironxl.verify.backends'); assert 'libreoffice' in b.available(), b.available()"

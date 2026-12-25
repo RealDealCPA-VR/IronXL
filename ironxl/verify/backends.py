@@ -19,8 +19,13 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
+
+# the formulas package (and schedula underneath) is neither import- nor evaluation-thread-safe: concurrent
+# first imports leave a partially initialised module. All use of it is serialised.
+_FORMULAS_LOCK = threading.Lock()
 
 ERRORS = ("#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A", "#GETTING_DATA", "#SPILL!",
           "#CALC!")
@@ -42,7 +47,8 @@ def is_error(v) -> bool:
 def available() -> list[str]:
     out = []
     try:
-        import formulas  # noqa: F401
+        with _FORMULAS_LOCK:
+            import formulas  # noqa: F401
         out.append("formulas")
     except Exception:
         pass
@@ -88,18 +94,19 @@ def run_formulas(path: str | Path, sheet_names: list[str], timeout_cells: int = 
             res.failed = "workbook has external links; not evaluated (IronXL never opens linked files)"
             return res
     os.environ.setdefault("TQDM_DISABLE", "1")
-    try:
-        import formulas
-    except Exception as exc:
-        return BackendResult("formulas", False, failed=f"not installed: {exc}")
+    with _FORMULAS_LOCK:
+        try:
+            import formulas
+        except Exception as exc:
+            return BackendResult("formulas", False, failed=f"not installed: {exc}")
+        try:
+            model = formulas.ExcelModel().loads(str(path)).finish()
+            sol = model.calculate()
+        except Exception as exc:     # the engine refused the workbook: nothing is verified by it
+            res.failed = f"{type(exc).__name__}: {exc}"
+            res.seconds = time.time() - t0
+            return res
     upper = {s.upper(): s for s in sheet_names}
-    try:
-        model = formulas.ExcelModel().loads(str(path)).finish()
-        sol = model.calculate()
-    except Exception as exc:     # the engine refused the workbook: nothing is verified by it
-        res.failed = f"{type(exc).__name__}: {exc}"
-        res.seconds = time.time() - t0
-        return res
     for key, rng in sol.items():
         k = str(key)
         if "!" not in k or ":" in k.split("!", 1)[1]:

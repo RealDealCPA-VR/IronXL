@@ -1,0 +1,19 @@
+{
+  "auto_accept": 0.85,
+  "margin": 0.2,
+  "table_margin": 0.15,
+  "source": "benchmarks/calibrate.py seed=20261225 cases=400 (+400 held out)",
+  "calibration_split": {
+    "correct": 314,
+    "wrong": 0,
+    "review": 86,
+    "cases": 400
+  },
+  "held_out": {
+    "correct": 328,
+    "wrong": 0,
+    "review": 72,
+    "cases": 400
+  },
+  "criterion": "lowest review rate with zero wrong bindings; confirmed on a held-out split"
+}

@@ -339,20 +339,25 @@ def _bind_fields(bp: Blueprint, reg: Region, t: Table, b: Binding, period: str |
     free_f = [f for f in inputs if f.id not in b.field_map]
     free_c = [c for c in t.columns if c not in taken]
     score: list[list[float]] = []
+    raw: list[list[float]] = []          # compatible similarity, NOT threshold-filtered (rivals come from here)
     why: dict[tuple[str, str], str] = {}
+    eps = 1e-9
     for f in free_f:
-        row = []
+        row, rrow = [], []
         for c in free_c:
             ok, reason = compatible(f, c, dtypes[c], ctx, period)
             if not ok:
                 why[(f.id, c)] = reason
                 row.append(float("-inf"))
+                rrow.append(float("-inf"))
                 continue
             sc = max(header_similarity(f.header, c), header_similarity(f.id, c))
+            rrow.append(sc)
             row.append(sc if sc >= cal["auto_accept"] else float("-inf"))
             if sc < cal["auto_accept"]:
                 why[(f.id, c)] = f"header evidence {sc:.2f} below auto-accept {cal['auto_accept']:.2f}"
         score.append(row)
+        raw.append(rrow)
     choice = assign(score)
     proposals = {}
     for i, f in enumerate(free_f):
@@ -365,15 +370,15 @@ def _bind_fields(bp: Blueprint, reg: Region, t: Table, b: Binding, period: str |
         c, sc = free_c[j], score[i][j]
         rivals = []
         for k, c2 in enumerate(free_c):
-            if k == j or score[i][k] == float("-inf") or score[i][k] < sc - cal["margin"]:
+            if k == j or raw[i][k] == float("-inf") or raw[i][k] < sc - cal["margin"] - eps:
                 continue
             owner = next((ii for ii, jj in enumerate(choice) if jj == k), None)
-            if owner is not None and score[owner][k] >= score[i][k] + cal["margin"]:
+            if owner is not None and raw[owner][k] >= raw[i][k] + cal["margin"] - eps:
                 continue        # c2 clearly belongs to another field
             rivals.append(c2)
         for ii, f2 in enumerate(free_f):
-            if ii != i and score[ii][j] != float("-inf") and score[ii][j] >= sc - cal["margin"]:
-                if choice[ii] is None or score[ii][choice[ii]] < score[ii][j] + cal["margin"]:
+            if ii != i and raw[ii][j] != float("-inf") and raw[ii][j] >= sc - cal["margin"] - eps:
+                if choice[ii] is None or raw[ii][choice[ii]] < raw[ii][j] + cal["margin"] - eps:
                     rivals.append(f"field {f2.id}")
         if rivals:
             excs.append(PlanException(f"ambiguous-field-{reg.id}-{f.id}", "review", "ambiguous_binding",

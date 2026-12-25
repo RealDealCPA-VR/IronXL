@@ -49,7 +49,7 @@ Status meanings: **editable** = changed and remapped under structural edits with
 | `print_options` | **preserve-only** | allowed | kept verbatim |
 | `protected_ranges` | **preserve-only** | blocked | kept verbatim |
 | `query_tables` | **preserve-only** | blocked | Power Query / query tables are not refreshed |
-| `recalculation` | **requires-backend** | allowed | built-in oracle covers a certified function subset; others need Excel/LibreOffice backend |
+| `recalculation` | **requires-backend** | allowed | caches refreshed by the built-in engine (~70 functions); certification needs an independent engine: `formulas` package (bundled) or LibreOffice headless. Microsoft Excel is not driven |
 | `row_breaks` | **editable** | allowed | page breaks shifted |
 | `shared_formulas` | **editable** | allowed | de-shared into equivalent individual formulas before edits |
 | `sheet_protection` | **preserve-only** | allowed | never bypassed; locked cells are not edited |
@@ -69,3 +69,35 @@ Status meanings: **editable** = changed and remapped under structural edits with
 | `worksheets` | **editable** | allowed | cells, values, formulas, styles by reference |
 | `x14_conditional_formats` | **preserve-only** | blocked | extension-list rules are not remapped |
 | `x14_data_validations` | **preserve-only** | blocked | extension-list validations are not remapped |
+## Engine capabilities: evidence
+
+Every row names the tests or measurements that establish it. "Fails closed" means the engine detects the
+situation and produces a blocking or review exception instead of an output that could be certified.
+
+| # | Capability | Status | Evidence |
+|---:|---|---|---|
+| 1 | Period-indexed comparatives (rollforward by year delta; FY*n* data only under an FY*n* label; multi-period history datasets) | **Supported** | `test_e2e.py::test_reuse_blueprint_with_new_dataset_no_manual_mapping` (2027: unavailable → `historical_unavailable` + blank; with `history={"2026": …}` → verified, provenance FY2026); verifier `historical_provenance`; mutations `comparative_relabelled`, `comparative_value_altered` |
+| 2 | Non-destructive structural edits (2-D occupancy, collision preflight, per-cell deletion authorisation, foreign regions intact) | **Supported for full-row insert/delete.** Partial-row (scoped) shifts: **fails closed** (`structural_collision`) | `test_p0_safety.py` (delete/insert collisions blocked, below-layout verified with `authorized_cells`); verifier `deletions`, `cell_parity`; mutation `foreign_cell_deleted` |
+| 3 | Independent verification: separate structural / semantic / numerical statuses; numerical certified only by an engine the writer does not use | **Supported** with `formulas` (bundled) and LibreOffice headless (CI job `native calculation · LibreOffice`). **Microsoft Excel: unsupported** (no automation without Excel; not available on CI) | `test_verifier_mutations.py` (16 seeded corruptions, tampered cache caught by both engines, no engine → never verified); `test_formula_functions.py` differential test |
+| 4 | Safe mapping: global optimal assignment, unit/currency/scale/period/type compatibility, competing candidates → review, calibrated thresholds, composite identities, no silent overwrite on duplicate keys | **Supported** | `test_mapping_safety.py` (incl. Hypothesis optimality, rival regression at any threshold); `ironxl/mapping/calibration.json`: 400 + 400 held-out cases, **0 wrong bindings** (the previous defaults made 24/400) |
+| 5 | Plan integrity: content seal, strict schema, re-derivation before execution, workspace containment (API, CLI, UI, MCP), staged verification + atomic promotion, quarantine | **Supported** | `test_p0_safety.py` (tampered, malformed, resealed-forgery, outside-workspace, unverified-never-published) |
+| 6 | Field-level reconciliation: record and field identities, consumed/excluded/unresolved accounting, discarded columns, malformed records, incomplete aggregates, no surviving prior-period values | **Supported** | verifier `source_reconciliation` (independent re-reader `verify/sources.py`); mutation `source_value_altered`; planner `unconsumed_column`, `malformed_record`, `incomplete_aggregate` |
+| 7 | Exact verification of formulas (whitespace and literals preserved), styles against the planned exemplar, chart/table/name/validation/format/merge/note references | **Supported** | independent translator `verify/shadow.py`; `verify/objects.py`; mutations `formula_whitespace`, `total_range_truncated`, `chart_series_ref`, `defined_name_ref`, `cf_sqref`, `dv_sqref`, `style_changed`, `text_became_formula`, `unplanned_content` |
+| 8 | Horizontal structural engine (insert/delete columns) | **Unsupported: fails closed** (`column_insertion` in the matrix above) | n/a |
+| 9 | Region detection | **Partial**: header-row tables, side-by-side and stacked tables (2-D column blocks), mirror statements, totals. Not: multi-row headers, crosstabs, transposed tables | `test_inventory_infer.py`, `test_p0_safety.py` side-by-side layouts |
+| 10 | Standalone input cells outside tables | **Unsupported**: preserved byte-identical, never mapped | cell parity |
+| 11 | Data types | **Partial**: exact decimals, text, booleans, month/period keys. Dates as values are read but not mapped into regions | `test_mapping.py` |
+| 12 | Schema evolution | **Partial**: new/removed *records* under approved policies; new source *columns* → `unconsumed_column` review; missing columns → `missing_field` review | `test_mapping_safety.py` |
+| 13 | Multi-source mapping | **Partial**: several tables to several regions; two tables competing for one region → review; no joins | `test_mapping_safety.py::test_two_tables…` |
+| 14 | Multi-example learning | **Partial**: constant-vs-input roles from period examples | `test_inventory_infer.py` |
+| 15 | Period intelligence | **Partial**: fiscal years, months, period labels; quarters and custom fiscal calendars not modelled | `test_e2e.py` |
+| 16 | Optional local semantic AI | **Unsupported** (not shipped) | n/a |
+| 17 | Drift detection | **Partial**: reference/blueprint/input hashes re-checked before writing; schema drift surfaces as missing/unconsumed field review | `test_p0_safety.py` |
+| 18 | Formula intelligence | **Partial**: ~70 functions incl. XLOOKUP/XMATCH (exact), COUNTIFS/AVERAGEIFS/MAXIFS/MINIFS, IFS/SWITCH, DATE/EDATE/EOMONTH, PMT/PV/FV/NPV, SUBTOTAL with exact hidden/filtered/nested semantics. **Unverifiable → review**: dynamic arrays, LET/LAMBDA, INDIRECT/OFFSET, approximate or wildcard lookups, iterative calculation, 1904 dates, IRR | `test_formula_functions.py` (hand-computed ground truth + differential vs `formulas`) |
+| 19 | Pivots, Power Query, data models, external links, macros | **Preserve-only / fails closed** (matrix above); sanitised export refuses them | capability matrix |
+| 20 | Client blueprint library | **Unsupported** (per-bundle versioning, amend and rollback only) | `test_mapping.py` amend/rollback |
+| 21 | Production UI isolation (per-job directories, no overwrites, contained downloads) | **Supported** | `test_interfaces.py::test_ui_server…` |
+| 22 | Exception learning | **Partial**: every exception carries a rule proposal in `amend` format; IronTools integration not implemented | `test_e2e.py` |
+| 23 | Sanitised blueprint export (`values` / `labels`), re-learned template, independent leak scan, refuses unsanitisable parts | **Supported** | `test_export.py` (no client numbers or labels survive; template still recreates and verifies new data; simulated miss refused) |
+| 24 | Batch execution: isolation, idempotent resume, fsync'd checkpoints, routing, atomic rollback, process workers | **Supported** | `test_batch.py` |
+| 25 | Synthetic corpus, metrics, calibration, scale benchmark | **Partial**: mapping corpus + calibration (above); scale benchmark in `docs/quality-gates.md`. No multi-domain workbook corpus yet | `benchmarks/calibrate.py`, `benchmarks/bench.py` |

@@ -25,18 +25,35 @@ IronXL treats every workbook, data file, formula, link, macro and model output a
 - The reference is never mutated; outputs go to a fresh file via temp-file + fsync + atomic rename, and an existing
   output is never overwritten without `overwrite`.
 - Plans revalidate the reference, blueprint bundle and every input hash immediately before writing.
+- **Plan integrity.** A plan is sealed with a SHA-256 over its canonical content and validated against a strict
+  schema (operation whitelist, per-operation field whitelist) on load. Before execution the plan is re-derived from
+  the bundle and freshly re-read inputs; a plan that differs from what the planner derives (a forged or resealed
+  plan) is refused. Execution never trusts a plan file alone.
+- **Workspace containment.** `workspace=` (API), `--workspace` (CLI), the UI and the MCP server confine the plan,
+  the blueprint and input paths *recorded inside the plan*, and the output.
+- **Staged promotion.** Output is written to a private staging file, verified there, and atomically renamed into
+  place only if verified (or `review_required` with `allow_partial`, never certified). Anything else is moved to
+  `.ironxl-quarantine/` with its evidence and the call raises (exit 4 / 2). An unverified workbook is never
+  published under the requested name.
 
 ## Privacy
 - Fully offline core; no account, telemetry or network.
 - Blueprints are **data-bearing** by default (reference package, cell values, cached results) and marked
-  `exportable: false`. Sanitised portable export is not yet certified and is therefore not offered.
+  `exportable: false`.
+- **Sanitised export** (`ironxl export --level values|labels`) re-learns a template from a scrubbed copy of the
+  reference (numbers zeroed, cached results and chart caches cleared, comments, document properties and external
+  link targets redacted; with `labels`, text replaced by per-export keyed pseudonyms). An independent leak scan then
+  checks every exported part and the blueprint against the original's confidential values; any hit refuses the
+  export. Pivot caches, external links, VBA, embedded objects, query connections and custom XML are refused
+  outright.
 - Optional trace events (`IRONXL_TRACE=path.jsonl`) carry ids, statuses and counts only, filtered through an allowlist.
 - No optional semantic (LLM) provider ships enabled. The interface is designed for minimal, sanitised structural context
   with explicit consent; the deterministic engine remains the final authority.
 
 ## Local UI / MCP
 - The UI binds to `127.0.0.1`, rejects non-local `Host`/`Origin` headers (DNS-rebinding defence), sets a strict CSP,
-  and confines uploads and downloads to a private workspace directory.
+  and confines uploads and downloads to a private workspace directory. Every plan runs in its own job directory;
+  uploads, blueprints and results are never overwritten (a name collision gets a new name).
 - The MCP server resolves every path inside `IRONXL_WORKSPACE` and refuses paths that escape it.
 
 ## Dependencies
@@ -46,5 +63,11 @@ Pinned and justified in `pyproject.toml`:
 |---|---|
 | `openpyxl==3.1.5` | Mature pure-Python OOXML reader used for the *independent* verification path and cell inventory. |
 | `lxml>=5.2,<7` | Prefix- and declaration-preserving XML round-trip for surgical patching (stdlib ElementTree rewrites prefixes and drops `mc:Ignorable` declarations, which corrupts workbooks). |
+
+| `formulas==1.3.4` | Independent Excel calculation engine (different authors, no shared code with IronXL's writer). Numerical verification is certified only by an engine the writer does not use. It is never given a workbook with external links (it would open the linked files), and its import and evaluation are serialised because it is not thread-safe. Pulls `numpy`, `scipy`, `schedula`, `regex`, `python-dateutil`, `numpy-financial`, `click`, `tqdm`. |
+
+Optional, not a Python dependency: **LibreOffice** (`soffice` on `PATH` or `IRONXL_SOFFICE`). It runs headless with a
+throw-away profile that forces "always recalculate" on load, on a private copy of the output, with a timeout. It is
+installed from the distribution's package manager in CI only.
 
 Dev-only: `pytest`, `hypothesis`.
