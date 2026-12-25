@@ -24,7 +24,8 @@ Scale release: the million-cell targets, without weakening verification.
   held for the whole call.
 - **Garbage collection during bulk work.** Inside a public API call, large structures that live for the whole call
   are built without cyclic collections and then excluded from them (`gc.freeze`), undone when the call returns;
-  a host that uses `gc.freeze` itself, or has disabled the collector, is left alone.
+  a host that uses `gc.freeze` itself, or has disabled the collector, is left alone. On CPython 3.12 the
+  interpreter fills the permanent generation itself, so this rarely engages there (correct, somewhat slower).
 - **Faster hot paths, same output.** Canonical JSON written record by record (Hypothesis- and mutation-tested
   against the previous encoder), key normalisation memoised, sheet feature scan without a `QName` per element,
   single-cell and per-job memoised coverage checks in local-consistency mode.

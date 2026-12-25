@@ -42,7 +42,10 @@ def peak_rss_mb() -> float:
 # Inside a public API call, `retain()` moves what is alive into the permanent generation, which collections
 # skip; the outermost call unfreezes on exit, so nothing stays exempt afterwards. Objects are still freed by
 # reference counting as usual; only cyclic garbage alive at a `retain()` waits until the call returns.
-# Left alone when the host already uses gc.freeze() or has disabled the collector.
+# Left alone when the permanent generation is not empty at the start of the call or the collector is disabled:
+# unfreeze() cannot be selective, so the scope only manages a permanent generation it found empty. A host using
+# gc.freeze() is therefore never disturbed. On CPython 3.12 the interpreter and its full collections put objects
+# there themselves (measured: a few hundred at start-up, again after gc.collect()), so the scope rarely engages.
 
 _gc_lock = _threading.Lock()
 _gc_depth = 0
@@ -62,12 +65,7 @@ def bulk_phase():
         with _gc_lock:
             _gc_depth -= 1
             if _gc_depth == 0 and _gc_owned:
-                # one unfreeze() empties the permanent generation, except on CPython 3.12, where CI showed
-                # objects left behind that a second call releases; it was empty when this scope began
-                for _ in range(8):
-                    _gc.unfreeze()
-                    if not _gc.get_freeze_count():
-                        break
+                _gc.unfreeze()
                 _gc_owned = False
 
 

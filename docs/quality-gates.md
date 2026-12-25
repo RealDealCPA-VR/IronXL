@@ -46,7 +46,8 @@ What got it there (0.5.0 → 0.6.0 at 1M cells: learn+plan+recreate 704 s → 20
 - One openpyxl parse per workbook instead of two; style attributes cached per style and shared between cells.
 - Blueprint I/O streamed and byte-identical (semantic hashes and plan seals unchanged); history kept compressed
   until a rollback reads it; records with slots and shared strings.
-- Cyclic garbage collection kept off the large long-lived structures during a call.
+- Cyclic garbage collection kept off the large long-lived structures during a call (not on CPython 3.12, where the
+  interpreter fills the permanent generation itself and the scope stands aside; expect 3.12 to be slower).
 
 Limits of this evidence: one synthetic workbook shape (a ledger and a linked statement), one machine. Workbooks
 dominated by large ranges read by many formulas, or by features local-consistency mode does not cover, will be
