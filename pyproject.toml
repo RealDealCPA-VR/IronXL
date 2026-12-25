@@ -44,6 +44,7 @@ include = ["ironxl*"]
 
 [tool.setuptools.package-data]
 "ironxl.ui" = ["*.html"]
+"ironxl.mapping" = ["calibration.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

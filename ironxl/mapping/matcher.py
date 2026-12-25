@@ -37,10 +37,16 @@ def calibration() -> dict:
     """Auto-accept threshold and ambiguity margin, calibrated on held-out benchmark data
     (``benchmarks/calibrate.py`` writes ``calibration.json``; defaults are conservative)."""
     p = Path(__file__).with_name("calibration.json")
-    base = {"auto_accept": 0.8, "margin": 0.1, "table_margin": 0.15, "source": "default (uncalibrated)"}
+    # compiled-in values = the last calibration, so a missing file can never make matching less safe
+    base = {"auto_accept": 0.85, "margin": 0.2, "table_margin": 0.15, "source": "compiled-in (calibrated)"}
     if p.exists():
         try:
-            base.update(json.loads(p.read_text(encoding="utf-8")))
+            loaded = json.loads(p.read_text(encoding="utf-8"))
+            # a calibration file may only tighten the compiled-in safety floor, never loosen it
+            base["auto_accept"] = max(base["auto_accept"], float(loaded.get("auto_accept", 0)))
+            base["margin"] = max(base["margin"], float(loaded.get("margin", 0)))
+            base["table_margin"] = max(base["table_margin"], float(loaded.get("table_margin", 0)))
+            base["source"] = loaded.get("source", base["source"])
         except (OSError, ValueError):
             pass
     return base
