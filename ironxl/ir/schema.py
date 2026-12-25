@@ -9,6 +9,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import sys
 import types
 import typing
 from dataclasses import dataclass, field
@@ -41,16 +42,153 @@ def pretty_json(obj: Any) -> str:
 
 
 def content_hash(obj: Any, *, exclude: tuple[str, ...] = ()) -> str:
-    data = to_jsonable(obj)
-    if isinstance(data, dict) and exclude:
-        data = {k: v for k, v in data.items() if k not in exclude}
-    return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":"),
-                                     ensure_ascii=False).encode()).hexdigest()
+    h = hashlib.sha256()
+    for piece in iter_canonical_json(obj, exclude=exclude):
+        h.update(piece.encode())
+    return h.hexdigest()
+
+
+_ENCODER = json.JSONEncoder(sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _dumps(obj) -> str:
+    # one prebuilt encoder: json.dumps(..., sort_keys=...) constructs a new encoder on every call
+    return _ENCODER.encode(obj)
+
+
+_STREAM_MIN = 256      # lists at least this long are streamed element by element
+_enc_str = json.encoder.encode_basestring            # what a JSONEncoder(ensure_ascii=False) uses for str
+_INF, _NINF = float("inf"), float("-inf")
+_FAST: dict[type, tuple] = {}
+
+
+def _encode(v) -> str:
+    """Canonical JSON of one value; equals ``_dumps(to_jsonable(v))``."""
+    t = type(v)
+    if t in _FAST or (dataclasses.is_dataclass(v) and not isinstance(v, type)):
+        return _encode_record(v)
+    return _dumps(to_jsonable(v))
+
+
+def _encode_record(obj) -> str:
+    """A dataclass instance written field by field in sorted key order: the same text as
+    ``_dumps(to_jsonable(obj))`` without building a dict per record (a blueprint has one per cell)."""
+    t = type(obj)
+    spec = _FAST.get(t)
+    if spec is None:
+        names = sorted(_field_names(t))
+        spec = _FAST[t] = tuple((("{" if i == 0 else ",") + _dumps(n) + ":", n) for i, n in enumerate(names))
+    if not spec:
+        return "{}"
+    parts = []
+    for prefix, n in spec:
+        v = getattr(obj, n)
+        tv = type(v)
+        if tv is str:
+            enc = _enc_str(v)
+        elif v is None:
+            enc = "null"
+        elif tv is int:
+            enc = int.__repr__(v)
+        elif tv is float:
+            enc = float.__repr__(v) if v == v and v != _INF and v != _NINF else _enc_str(str(v))
+        elif tv is bool:
+            enc = "true" if v else "false"
+        elif tv is list and not v:
+            enc = "[]"
+        else:
+            enc = _encode(v)
+        parts.append(prefix)
+        parts.append(enc)
+    parts.append("}")
+    return "".join(parts)
+
+
+def iter_canonical_json(obj: Any, *, exclude: tuple[str, ...] = ()):
+    """Yield the canonical JSON of ``obj`` in pieces: ``"".join(...)`` equals
+    ``json.dumps(to_jsonable(obj), sort_keys=True, separators=(",", ":"), ensure_ascii=False)`` (with the
+    top-level ``exclude`` keys dropped), without ever building the whole document or its dict tree.
+    A million-cell blueprint would otherwise need gigabytes of transient objects to save or hash."""
+    t = type(obj)
+    if t in _FIELD_NAMES or (dataclasses.is_dataclass(obj) and not isinstance(obj, type)):
+        items = [(n, getattr(obj, n)) for n in _field_names(t) if n not in exclude]
+    elif isinstance(obj, dict):
+        items = [(str(k), v) for k, v in obj.items()]
+        items = list({k: v for k, v in items if k not in exclude}.items())
+    elif isinstance(obj, (list, tuple)) and len(obj) >= _STREAM_MIN:
+        yield "["
+        first = True
+        for v in obj:
+            piece = None if _has_big_list(v) else _encode(v)
+            if piece is None:
+                if not first:
+                    yield ","
+                yield from iter_canonical_json(v)
+            else:
+                yield piece if first else "," + piece
+            first = False
+        yield "]"
+        return
+    else:
+        yield _dumps(to_jsonable(obj))
+        return
+    items.sort(key=lambda kv: kv[0])
+    yield "{"
+    for i, (k, v) in enumerate(items):
+        yield ("," if i else "") + _dumps(k) + ":"
+        if (isinstance(v, (list, tuple)) and len(v) >= _STREAM_MIN) or _has_big_list(v):
+            yield from iter_canonical_json(v)
+        else:
+            yield _encode(v)
+    yield "}"
+
+
+_LIST_FIELDS: dict[type, tuple[str, ...]] = {}
+
+
+def _has_big_list(v) -> bool:
+    """A dataclass element holding a long list is itself streamed (e.g. a region's rows)."""
+    t = type(v)
+    names = _LIST_FIELDS.get(t)
+    if names is None:
+        if not (dataclasses.is_dataclass(v) and not isinstance(v, type)):
+            return False
+        hints = typing.get_type_hints(t)
+        names = _LIST_FIELDS[t] = tuple(n for n in _field_names(t)
+                                        if typing.get_origin(hints.get(n)) in (list, tuple))
+    for n in names:
+        x = getattr(v, n)
+        if isinstance(x, (list, tuple)) and len(x) >= _STREAM_MIN:
+            return True
+    return False
+
+
+_SCALARS = (str, int, bool, type(None))
+_FIELD_NAMES: dict[type, tuple[str, ...]] = {}
+
+
+def _field_names(cls) -> tuple[str, ...]:
+    names = _FIELD_NAMES.get(cls)
+    if names is None:
+        names = _FIELD_NAMES[cls] = tuple(f.name for f in dataclasses.fields(cls))
+    return names
 
 
 def to_jsonable(obj: Any) -> Any:
-    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
-        return {f.name: to_jsonable(getattr(obj, f.name)) for f in dataclasses.fields(obj)}
+    # exact-type fast path first: a blueprint holds millions of plain strings and ints
+    t = type(obj)
+    if t in _SCALARS:
+        return obj
+    if t is list or t is tuple:
+        return [to_jsonable(v) for v in obj]
+    if t is dict:
+        return {str(k): to_jsonable(v) for k, v in obj.items()}
+    if t in _FIELD_NAMES or (dataclasses.is_dataclass(obj) and not isinstance(obj, type)):
+        out = {}
+        for n in _field_names(t):
+            v = getattr(obj, n)
+            out[n] = v if type(v) in _SCALARS else to_jsonable(v)
+        return out
     if isinstance(obj, dict):
         return {str(k): to_jsonable(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
@@ -66,36 +204,74 @@ def to_jsonable(obj: Any) -> Any:
     return obj
 
 
-def from_dict(cls, data):
-    """Rebuild a dataclass (recursively) from plain JSON data using its type hints."""
-    if data is None:
-        return None
-    hints = typing.get_type_hints(cls)
-    kwargs = {}
-    for f in dataclasses.fields(cls):
-        if f.name not in data:
-            continue
-        kwargs[f.name] = _coerce(hints[f.name], data[f.name])
-    return cls(**kwargs)
+# Decoders are compiled once per class from its type hints (resolving hints per object dominated
+# bundle loading: ~30 s per 100k cells).
+_DECODERS: dict[type, tuple] = {}
 
 
-def _coerce(tp, value):
-    if value is None:
-        return None
+def _identity(v):
+    return v
+
+
+def _compile(tp):
     origin = typing.get_origin(tp)
     args = typing.get_args(tp)
     if origin in (typing.Union, types.UnionType):
         non_none = [a for a in args if a is not type(None)]
         if len(non_none) == 1:
-            return _coerce(non_none[0], value)
-        return value
+            return _compile(non_none[0])
+        return _identity
     if dataclasses.is_dataclass(tp):
-        return from_dict(tp, value)
+        return lambda v, _c=tp: from_dict(_c, v)
     if origin in (list, tuple) and args:
-        return [_coerce(args[0], v) for v in value]
+        inner = _compile(args[0])
+        if inner is _identity:
+            f = lambda v: list(v) if v is not None else None  # noqa: E731
+            f._plain_list = True
+            return f
+        return lambda v, _f=inner: [None if x is None else _f(x) for x in v] if v is not None else None
     if origin is dict and len(args) == 2:
-        return {k: _coerce(args[1], v) for k, v in value.items()}
-    return value
+        inner = _compile(args[1])
+        if inner is _identity:
+            return _identity
+        return lambda v, _f=inner: {k: (None if x is None else _f(x)) for k, x in v.items()} if v is not None else None
+    return _identity
+
+
+def _decoder(cls):
+    d = _DECODERS.get(cls)
+    if d is None:
+        hints = typing.get_type_hints(cls)
+        d = _DECODERS[cls] = tuple((f.name, _compile(hints[f.name])) for f in dataclasses.fields(cls))
+    return d
+
+
+_FLAT: dict[type, frozenset | None] = {}
+
+
+def from_dict(cls, data):
+    """Rebuild a dataclass (recursively) from plain JSON data using its type hints."""
+    if data is None:
+        return None
+    flat = _FLAT.get(cls, False)
+    if flat is False:
+        dec = _decoder(cls)
+        # classes whose fields need no conversion (scalars, plain lists/dicts) are built directly
+        flat = _FLAT[cls] = frozenset(n for n, _d in dec) if all(
+            d is _identity or getattr(d, "_plain_list", False) for _n, d in dec) else None
+    if flat is not None:
+        # lists are copied, as the general path does, so the record never aliases the caller's data
+        return cls(**{k: (list(v) if type(v) is list else v) for k, v in data.items() if k in flat})
+    kwargs = {}
+    for name, dec in _decoder(cls):
+        if name in data:
+            v = data[name]
+            kwargs[name] = None if v is None else dec(v)
+    return cls(**kwargs)
+
+
+def _coerce(tp, value):
+    return None if value is None else _compile(tp)(value)
 
 
 # --- blueprint ---------------------------------------------------------------------------------
@@ -106,7 +282,12 @@ class Evidence:
     weight: float = 1.0
 
 
-@dataclass
+# CellRecord fields whose values repeat across a whole region (sheet names, roles, reasons, region ids,
+# R1C1 patterns): interned so a million records share one copy of each instead of a million.
+_INTERNED = ("sheet", "kind", "role", "reason", "pattern", "number_format", "region_id", "provenance")
+
+
+@dataclass(slots=True)
 class CellRecord:
     sheet: str
     ref: str
@@ -125,6 +306,14 @@ class CellRecord:
     value: Any = None                     # data-bearing; stripped in sanitized exports
     cached: Any = None                    # cached formula result (data-bearing)
     provenance: str = "inferred"          # inferred | rule | fact
+
+    def __post_init__(self):
+        for name in _INTERNED:
+            v = getattr(self, name)
+            if type(v) is str:
+                setattr(self, name, sys.intern(v))
+        if self.tags:
+            self.tags = [sys.intern(t) if type(t) is str else t for t in self.tags]
 
 
 @dataclass

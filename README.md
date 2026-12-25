@@ -294,22 +294,24 @@ Details: [docs/security.md](docs/security.md)
 
 ## ✦ Benchmarks
 
-Synthetic ledger + linked statement (`python benchmarks/bench.py --cells 100000 1000000`). Windows 11, 24 logical CPUs,
-Python 3.13. `recreate+verify` includes independent recomputation of every formula. Every run ended `verified`.
+Synthetic ledger + linked statement (`python benchmarks/bench.py --cells 100000 1000000`). Ryzen 9 7900 (24 logical
+CPUs), Windows 11, Python 3.13.5. `recreate+verify` includes independent recomputation of every formula. Every run
+ended `verified` (structural, semantic and numerical). Two consecutive runs:
 
-| Workbook cells | learn | plan | recreate+verify | peak memory |
-|---:|---:|---:|---:|---:|
-| 100,006 | 10.0 s | 21.4 s | 42.7 s | 1.6 GiB |
-| 1,000,006 | 99.4 s | 201.2 s | 403.3 s | 14.4 GiB |
+| Workbook cells | learn | plan | recreate+verify | total | peak memory (main + engine workers) |
+|---:|---:|---:|---:|---:|---:|
+| 100,006 | 3.6 s | 2.6 s | 12.8–13.2 s | 19.0–19.4 s | 370 + 540 MiB |
+| 1,000,006 | 45.8–45.9 s | 29.9–30.6 s | 127.7–136.0 s | 203.4–212.5 s | 2,930 + 638 MiB (3.48 GiB) |
 
-The million-cell run is correct but slower and heavier than the PRD targets (5 min, 4 GB). Details and causes are in
+All PRD performance targets are met on this machine: 100k-cell compile ≤30 s, 100k recreate+verify ≤20 s, and a
+million cells in under 5 minutes and 4 GB, engine workers included. Details in
 [docs/quality-gates.md](docs/quality-gates.md#benchmarks).
 
 <img src="docs/assets/divider.svg" width="100%" alt="">
 
 ## ✦ Status, honestly
 
-IronXL **v0.5.0** passes **143 tests** (unit, golden, end-to-end, adversarial, mutation, differential and Hypothesis
+IronXL **v0.6.0** passes **188 tests** (unit, golden, end-to-end, adversarial, mutation, differential and Hypothesis
 property tests) on Windows, macOS and Linux × Python 3.10–3.13, plus a CI job that recomputes outputs in
 **LibreOffice**. The design goal is that IronXL never produces a confidently wrong workbook: what it cannot establish
 independently, it sends to review.

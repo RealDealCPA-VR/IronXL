@@ -17,7 +17,8 @@ from pathlib import Path
 from ..adapters.data import Table, load_tables
 from ..errors import InvalidInputError, OutputExistsError, PreconditionError, VerificationError
 from ..infer.compile import apply_rules, compile_blueprint, now_iso
-from ..ir.bundle import Bundle, atomic_write, load_bundle, save_bundle
+from .resources import bulk
+from ..ir.bundle import Bundle, HistoryEntry, atomic_write, history_data, load_bundle, save_bundle
 from ..ir.plan_integrity import PlanIntegrityError, check_seal, load_plan_json
 from ..ir.schema import (Blueprint, Invariant, Plan, Report, Rules, VersionEntry, from_dict, pretty_json,
                          to_jsonable)
@@ -34,6 +35,7 @@ ALLOWED = {"expansion": {"none", "proposed", "authorized"}, "absence": {"flag", 
 
 
 # --- learn ---------------------------------------------------------------------------------------
+@bulk
 def learn(reference: str | Path, *, examples: list[str] | None = None, policy: str = "strict",
           rules: dict | Rules | None = None, out: str | Path | None = None, limits: Limits | None = None) -> Bundle:
     if policy not in ("strict", "lenient"):
@@ -60,6 +62,7 @@ def _bundle(obj) -> tuple[Bundle, str]:
     raise InvalidInputError("expected a blueprint bundle or a path to a .ixl file")
 
 
+@bulk
 def inspect(blueprint) -> dict:
     b, path = _bundle(blueprint)
     bp = b.blueprint
@@ -85,6 +88,7 @@ def inspect(blueprint) -> dict:
     }
 
 
+@bulk
 def explain_cell(blueprint, ref: str) -> dict:
     """Advanced inspection: role, evidence, region, dependencies of one cell ("Sheet!A1")."""
     b, _ = _bundle(blueprint)
@@ -116,6 +120,7 @@ def _load_history(history, limits) -> dict[str, list[Table]]:
     return out
 
 
+@bulk
 def plan(blueprint, data, *, period: str | int | None = None, policy: str | None = None,
          out: str | Path | None = None, options: dict | None = None, limits: Limits | None = None,
          history: dict | None = None) -> Plan:
@@ -217,6 +222,7 @@ def _in_memory(p: Plan) -> dict:
 
 
 # --- recreate / verify -------------------------------------------------------------------------------
+@bulk
 def recreate(plan_obj, output: str | Path, *, allow_partial: bool = False, overwrite: bool = False,
              workspace: str | Path | None = None, report_out: str | Path | None = None,
              backends: list[str] | None = None) -> RecreateResult:
@@ -264,6 +270,7 @@ def recreate(plan_obj, output: str | Path, *, allow_partial: bool = False, overw
     return res
 
 
+@bulk
 def verify(result, *, blueprint=None, plan=None, report_out: str | Path | None = None,
            workspace: str | Path | None = None, backends: list[str] | None = None) -> Report:
     if isinstance(result, RecreateResult):
@@ -360,6 +367,7 @@ def _merge_rules(base: Rules, new: Rules) -> Rules:
     return out
 
 
+@bulk
 def amend(blueprint, rules, *, out: str | Path | None = None, note: str = "rules amended") -> Bundle:
     """Fold approved corrections into a *new* blueprint version (old versions kept for rollback)."""
     b, path = _bundle(blueprint)
@@ -367,8 +375,13 @@ def amend(blueprint, rules, *, out: str | Path | None = None, note: str = "rules
     new_rules = _rules(rules)
     validate_rules(bp, new_rules)
     history = dict(b.history)
-    history[bp.version] = to_jsonable(bp)
-    nb = copy.deepcopy(bp)
+    # snapshot of the version being replaced: a bundle this call loaded is unmodified, so its stored document
+    # is exactly that version; a caller's Bundle object may have been changed in memory, so it is serialised
+    owned = not isinstance(blueprint, Bundle)
+    history[bp.version] = b.stored if owned and b.stored is not None else HistoryEntry.of(bp)
+    # a blueprint this call loaded itself is not shared with anyone: amend it in place instead of holding two
+    # full copies (a million-cell blueprint is gigabytes); a caller's Bundle object is never modified
+    nb = bp if owned else copy.deepcopy(bp)
     nb.rules = _merge_rules(bp.rules, new_rules)
     apply_rules(nb)
     nb.parent_version, nb.version = bp.version, bp.version + 1
@@ -384,13 +397,15 @@ def amend(blueprint, rules, *, out: str | Path | None = None, note: str = "rules
     return bundle
 
 
+@bulk
 def rollback(blueprint, version: int, *, out: str | Path | None = None) -> Bundle:
     b, path = _bundle(blueprint)
     if version not in b.history:
         raise InvalidInputError(f"version {version} not in bundle history {sorted(b.history)}")
-    old = from_dict(Blueprint, b.history[version])
+    old = from_dict(Blueprint, history_data(b.history[version]))
     history = dict(b.history)
-    history[b.blueprint.version] = to_jsonable(b.blueprint)
+    history[b.blueprint.version] = (b.stored if not isinstance(blueprint, Bundle) and b.stored is not None
+                                    else HistoryEntry.of(b.blueprint))
     old.parent_version, old.version = b.blueprint.version, b.blueprint.version + 1
     old.created = now_iso()
     old.history = list(b.blueprint.history) + [VersionEntry(old.version, old.semantic_hash,

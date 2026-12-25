@@ -567,7 +567,8 @@ def _numerical(rep, out_path, out_model, ref_model, fmap, backends, incomplete, 
                             "subset (not used for certification)", mism[:30]))
     names = [s.name for s in out_model.sheets]
     chosen = B.available() if backends is None else [b for b in backends if b in ("formulas", "libreoffice")]
-    results = [B.run(b, out_path, names) for b in chosen]
+    cyclic = {k for comp in graph.cycles() for k in comp} if len(formula_cells) > B.WORKBOOK_MODE_MAX else set()
+    results = [B.run(b, out_path, names, model=out_model, cyclic=cyclic) for b in chosen]
     good = [res for res in results if res.available and not res.failed]
     # the formulas package ignores row visibility: its SUBTOTAL/AGGREGATE results (and everything computed
     # from them) are not evidence on a workbook with hidden rows
@@ -611,8 +612,12 @@ def _numerical(rep, out_path, out_model, ref_model, fmap, backends, incomplete, 
     rep.checks.append(Check("new_errors", "No new Excel errors", "fail" if new_err else ("pass" if good else "warn"),
                             f"{len(new_err)} formulas newly evaluate to an error" if good else
                             "not established (no independent engine)", new_err[:30]))
-    rep.calc = {"engines": [{"name": r.name, "available": r.available, "failed": r.failed,
-                             "evaluated": len(r.values), "seconds": round(r.seconds, 2)} for r in results],
+    rep.calc = {"engines": [{"name": r.name, "available": r.available, "failed": r.failed, "mode": r.mode,
+                             "worker_peak_mb": r.worker_peak_mb,
+                             "evaluated": len(r.values), "seconds": round(r.seconds, 2),
+                             "not_covered": dict(list({f"{s}!{cell_name(rr, cc)}": why for (s, rr, cc), why
+                                                       in r.uncovered.items()}.items())[:50])}
+                            for r in results],
                 "builtin": f"{ENGINE_NAME}/{ENGINE_VERSION} (self-check only)",
                 "engine": ", ".join(r.name for r in good) or "none",
                 "status": {"pass": "verified", "warn": "partial", "fail": "failed"}[status],

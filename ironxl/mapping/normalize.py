@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+from functools import lru_cache
 from decimal import Decimal, InvalidOperation
 
 _MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september",
@@ -55,6 +56,17 @@ def norm_text(s) -> str:
 def norm_key(s) -> str | None:
     if s is None:
         return None
+    if type(s) is str:          # exact str only: 1, 1.0 and True hash alike and must not share an entry
+        return _norm_key_str(s)
+    return _norm_key(s)
+
+
+@lru_cache(maxsize=1 << 18)
+def _norm_key_str(s: str) -> str | None:
+    return _norm_key(s)
+
+
+def _norm_key(s) -> str | None:
     if isinstance(s, float) and s == int(s):
         s = int(s)
     mt = month_token(s)

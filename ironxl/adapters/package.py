@@ -130,6 +130,9 @@ def require_supported_workbook(path: str | Path) -> str:
     return fmt
 
 
+_CACHE_PART_MAX = 1 << 20
+
+
 class SafePackage:
     """Read-only, bounded view of an OOXML zip package held fully in memory (bytes are immutable)."""
 
@@ -194,6 +197,8 @@ class SafePackage:
                 data = fh.read(self.limits.max_part_bytes + 1)
             if len(data) > self.limits.max_part_bytes:
                 raise UnsafeInputError(f"{self.name}: part {part} exceeds limit while reading")
+            if len(data) > _CACHE_PART_MAX:
+                return data       # large parts (sheets) are decompressed again when needed, not held for the call
             self._cache[part] = data
         return self._cache[part]
 

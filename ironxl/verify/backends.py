@@ -38,6 +38,14 @@ class BackendResult:
     values: dict = field(default_factory=dict)      # (sheet, row, col) -> value | ("#ERR",)
     failed: str = ""
     seconds: float = 0.0
+    mode: str = "whole workbook"
+    worker_peak_mb: float = 0.0                     # summed peak memory of engine worker processes
+    uncovered: dict = field(default_factory=dict)   # (sheet, row, col) -> why the engine did not cover it
+
+
+# Above this many formulas the formulas engine is run in local-consistency mode (engine_local.py): a
+# whole-workbook graph costs ~40 KB and 0.75 ms per formula and would not fit a million-cell workbook.
+WORKBOOK_MODE_MAX = 20_000
 
 
 def is_error(v) -> bool:
@@ -192,8 +200,37 @@ def _norm(v):
     return v
 
 
-def run(name: str, path: str | Path, sheet_names: list[str]) -> BackendResult:
+def run_formulas_local(model, keys, cyclic=frozenset()) -> BackendResult:
+    res = BackendResult("formulas", True)
+    try:
+        with _FORMULAS_LOCK:
+            os.environ.setdefault("TQDM_DISABLE", "1")
+            import formulas  # noqa: F401
+    except Exception as exc:
+        return BackendResult("formulas", False, failed=f"not installed: {exc}")
+    from . import engine_local
+    keys = list(keys)
+    todo = [k for k in keys if k not in cyclic]
+    try:
+        stats: dict = {}
+        values, uncovered, secs, mode = engine_local.run_local(model, todo, _FORMULAS_LOCK, stats)
+        res.worker_peak_mb = stats.get("worker_peak_mb", 0.0)
+    except Exception as exc:     # nothing is verified by an engine run that did not complete
+        res.failed = f"{type(exc).__name__}: {exc}"
+        return res
+    for k in keys:
+        if k in cyclic:
+            uncovered[k] = "on a circular reference (local consistency proves nothing there)"
+    res.values, res.uncovered, res.seconds, res.mode = values, uncovered, secs, mode
+    return res
+
+
+def run(name: str, path: str | Path, sheet_names: list[str], model=None, cyclic=frozenset()) -> BackendResult:
     if name == "formulas":
+        if model is not None:
+            keys = [(s, r, c) for s, r, c, _ci in model.formula_cells()]
+            if len(keys) > WORKBOOK_MODE_MAX:
+                return run_formulas_local(model, keys, cyclic)
         return run_formulas(path, sheet_names)
     if name == "libreoffice":
         return run_libreoffice(path)

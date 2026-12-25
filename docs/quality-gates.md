@@ -1,4 +1,4 @@
-# Quality gates: honest status (v0.5.0)
+# Quality gates: honest status (v0.6.0)
 
 The PRD's thresholds are *release acceptance targets*. This page reports what is measured today, on which fixtures,
 and what is not yet measured. Nothing here is a claim beyond the evidence listed. Per-capability evidence is in
@@ -14,26 +14,43 @@ and what is not yet measured. Nothing here is a claim beyond the evidence listed
 | Formulas | reference equivalence; zero new `#REF!`; independent recomputation | **Met on project fixtures** for the supported function set; others are *unverifiable* → review | `test_formulas.py`, `test_formula_functions.py` (hand-computed ground truth + differential vs `formulas`) |
 | Fidelity | unchanged styles; new rows match their exemplar; objects point where they should | **Met on project fixtures** | verifier `style_parity`, `objects`; mutations `style_changed`, `chart_series_ref`, `defined_name_ref`, `cf_sqref`, `dv_sqref` |
 | Integrity | certified Excel-compatible backend; verifier catches seeded corruption | **Met with LibreOffice and `formulas`; not with Microsoft Excel.** 16 seeded corruptions plus tampered caches are each caught by the named check. LibreOffice headless recomputes the outputs in CI (`native calculation · LibreOffice` job). Microsoft Excel is not driven: no automation without Excel, and Excel is not available on CI runners | `test_verifier_mutations.py`, `.github/workflows/ci.yml` |
-| Performance | 100k cells compile ≤30 s; recreate+verify ≤20 s; 1M cells ≤5 min, <4 GB | **Partially met.** 100k compile 10 s (met). 100k recreate+verify 43 s and 1M (≈12 min, 14.4 GiB) **not met**; every run verified | `benchmarks/bench.py`, table below |
+| Performance | 100k cells compile ≤30 s; recreate+verify ≤20 s; 1M cells ≤5 min, <4 GB | **Met on the benchmark workbook.** 100k: compile 3.6 s, recreate+verify 12.8–13.2 s. 1M: 203–213 s end to end, peak 2,930 MiB main + 638 MiB engine workers (3.48 GiB). Every run verified on all three axes | `benchmarks/bench.py`, table below |
 | Reliability/security | no source mutation, no macro/network execution, unsafe input rejected, deterministic replay, no unverified publication, green on Win/macOS/Linux | **Met on project fixtures.** CI: Windows, macOS, Linux × Python 3.10–3.13, plus the LibreOffice job | `test_security.py`, `test_p0_safety.py`, `test_interfaces.py`, `test_batch.py`, `test_export.py` |
 
 ## Benchmarks
 
 Synthetic ledger + linked statement workbook (`python benchmarks/bench.py --cells 100000 1000000`): records sheet,
-a mirror sheet linking every line, totals; the dataset changes every balance and adds an account. AMD, 24 logical
-CPUs, Windows 11, Python 3.13.5, single process. `recreate+verify` includes the full independent verification
-(staging, recomputation by the `formulas` engine, promotion); `re-verify` is a second standalone verification.
+a mirror sheet linking every line, totals; the dataset changes every balance and adds an account. Ryzen 9 7900
+(24 logical CPUs), Windows 11, Python 3.13.5, all phases in one process (peak memory is the high-water mark of the
+whole run). `recreate+verify` includes the full independent verification (plan re-derivation, staging,
+recomputation by the `formulas` engine, promotion); `re-verify` is a second standalone verification. Peak memory
+counts the main process and, separately, the summed peaks of the engine worker processes. Two consecutive runs:
 
-| Accounts | Workbook cells | learn | plan | recreate+verify | re-verify | peak memory | result |
-|---:|---:|---:|---:|---:|---:|---:|---|
-| 20,000 | 100,006 | 10.0 s | 21.4 s | 42.7 s | 46.2 s | 1.6 GiB | verified |
-| 200,000 | 1,000,006 | 99.4 s | 201.2 s | 403.3 s | 380.9 s | 14.4 GiB | verified |
+| Accounts | Workbook cells | learn | plan | recreate+verify | re-verify | total | peak memory (main + workers) | result |
+|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 20,000 | 100,006 | 3.63 / 3.67 s | 2.57 / 2.56 s | 13.23 / 12.77 s | 9.11 / 8.29 s | 19.4 / 19.0 s | 371 + 540 MiB | verified |
+| 200,000 | 1,000,006 | 45.80 / 45.92 s | 29.91 / 30.57 s | 127.72 / 136.00 s | 76.75 / 83.59 s | 203.4 / 212.5 s | 2,930 + 638 MiB | verified |
 
-Against the PRD targets: **100k-cell compile (learn) ≤30 s: met (10 s).** 100k-cell recreate+verify ≤20 s: **not met
-(43 s)**. Roughly 80% of verification time is the independent engine, the price of not certifying with the writer's
-own code. **1M cells ≤5 min: not met** (about 12 min end to end). **<4 GB: not met** (14.4 GiB peak). Both
-openpyxl models and the `formulas` engine hold the whole workbook in memory. Streaming readers and a faster
-independent engine are the path to the 1M-cell targets. Until then, workbooks of that size verify correctly but slowly.
+Against the PRD targets: **100k-cell compile ≤30 s: met (3.6 s). 100k recreate+verify ≤20 s: met (13 s).
+1M cells ≤5 min: met (203–213 s). <4 GB: met (3,568 MiB = 3.48 GiB = 3.74 GB, workers included).** Identical runs on
+this machine have differed by up to about 30% (antivirus scanning of multi-hundred-MB files, boost clocks); the
+slowest 1M run measured during this work, before the last optimisations, was 324 s.
+
+What got it there (0.5.0 → 0.6.0 at 1M cells: learn+plan+recreate 704 s → 203 s, peak 14.4 GiB → 3.5 GiB):
+
+- Above 20,000 formulas the independent engine checks **local consistency** (each formula recomputed from its
+  precedents' cached values, in worker processes) instead of building one graph of the whole workbook. Sound by
+  induction over the acyclic graph; the engine's own parse decides what a formula reads, and a formula is certified
+  only if every non-empty cell in those ranges was supplied. Not covered → review: cycles, INDIRECT/OFFSET/CELL/INFO,
+  arrays, data tables, external and 3-D references, precedents without a cached value.
+- One openpyxl parse per workbook instead of two; style attributes cached per style and shared between cells.
+- Blueprint I/O streamed and byte-identical (semantic hashes and plan seals unchanged); history kept compressed
+  until a rollback reads it; records with slots and shared strings.
+- Cyclic garbage collection kept off the large long-lived structures during a call.
+
+Limits of this evidence: one synthetic workbook shape (a ledger and a linked statement), one machine. Workbooks
+dominated by large ranges read by many formulas, or by features local-consistency mode does not cover, will be
+slower or go to review; they are not benchmarked here.
 
 ## Known gaps (roadmap)
 

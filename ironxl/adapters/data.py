@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..errors import InvalidInputError, UnsupportedFormatError
+from ..runtime.resources import building
 from ..limits import Limits, default_limits
 from .package import sha256_bytes
 
@@ -36,6 +37,11 @@ class Table:
 
 def load_tables(sources, *, limits: Limits | None = None) -> list[Table]:
     """``sources``: iterable of paths, or dicts ``{"name":..., "records":[...]}`` for Python records."""
+    with building():
+        return _load_tables(sources, limits=limits)
+
+
+def _load_tables(sources, *, limits: Limits | None = None) -> list[Table]:
     limits = limits or default_limits()
     out: list[Table] = []
     names = set()

@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.6.0 — 2026-12-25
+
+Scale release: the million-cell targets, without weakening verification.
+
+- **Calculation check that scales.** Above 20,000 formulas the `formulas` engine recomputes each formula from its
+  precedents' cached values (local-consistency mode) instead of building one whole-workbook graph. Sound by
+  induction over the acyclic dependency graph: every cached value agrees with its formula, so all agree with a full
+  recalculation. Independence is kept: the engine's own parse decides which ranges a formula reads, and a formula is
+  certified only if every non-empty cell in those ranges was supplied. Cycles, INDIRECT/OFFSET/CELL/INFO, arrays,
+  data tables, external and 3-D references and precedents without a cached value are *not covered* → review. Runs
+  in dedicated worker processes (`python -m ironxl.verify.engine_local`), not `multiprocessing`. Differential tests
+  against whole-workbook mode; tampered caches caught in both.
+- **One-pass workbook reader.** The two openpyxl loads (formulas, then cached values) are one parse; style
+  attributes are cached per style. Field-by-field equivalence tests against the old two-load reader on edge,
+  1904-epoch, random, fixture and example workbooks.
+- **Blueprint I/O without the dict tree.** Canonical JSON is streamed (bundle part and semantic hash), byte-identical
+  to the previous output so existing bundles, hashes and plan seals stay valid. Decoding is cached per class,
+  records use slots and share repeated strings. Previous versions stay compressed until a rollback reads them;
+  `amend` on a path no longer copies the whole blueprint.
+- **Less memory per cell.** Cell models keep their ten style attributes in one tuple shared by every cell with
+  that style; openpyxl's cell graph is released as soon as the model is built; package parts over 1 MiB are not
+  held for the whole call.
+- **Garbage collection during bulk work.** Inside a public API call, large structures that live for the whole call
+  are built without cyclic collections and then excluded from them (`gc.freeze`), undone when the call returns;
+  a host that uses `gc.freeze` itself, or has disabled the collector, is left alone.
+- **Faster hot paths, same output.** Canonical JSON written record by record (Hypothesis- and mutation-tested
+  against the previous encoder), key normalisation memoised, sheet feature scan without a `QName` per element,
+  single-cell and per-job memoised coverage checks in local-consistency mode.
+- **Measured memory.** Benchmarks report peak RSS of the main process and of every engine worker.
+
 ## 0.5.0 — 2026-12-25
 
 Safety release: closes the review of 0.4.0 (false verification, silent data loss, wrong-period carryforward,

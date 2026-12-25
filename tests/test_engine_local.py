@@ -1,0 +1,271 @@
+"""Local-consistency mode of the independent engine (used for large workbooks).
+
+Ground truth is the engine's own whole-workbook mode: on workbooks whose cached values are the engine's
+whole-workbook results, local mode must reproduce every value exactly. Through the verifier, local mode
+must certify a correct output and catch tampered caches. Gaps in what IronXL supplies must never be
+certified.
+"""
+from __future__ import annotations
+
+import io
+import re
+import shutil
+import zipfile
+from pathlib import Path
+
+import openpyxl
+import pytest
+from openpyxl.workbook.defined_name import DefinedName
+
+import ironxl
+from ironxl.adapters.package import SafePackage
+from ironxl.inventory.cells import load_model
+from ironxl.verify import backends as B
+from ironxl.verify import engine_local as L
+from ironxl.verify.verifier import _same
+
+pytestmark = pytest.mark.skipif("formulas" not in B.available(), reason="independent engine not installed")
+
+# reuse the produced output of the mutation suite
+from test_verifier_mutations import SHEET, _mutate, produced  # noqa: E402,F401
+
+
+@pytest.fixture
+def forced_local(monkeypatch):
+    monkeypatch.setattr(B, "WORKBOOK_MODE_MAX", 0)
+
+
+def _diverse_workbook() -> bytes:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Data"
+    rows = [("Rent", 1200.5, "Opex"), ("Software", 300, "Opex"), ("Sales", -5000, "Revenue"),
+            ("Interest", 12.25, "Finance"), ("Utilities", None, "Opex"), ("Grant", 0, "Revenue")]
+    for i, (k, v, g) in enumerate(rows, start=2):
+        ws.cell(i, 1, k)
+        if v is not None:
+            ws.cell(i, 2, v)
+        ws.cell(i, 3, g)
+    ws["E1"] = "text"
+    ws["E2"] = True
+    calc = wb.create_sheet("Calc's")                 # apostrophe in the sheet name
+    formulas = [
+        "=SUM(Data!B2:B7)", "=SUM(Data!B:B)", "=AVERAGE(Data!B2:B7)", "=COUNTA(Data!A2:A7)", "=COUNT(Data!B2:B7)",
+        '=SUMIF(Data!C2:C7,"Opex",Data!B2:B7)', '=VLOOKUP("Sales",Data!A2:C7,2,FALSE)',
+        '=INDEX(Data!B2:B7,MATCH("Interest",Data!A2:A7,0))', '=IF(Data!B4<0,"loss","gain")',
+        "=ROUND(Data!B2/7,2)", "=Data!B6", "=Data!B6+1", '=Data!A2&"-"&Data!C2', "=1/0", "=IFERROR(1/0,-1)",
+        "=MAX(Data!B2:B7)-MIN(Data!B2:B7)", "=Data!E2", "=SUM(Totals)", "=A1*2", "=A19+A1",
+        '=ISBLANK(Data!B6)', "=LEN(Data!E1)", "=ABS(Data!B4)", "=DATE(2026,12,31)", "=YEAR(A24)",
+        '=INDIRECT("Data!B2")', "=OFFSET(Data!B2,1,0)",
+    ]
+    for i, f in enumerate(formulas, start=1):
+        calc.cell(i, 1, f)
+    wb.defined_names["Totals"] = DefinedName("Totals", attr_text="Data!$B$2:$B$4")
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def _inject_caches(raw: bytes, values: dict) -> bytes:
+    """Write the engine's whole-workbook results as the cached values (typed), as Excel would."""
+    zin = zipfile.ZipFile(io.BytesIO(raw))
+    names = {n: i for i, n in enumerate(openpyxl.load_workbook(io.BytesIO(raw)).sheetnames, start=1)}
+    by_part = {}
+    for (s, r, c), v in values.items():
+        by_part.setdefault(f"xl/worksheets/sheet{names[s]}.xml", {})[f"{openpyxl.utils.get_column_letter(c)}{r}"] = v
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zout:
+        for info in zin.infolist():
+            data = zin.read(info.filename)
+            if info.filename in by_part:
+                cells = by_part[info.filename]
+
+                def put(m):
+                    ref = re.search(r'r="([A-Z]+\d+)"', m.group(1)).group(1)
+                    if ref not in cells:
+                        return m.group(0)
+                    v = cells[ref]
+                    tag = re.sub(r'\st="[^"]*"', "", m.group(1))[:-1]
+                    if isinstance(v, bool):
+                        t, txt = ' t="b"', "1" if v else "0"
+                    elif isinstance(v, (int, float)):
+                        t, txt = "", repr(float(v)) if isinstance(v, float) else str(v)
+                    elif isinstance(v, str) and B.is_error(v):
+                        t, txt = ' t="e"', v
+                    elif v is None:
+                        return m.group(0)
+                    else:
+                        t, txt = ' t="str"', str(v).replace("&", "&amp;").replace("<", "&lt;")
+                    return f"{tag}{t}>{m.group(2)}<v>{txt}</v></c>"
+
+                text = re.sub(r"(<c [^>]*>)(<f>[^<]*</f>)(?:<v>[^<]*</v>|<v/>)?</c>", put, data.decode("utf-8"))
+                data = text.encode("utf-8")
+            zout.writestr(info, data)
+    return out.getvalue()
+
+
+def _whole(path: Path, sheets) -> dict:
+    res = B.run_formulas(path, sheets)
+    assert not res.failed, res.failed
+    return res.values
+
+
+def test_local_mode_reproduces_whole_workbook_results(tmp_path):
+    raw = _diverse_workbook()
+    p0 = tmp_path / "w0.xlsx"
+    p0.write_bytes(raw)
+    sheets = ["Data", "Calc's"]
+    whole = _whole(p0, sheets)
+    p1 = tmp_path / "w1.xlsx"
+    p1.write_bytes(_inject_caches(raw, whole))
+    model = load_model(SafePackage(p1.read_bytes(), name="w1.xlsx"))
+    keys = [(s, r, c) for s, r, c, _ in model.formula_cells()]
+    res = B.run_formulas_local(model, keys)
+    assert not res.failed
+    compared = 0
+    for k in keys:
+        if k in res.values:
+            assert k in whole and _same(res.values[k], whole[k]), (k, res.values[k], whole.get(k))
+            compared += 1
+    dynamic = {("Calc's", 26, 1), ("Calc's", 27, 1)}
+    assert dynamic <= set(res.uncovered) and not dynamic & set(res.values)
+    # everything else is covered, including the defined name, the whole-column sum and the error results
+    assert compared == len(keys) - len(dynamic), res.uncovered
+    assert res.values[("Calc's", 14, 1)] == "#DIV/0!"
+    assert res.values[("Calc's", 18, 1)] == pytest.approx(1200.5 + 300 - 5000)
+
+
+def test_local_mode_flags_a_wrong_cache_where_it_originates(tmp_path):
+    raw = _diverse_workbook()
+    p0 = tmp_path / "w0.xlsx"
+    p0.write_bytes(raw)
+    whole = _whole(p0, ["Data", "Calc's"])
+    bad = dict(whole)
+    bad[("Calc's", 1, 1)] = whole[("Calc's", 1, 1)] + 1      # SUM cached off by one
+    p1 = tmp_path / "w1.xlsx"
+    p1.write_bytes(_inject_caches(raw, bad))
+    model = load_model(SafePackage(p1.read_bytes(), name="w1.xlsx"))
+    keys = [(s, r, c) for s, r, c, _ in model.formula_cells()]
+    res = B.run_formulas_local(model, keys)
+    ci = model.get("Calc's", 1, 1)
+    assert not _same(res.values[("Calc's", 1, 1)], ci.cached)          # the corrupted cell itself
+    # its dependants are consistent with their (wrong) input, but the run still fails on the origin
+    assert _same(res.values[("Calc's", 19, 1)], model.get("Calc's", 19, 1).cached)
+
+
+def test_incomplete_supply_is_never_certified(tmp_path, monkeypatch):
+    raw = _diverse_workbook()
+    p0 = tmp_path / "w0.xlsx"
+    p0.write_bytes(raw)
+    p1 = tmp_path / "w1.xlsx"
+    p1.write_bytes(_inject_caches(raw, _whole(p0, ["Data", "Calc's"])))
+    model = load_model(SafePackage(p1.read_bytes(), name="w1.xlsx"))
+    real = L.references_in
+    # IronXL's extractor under-reads the range by one row; the engine's own parse must expose the gap
+    monkeypatch.setattr(L, "references_in", lambda f: real(f.replace("B2:B7", "B2:B6")))
+    key = ("Calc's", 1, 1)
+    res = B.run_formulas_local(model, [key])
+    assert key not in res.values and "not supplied" in res.uncovered[key]
+
+
+def test_incomplete_single_cell_supply_is_never_certified(tmp_path, monkeypatch):
+    raw = _diverse_workbook()
+    p0 = tmp_path / "w0.xlsx"
+    p0.write_bytes(raw)
+    p1 = tmp_path / "w1.xlsx"
+    p1.write_bytes(_inject_caches(raw, _whole(p0, ["Data", "Calc's"])))
+    model = load_model(SafePackage(p1.read_bytes(), name="w1.xlsx"))
+    real = L.references_in
+    # the extractor names the wrong single cell (B5 for B4): the engine reads B4, which was never supplied
+    monkeypatch.setattr(L, "references_in", lambda f: real(f.replace("ABS(Data!B4)", "ABS(Data!B5)")))
+    key = ("Calc's", 23, 1)
+    assert model.get("Calc's", 23, 1).formula == "ABS(Data!B4)"
+    res = B.run_formulas_local(model, [key])
+    assert key not in res.values and "Data!B4" in res.uncovered[key]
+    # several formulas reading one under-supplied range in one job: none certifies (the per-job memo is safe)
+    monkeypatch.setattr(L, "references_in", lambda f: real(f.replace("B2:B7", "B2:B6")))
+    keys = [("Calc's", 1, 1), ("Calc's", 3, 1), ("Calc's", 5, 1), ("Calc's", 16, 1)]
+    res = B.run_formulas_local(model, keys)
+    assert all(k not in res.values and "not supplied" in res.uncovered[k] for k in keys)
+
+def test_cells_on_a_cycle_are_not_covered(tmp_path):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws["A1"], ws["A2"], ws["A3"] = "=A2+1", "=A1+1", "=5"
+    p = tmp_path / "c.xlsx"
+    wb.save(p)
+    model = load_model(SafePackage(p.read_bytes(), name="c.xlsx"))
+    keys = [(s, r, c) for s, r, c, _ in model.formula_cells()]
+    res = B.run_formulas_local(model, keys, cyclic={("Sheet", 1, 1), ("Sheet", 2, 1)})
+    assert set(res.uncovered) >= {("Sheet", 1, 1), ("Sheet", 2, 1)}
+    assert ("Sheet", 1, 1) not in res.values
+
+
+def test_parallel_workers_match_in_process(tmp_path, monkeypatch):
+    raw = _diverse_workbook()
+    p0 = tmp_path / "w0.xlsx"
+    p0.write_bytes(raw)
+    p1 = tmp_path / "w1.xlsx"
+    p1.write_bytes(_inject_caches(raw, _whole(p0, ["Data", "Calc's"])))
+    model = load_model(SafePackage(p1.read_bytes(), name="w1.xlsx"))
+    keys = [(s, r, c) for s, r, c, _ in model.formula_cells()]
+    seq = B.run_formulas_local(model, keys)
+    monkeypatch.setattr(L, "CHUNK", 4)
+    monkeypatch.setenv("IRONXL_ENGINE_WORKERS", "2")
+    par = B.run_formulas_local(model, keys)
+    assert "2 worker processes" in par.mode
+    assert par.values.keys() == seq.values.keys()
+    assert all(_same(par.values[k], seq.values[k]) for k in seq.values)
+    assert par.uncovered.keys() == seq.uncovered.keys()
+
+
+
+def test_a_worker_that_dies_leaves_its_cells_uncovered(tmp_path, monkeypatch):
+    raw = _diverse_workbook()
+    p0 = tmp_path / "w0.xlsx"
+    p0.write_bytes(raw)
+    p1 = tmp_path / "w1.xlsx"
+    p1.write_bytes(_inject_caches(raw, _whole(p0, ["Data", "Calc's"])))
+    model = load_model(SafePackage(p1.read_bytes(), name="w1.xlsx"))
+    keys = [(s, r, c) for s, r, c, _ in model.formula_cells()]
+    seq = B.run_formulas_local(model, keys)
+    real_init = L._WorkerPool.__init__
+
+    def one_dead(self, size):
+        real_init(self, size)
+        self.procs[0].kill()              # a real worker process, killed before it receives any work
+        self.procs[0].wait()
+
+    monkeypatch.setattr(L._WorkerPool, "__init__", one_dead)
+    monkeypatch.setattr(L, "CHUNK", 2)
+    monkeypatch.setenv("IRONXL_ENGINE_WORKERS", "2")
+    par = B.run_formulas_local(model, keys)
+    failed = {k for k, why in par.uncovered.items() if str(why).startswith("worker failed")}
+    assert failed                                         # the dead worker's jobs are reported, not dropped
+    assert not failed & par.values.keys()                 # and none of their cells is certified
+    assert par.values.keys() | par.uncovered.keys() == seq.values.keys() | seq.uncovered.keys()
+    assert all(_same(par.values[k], seq.values[k]) for k in par.values)
+
+# --- through the verifier -------------------------------------------------------------------------------
+def test_local_mode_certifies_correct_output(produced, forced_local):
+    d, plan_path, out = produced
+    shutil.copyfile(out, d / "copy_local.xlsx")
+    rep = ironxl.verify(d / "copy_local.xlsx", plan=plan_path, backends=["formulas"])
+    eng = rep.calc["engines"][0]
+    assert eng["mode"].startswith("local consistency"), eng
+    assert rep.statuses["numerical"] == "verified", rep.human()
+    assert rep.status == "verified"
+
+
+@pytest.mark.parametrize("name,old,new", [
+    ("total", "<f>SUM(B6:B7)</f><v>1141500</v>", "<f>SUM(B6:B7)</f><v>1141501</v>"),
+    ("link", "<f>TB!C7</f><v>63000</v>", "<f>TB!C7</f><v>63001</v>"),
+])
+def test_local_mode_catches_tampered_caches(produced, forced_local, name, old, new):
+    d, plan_path, out = produced
+    dst = d / f"mut_local_{name}.xlsx"
+    _mutate(out, dst, SHEET["IS"], old, new)
+    rep = ironxl.verify(dst, plan=plan_path, backends=["formulas"])
+    st = {c.id: c.status for c in rep.checks}
+    assert st["calculation"] == "fail", rep.human()
+    assert rep.status == "failed"

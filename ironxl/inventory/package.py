@@ -189,6 +189,11 @@ def _workbook_settings(wb) -> dict:
     return out
 
 
+_MAIN_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+_CLEAR_TAGS = frozenset({_MAIN_NS + "c", _MAIN_NS + "row"})
+_CELL_TAGS = _CLEAR_TAGS | {_MAIN_NS + "v", _MAIN_NS + "is", _MAIN_NS + "t"}
+
+
 def _sheet_features(pkg: SafePackage, part: str) -> dict[str, int]:
     """Stream the sheet XML (iterparse) so large sheets do not build a full tree here."""
     import io
@@ -197,6 +202,11 @@ def _sheet_features(pkg: SafePackage, part: str) -> dict[str, int]:
     formula_kinds: Counter = Counter()
     for _ev, el in etree.iterparse(io.BytesIO(data), events=("end",), resolve_entities=False,
                                    no_network=True, huge_tree=False):
+        tag = el.tag
+        if tag in _CELL_TAGS:              # cell, value, inline string, row: by far the most common, never features
+            if tag in _CLEAR_TAGS:
+                el.clear(keep_tail=True)
+            continue
         q = etree.QName(el)
         name = q.localname
         if name == "f":

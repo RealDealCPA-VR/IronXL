@@ -7,6 +7,7 @@ sheet (or 3-D sheet span / external book) and one or two :class:`Coord` endpoint
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 from dataclasses import dataclass, field, replace
 
 MAX_ROW = 1_048_576
@@ -179,38 +180,39 @@ def _split_prefix(text: str) -> tuple[str | None, str | None, str | None, str]:
     return book, (prefix if prefix != "" else None), sheet2, rest
 
 
+@lru_cache(maxsize=1 << 16)
 def parse_ref(text: str) -> Ref | None:
-    """Parse an operand into a Ref. Returns None when it is not a reference (e.g. a defined name)."""
+    """Parse an operand into a Ref. Returns None when it is not a reference (e.g. a defined name).
+    Refs are immutable, so results are memoised (the same reference text is parsed by several phases)."""
     try:
         book, sheet, sheet2, body = _split_prefix(text)
     except ValueError:
         return None
-    ref = _parse_body(book, sheet, sheet2, body)
-    if ref is not None and "!" in text:
-        ref = replace(ref, prefix_text=text[:len(text) - len(body)])
-    return ref
+    prefix = text[:len(text) - len(body)] if "!" in text else None
+    return _parse_body(book, sheet, sheet2, body, prefix)
 
 
-def _parse_body(book, sheet, sheet2, body) -> "Ref | None":
+def _parse_body(book, sheet, sheet2, body, prefix=None) -> "Ref | None":
     if body.upper() == "#REF!":
-        return Ref(sheet, Coord(None, None), None, sheet2, book, is_error=True)
+        return Ref(sheet, Coord(None, None), None, sheet2, book, is_error=True, prefix_text=prefix)
     if ":" in body:
         a, b = body.split(":", 1)
         ca, cb = _parse_coord(a), _parse_coord(b)
         if ca and cb:
-            return Ref(sheet, ca, cb, sheet2, book)
+            return Ref(sheet, ca, cb, sheet2, book, prefix_text=prefix)
         ra, rb = _ROW_RE.match(a), _ROW_RE.match(b)
         if ra and rb:
             return Ref(sheet, Coord(int(ra.group(2)), None, bool(ra.group(1))),
-                       Coord(int(rb.group(2)), None, bool(rb.group(1))), sheet2, book)
+                       Coord(int(rb.group(2)), None, bool(rb.group(1))), sheet2, book, prefix_text=prefix)
         ka, kb = _COLONLY_RE.match(a), _COLONLY_RE.match(b)
         if ka and kb:
             return Ref(sheet, Coord(None, col_to_idx(ka.group(2)), False, bool(ka.group(1))),
-                       Coord(None, col_to_idx(kb.group(2)), False, bool(kb.group(1))), sheet2, book)
+                       Coord(None, col_to_idx(kb.group(2)), False, bool(kb.group(1))), sheet2, book,
+                       prefix_text=prefix)
         return None
     c = _parse_coord(body)
     if c:
-        return Ref(sheet, c, None, sheet2, book)
+        return Ref(sheet, c, None, sheet2, book, prefix_text=prefix)
     return None
 
 

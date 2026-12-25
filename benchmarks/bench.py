@@ -52,29 +52,7 @@ def make_workbook(path: Path, n: int, seed: int = 7) -> list[tuple[str, str, flo
     return rows
 
 
-def peak_rss_mb() -> float:
-    """Peak resident memory of this process (MiB), without third-party packages."""
-    if sys.platform == "win32":
-        import ctypes
-        from ctypes import wintypes
-
-        class PMC(ctypes.Structure):
-            _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
-                        ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
-                        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
-                        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-                        ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
-        pmc = PMC()
-        pmc.cb = ctypes.sizeof(PMC)
-        k32, psapi = ctypes.windll.kernel32, ctypes.windll.psapi
-        k32.GetCurrentProcess.restype = wintypes.HANDLE
-        psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(PMC), wintypes.DWORD]
-        if not psapi.GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
-            return float("nan")
-        return pmc.PeakWorkingSetSize / 2**20
-    import resource
-    r = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    return r / 2**20 if sys.platform == "darwin" else r / 1024
+from ironxl.runtime.resources import peak_rss_mb  # noqa: E402
 
 
 def make_data(path: Path, rows, seed: int = 11) -> None:
@@ -97,6 +75,8 @@ def bench(n: int, tmp: Path) -> dict:
     b = ironxl.learn(ref, out=tmp / f"b_{n}.ixl")
     t["learn"] = time.perf_counter() - s
     rid = b.blueprint.regions[0].id
+    t["cells"] = len(b.blueprint.cells)
+    del b       # each phase loads what it needs, as separate CLI commands would; do not hold the learned blueprint
     ironxl.amend(tmp / f"b_{n}.ixl", {"region_policies": {rid: {"expansion": "authorized"}}})
     s = time.perf_counter()
     p = ironxl.plan(tmp / f"b_{n}.ixl", [data])
@@ -107,10 +87,12 @@ def bench(n: int, tmp: Path) -> dict:
     s = time.perf_counter()
     rep = ironxl.verify(res)
     t["verify"] = time.perf_counter() - s
-    t["cells"] = len(b.blueprint.cells)
+    workers = max([e.get("worker_peak_mb", 0.0) for r in (res.report, rep) for e in r.calc.get("engines", [])]
+                  or [0.0])
     t["workbook_cells"] = 5 * n + 6
     t["status"] = rep.status
     t["peak_mb"] = peak_rss_mb()
+    t["worker_mb"] = workers
     t["engines"] = ",".join(e["name"] for e in rep.calc.get("engines", []) if not e.get("failed")) or "none"
     return t
 
@@ -126,12 +108,14 @@ def main() -> None:
         tmp = Path(d)
         print(f"machine: {platform.processor() or platform.machine()} | cpus {os.cpu_count()} | "
               f"python {platform.python_version()} | {platform.system()}")
-        print("| accounts | workbook cells | learn s | plan s | recreate+verify s | re-verify s | peak MiB | status | engine |")
-        print("|---:|---:|---:|---:|---:|---:|---:|---|---|")
+        print("| accounts | workbook cells | learn s | plan s | recreate+verify s | re-verify s | total s | "
+              "peak MiB (main + engine workers) | status | engine |")
+        print("|---:|---:|---:|---:|---:|---:|---:|---:|---|---|")
         for n in args.rows:
             t = bench(n, tmp)
             print(f"| {n:,} | {t['workbook_cells']:,} | {t['learn']:.2f} | {t['plan']:.2f} | {t['recreate']:.2f} | "
-                  f"{t['verify']:.2f} | {t['peak_mb']:,.0f} | {t['status']} | {t['engines']} |", flush=True)
+                  f"{t['verify']:.2f} | {t['learn'] + t['plan'] + t['recreate']:.1f} | "
+                  f"{t['peak_mb']:,.0f} + {t['worker_mb']:,.0f} | {t['status']} | {t['engines']} |", flush=True)
 
 
 if __name__ == "__main__":

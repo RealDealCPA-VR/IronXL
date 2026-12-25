@@ -9,18 +9,27 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import io
+import types
 from dataclasses import dataclass, field
 
 import openpyxl
+import openpyxl.reader.excel as _xl_excel
+from openpyxl.worksheet._reader import WorksheetReader, WorkSheetParser
 from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
 
 from ..adapters.package import SafePackage
+from ..runtime.resources import building
 from ..errors import InvalidInputError, UnsafeInputError
 from ..formulas.evaluator import Cell, ExcelError
 from ..formulas.references import cell_name, parse_ref
 
 
-@dataclass
+STYLE_ATTRS = ("number_format", "style_key", "bold", "italic", "font_size", "indent", "fill", "border_top",
+               "border_bottom", "locked")
+_DEFAULT_STYLE = ("General", "", False, False, None, 0, None, None, None, True)
+
+
+@dataclass(slots=True)
 class CellInfo:
     row: int
     col: int
@@ -30,18 +39,26 @@ class CellInfo:
     formula_type: str = "normal"    # normal | array | dataTable
     array_ref: str | None = None
     cached: object = None
-    number_format: str = "General"
-    style_key: str = ""
-    bold: bool = False
-    italic: bool = False
-    indent: int = 0
-    fill: str | None = None
-    border_top: str | None = None
-    border_bottom: str | None = None
-    locked: bool = True
     has_comment: bool = False
     hyperlink: str | None = None
-    font_size: float | None = None
+    # the style-derived attributes (STYLE_ATTRS, readable and settable as properties): one tuple shared by every
+    # cell with the same style, instead of ten slots per cell
+    style: tuple = _DEFAULT_STYLE
+
+
+def _style_property(i: int, name: str) -> property:
+    def get(self):
+        return self.style[i]
+
+    def set_(self, v):
+        st = list(self.style)
+        st[i] = v
+        self.style = tuple(st)
+    return property(get, set_, doc=f"style attribute {name!r}")
+
+
+for _i, _n in enumerate(STYLE_ATTRS):
+    setattr(CellInfo, _n, _style_property(_i, _n))
 
 
 @dataclass
@@ -176,13 +193,89 @@ def _color(fill) -> str | None:
         return None
 
 
+# --- single-pass openpyxl read ------------------------------------------------------------------
+# openpyxl's own parser and binding are used unchanged; the only addition is that each formula cell's
+# cached result (exactly what a separate data_only load would read) is captured in the same pass.
+class _CachedValueParser(WorkSheetParser):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.cached: dict[tuple[int, int], tuple[object, str]] = {}
+
+    def parse_cell(self, element):
+        cell = super().parse_cell(element)
+        if cell["data_type"] == "f":
+            col = self.col_counter
+            self.data_only = True
+            try:
+                cv = super().parse_cell(element)
+            finally:
+                self.data_only = False
+                self.col_counter = col
+            self.cached[(cell["row"], cell["column"])] = (cv["value"], cv["data_type"])
+        return cell
+
+
+class _CachedValueWorksheetReader(WorksheetReader):
+    def __init__(self, ws, xml_source, shared_strings, data_only, rich_text):
+        self.ws = ws
+        self.parser = _CachedValueParser(xml_source, shared_strings, data_only, ws.parent.epoch,
+                                         ws.parent._date_formats, ws.parent._timedelta_formats, rich_text)
+        self.tables = []
+        ws._ironxl_cached = self.parser.cached
+
+
+class _ModelReader(_xl_excel.ExcelReader):
+    pass
+
+
+# openpyxl 3.1.5's read_worksheets, verbatim, resolved against a namespace in which WorksheetReader is the
+# capturing reader (no module state is mutated, so concurrent loads stay independent).
+_ModelReader.read_worksheets = types.FunctionType(
+    _xl_excel.ExcelReader.read_worksheets.__code__,
+    {**vars(_xl_excel), "WorksheetReader": _CachedValueWorksheetReader},
+    "read_worksheets")
+
+
+def _read_workbook(raw: bytes):
+    reader = _ModelReader(io.BytesIO(raw), read_only=False, keep_vba=_xl_excel.KEEP_VBA, data_only=False, keep_links=True,
+                          rich_text=False)
+    reader.read()
+    return reader.wb
+
+
+def _style_attrs(cell, cache: dict) -> tuple:
+    """Every CellInfo attribute that depends only on the cell's style, computed once per style array."""
+    try:
+        sid = tuple(cell._style)
+    except Exception:
+        sid = None
+    hit = cache.get(sid) if sid is not None else None
+    if hit is not None:
+        return hit
+    f = cell.font
+    b = cell.border
+    attrs = (cell.number_format or "General", _style_key(cell), bool(f and f.b), bool(f and f.i),
+             float(f.sz) if f and f.sz else None,
+             int(cell.alignment.indent or 0) if cell.alignment else 0, _color(cell.fill),
+             b.top.style if b and b.top else None, b.bottom.style if b and b.bottom else None,
+             bool(cell.protection.locked) if cell.protection else True)
+    if sid is not None:
+        cache[sid] = attrs
+    return attrs
+
+
 def load_model(pkg: SafePackage) -> WorkbookModel:
+    with building():
+        return _load_model(pkg)
+
+
+def _load_model(pkg: SafePackage) -> WorkbookModel:
     scan_xml_safety(pkg)
     try:
-        wb = openpyxl.load_workbook(io.BytesIO(pkg.raw), data_only=False, keep_links=True, rich_text=False)
-        wbv = openpyxl.load_workbook(io.BytesIO(pkg.raw), data_only=True, keep_links=True, rich_text=False)
+        wb = _read_workbook(pkg.raw)
     except Exception as exc:
         raise InvalidInputError(f"{pkg.name}: workbook could not be read: {exc}") from exc
+    date1904 = wb.epoch == openpyxl.utils.datetime.CALENDAR_MAC_1904
     sheets: list[SheetData] = []
     style_cache: dict = {}
     for idx, ws in enumerate(wb.worksheets + list(getattr(wb, "chartsheets", []))):
@@ -192,23 +285,26 @@ def load_model(pkg: SafePackage) -> WorkbookModel:
         if is_chart:
             sheets.append(sd)
             continue
-        wsv = wbv[ws.title]
+        cached_values = getattr(ws, "_ironxl_cached", {})
         sd.protected = bool(ws.protection.sheet)
         sd.merged = [str(r) for r in ws.merged_cells.ranges]
+        cells = sd.cells
+        max_row = max_col = 0
         for (r, c), cell in ws._cells.items():
-            v = cell.value
+            v = cell._value
+            dtype = cell.data_type
             ci = CellInfo(r, c, "blank")
             if isinstance(v, ArrayFormula):
                 ci.kind, ci.formula, ci.formula_type, ci.array_ref = "f", (v.text or "").lstrip("="), "array", v.ref
             elif isinstance(v, DataTableFormula):
                 ci.kind, ci.formula, ci.formula_type = "f", "", "dataTable"
-            elif cell.data_type == "f" and isinstance(v, str):
+            elif dtype == "f" and isinstance(v, str):
                 ci.kind, ci.formula = "f", v[1:] if v.startswith("=") else v
             elif v is None:
                 ci.kind = "blank"
-            elif cell.data_type == "b" or isinstance(v, bool):
+            elif dtype == "b" or isinstance(v, bool):
                 ci.kind, ci.value = "b", bool(v)
-            elif cell.data_type == "e":
+            elif dtype == "e":
                 ci.kind, ci.value = "e", str(v)
             elif isinstance(v, (int, float)):
                 ci.kind, ci.value = "n", v
@@ -217,31 +313,23 @@ def load_model(pkg: SafePackage) -> WorkbookModel:
             else:
                 ci.kind, ci.value = "s", str(v)
             if ci.kind == "f":
-                cv = wsv._cells.get((r, c))
-                cached = cv.value if cv is not None else None
+                cached, cdt = cached_values.get((r, c), (None, None))
                 if isinstance(cached, (dt.datetime, dt.date)):
-                    cached = to_serial(cached, wb.epoch == openpyxl.utils.datetime.CALENDAR_MAC_1904)
-                if cv is not None and cv.data_type == "e" and isinstance(cached, str):
+                    cached = to_serial(cached, date1904)
+                if cdt == "e" and isinstance(cached, str):
                     cached = ExcelError(cached)
                 ci.cached = cached
-            ci.number_format = cell.number_format or "General"
-            ci.style_key = _style_key(cell, style_cache)
-            f = cell.font
-            ci.bold = bool(f and f.b)
-            ci.italic = bool(f and f.i)
-            ci.font_size = float(f.sz) if f and f.sz else None
-            ci.indent = int(cell.alignment.indent or 0) if cell.alignment else 0
-            ci.fill = _color(cell.fill)
-            b = cell.border
-            ci.border_top = b.top.style if b and b.top else None
-            ci.border_bottom = b.bottom.style if b and b.bottom else None
-            ci.locked = bool(cell.protection.locked) if cell.protection else True
+            ci.style = _style_attrs(cell, style_cache)
             ci.has_comment = cell.comment is not None
-            ci.hyperlink = cell.hyperlink.target if cell.hyperlink is not None and cell.hyperlink.target else (
-                cell.hyperlink.location if cell.hyperlink is not None else None)
-            sd.cells[(r, c)] = ci
-            sd.max_row = max(sd.max_row, r)
-            sd.max_col = max(sd.max_col, c)
+            hl = cell.hyperlink
+            if hl is not None:
+                ci.hyperlink = hl.target if hl.target else hl.location
+            cells[(r, c)] = ci
+            if r > max_row:
+                max_row = r
+            if c > max_col:
+                max_col = c
+        sd.max_row, sd.max_col = max_row, max_col
         for r, rd in ws.row_dimensions.items():
             attrs = {k: v for k, v in (("ht", rd.ht), ("hidden", rd.hidden), ("outline", rd.outlineLevel))
                      if v not in (None, False, 0)}
@@ -272,9 +360,21 @@ def load_model(pkg: SafePackage) -> WorkbookModel:
     for ws in wb.worksheets:
         for n, dn in ws.defined_names.items():
             names[(n.lower(), ws.title)] = dn.attr_text
-    model = WorkbookModel(sheets, names, wb.epoch == openpyxl.utils.datetime.CALENDAR_MAC_1904)
+    model = WorkbookModel(sheets, names, date1904)
+    _dispose(wb)
     _add_referenced_blanks(model)
     return model
+
+
+def _dispose(wb) -> None:
+    """Free openpyxl's cell objects now. Cells and worksheets reference each other, so without this the whole
+    workbook graph (a million cells at scale) lingers until the next full garbage collection."""
+    for ws in wb.worksheets:
+        cells = getattr(ws, "_cells", None)
+        if cells is not None:
+            cells.clear()
+        if hasattr(ws, "_ironxl_cached"):
+            ws._ironxl_cached = {}
 
 
 def _add_referenced_blanks(model: WorkbookModel) -> None:
