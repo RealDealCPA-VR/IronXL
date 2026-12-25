@@ -122,13 +122,58 @@ def detect_regions(model: WorkbookModel) -> list[Region]:
     return regions
 
 
-def _detect_sheet(model: WorkbookModel, sd: SheetData) -> list[Region]:
+def _content_cols_by_row(sd: SheetData) -> dict[int, list[int]]:
     cols_by_row: dict[int, list[int]] = defaultdict(list)
-    for (r, c) in sd.cells:
+    for (r, c), ci in sd.cells.items():
         cols_by_row[r].append(c)
     for r in cols_by_row:
         cols_by_row[r].sort()
-    rows = sorted(cols_by_row)
+    return cols_by_row
+
+
+def column_blocks(sd: SheetData) -> list[tuple[list[int], int, int]]:
+    """Split the sheet into 2-D blocks: row *islands* (runs of consecutive non-empty rows) cut into column
+    blocks wherever a column is empty for the whole island. Side-by-side tables become separate blocks."""
+    content: dict[int, set[int]] = defaultdict(set)
+    for (r, c), ci in sd.cells.items():
+        if ci.kind != "blank":
+            content[r].add(c)
+    rows = sorted(content)
+    islands: list[list[int]] = []
+    for r in rows:
+        if islands and r == islands[-1][-1] + 1:
+            islands[-1].append(r)
+        else:
+            islands.append([r])
+    out = []
+    for isl in islands:
+        used = sorted(set().union(*(content[r] for r in isl)))
+        start = prev = used[0]
+        for c in used[1:] + [None]:
+            if c is not None and c == prev + 1:
+                prev = c
+                continue
+            out.append((isl, start, prev))
+            if c is not None:
+                start = prev = c
+    return out
+
+
+def _detect_sheet(model: WorkbookModel, sd: SheetData) -> list[Region]:
+    full = _content_cols_by_row(sd)
+    out = []
+    for island, lo, hi in column_blocks(sd):
+        cols_by_row = defaultdict(list)
+        for r, cs in full.items():
+            sel = [c for c in cs if lo <= c <= hi]
+            if sel:
+                cols_by_row[r] = sel
+        out.extend(_detect_block(model, sd, island, cols_by_row))
+    return out
+
+
+def _detect_block(model: WorkbookModel, sd: SheetData, island: list[int], cols_by_row) -> list[Region]:
+    rows = [r for r in island if r in cols_by_row]
     line_rows = []   # (row, key_col, label, signature)
     for r in rows:
         lab = _row_label(sd, r, cols_by_row)

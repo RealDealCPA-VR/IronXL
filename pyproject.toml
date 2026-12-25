@@ -22,11 +22,14 @@ classifiers = [
 ]
 # Pinned and justified (see docs/security.md#dependencies):
 #   openpyxl - mature, pure-Python OOXML reader used for the *independent* verification read path and inventory.
+#   formulas - independent Excel calculation engine (different authors, no shared code with IronXL's writer);
+#              numerical verification is certified only by an engine the writer does not use.
 #   lxml     - namespace/prefix-preserving XML round-trip for surgical OOXML patching (stdlib ElementTree
 #              rewrites prefixes and drops mc:Ignorable declarations, which corrupts workbooks).
 dependencies = [
   "openpyxl==3.1.5",
   "lxml>=5.2,<7",
+  "formulas==1.3.4",
 ]
 
 [project.optional-dependencies]

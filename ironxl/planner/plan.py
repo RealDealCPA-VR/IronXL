@@ -24,9 +24,11 @@ from ..inventory.capability import blocks_structural
 from ..inventory.cells import load_model
 from ..inventory.package import inventory_package
 from ..ir.bundle import Bundle
-from ..ir.schema import Plan, PlanException, Region, content_hash
+from ..ir.plan_integrity import seal
+from ..ir.schema import Plan, PlanException, Region
 from ..mapping.matcher import RegionMapping, bind, match_records
-from ..mapping.normalize import decimal_to_cell
+from ..mapping.normalize import decimal_to_cell, norm_key
+from .occupancy import check_delete, check_insert
 from ..version import __version__
 
 
@@ -68,24 +70,37 @@ def _now() -> str:
 
 
 def build_plan(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", period: str | None = None,
-               policy: str | None = None, options: dict | None = None) -> Plan:
+               policy: str | None = None, options: dict | None = None,
+               history: dict[str, list[Table]] | None = None) -> Plan:
+    """``history`` maps a period (e.g. "2026") to data tables for that period. Comparative columns are
+    filled only from data whose period equals the column's label (see section 4)."""
     bp = bundle.blueprint
     policy = policy or bp.policy
-    options = options or {}
+    options = dict(options or {})
+    history = {str(k): v for k, v in (history or {}).items()}
     excs: list[PlanException] = []
+    inputs = [dict(t.manifest(), role="current") for t in tables]
+    for y in sorted(history):
+        inputs += [dict(t.manifest(), role=f"history:{y}") for t in history[y]]
     plan = Plan(created=_now(), engine=f"ironxl/{__version__}", policy=policy, blueprint_path=str(bundle_path),
                 blueprint_id=bp.blueprint_id, blueprint_version=bp.version,
                 blueprint_sha256=sha256_file(bundle_path) if bundle_path and Path(bundle_path).exists() else "",
                 reference_sha256=bundle.reference_sha256,
-                params={"period": period, "policy": policy, **options},
-                inputs=[t.manifest() for t in tables])
-    bindings, e1 = bind(bp, tables, period)
-    mappings, ledger, e2 = match_records(bp, tables, bindings, policy)
-    excs += e1 + e2
-    plan.bindings, plan.ledger = bindings, ledger
-
+                params={"period": period, "policy": policy, "options": options,
+                        "history": {y: [t.name for t in history[y]] for y in sorted(history)}},
+                inputs=inputs)
     pkg = SafePackage(bundle.reference, name=bundle.reference_name)
     ref_model = load_model(pkg)
+    bindings, e1 = bind(bp, tables, period)
+    mappings, ledger, e2 = match_records(bp, tables, bindings, policy, model=ref_model)
+    excs += e1 + e2
+    hist_values, hist_ledger, hist_excs, hist_bindings = _history_values(bp, history, policy, ref_model)
+    excs += hist_excs
+    plan.bindings, plan.ledger = bindings + hist_bindings, ledger + hist_ledger
+    all_tables = list(tables) + [t for y in sorted(history) for t in history[y]]
+    columns, col_excs = _column_dispositions(bp, all_tables, plan.bindings)
+    excs += col_excs
+
     inv = inventory_package(pkg)
     ref_eval = Evaluator(ref_model)
     regions = {r.id: r for r in bp.regions}
@@ -98,6 +113,8 @@ def build_plan(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", pe
     inserts: dict[tuple[str, int], StructOp] = {}
     new_rows_plan = []       # (op key, index in op, region, record match, mirror_of)
     deletes: dict[str, set[int]] = defaultdict(set)
+    delete_owner: dict[tuple[str, int], Region] = {}
+    delete_keys: dict[tuple[str, int], str] = {}
     for rm in mappings:
         reg = rm.region
         news = [m for m in rm.matches if m.status == "new"]
@@ -120,17 +137,32 @@ def build_plan(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", pe
                                               f"{mir.sheet} section '{mir.title}' has no aggregate formula; dependent "
                                               f"formulas reference rows individually and will not include "
                                               f"'{m.raw_key}'", [f"{mir.sheet}!R{mir.first_row}"], region_id=mir.id))
-        if reg.absence == "remove":
+        if reg.absence == "remove" and rm.binding is not None:     # no source bound != records absent
             for row in rm.absent:
                 deletes[reg.sheet].add(row.row)
+                delete_owner[(reg.sheet, row.row)] = reg
+                delete_keys[(reg.sheet, row.row)] = row.key
                 for mir in mirrors.get(reg.id, []):
                     for mrow in _mirror_rows_linking(ref_model, mir, reg.sheet, row.row):
                         deletes[mir.sheet].add(mrow)
+                        delete_owner[(mir.sheet, mrow)] = mir
+                        delete_keys[(mir.sheet, mrow)] = row.key
     struct_ops: list[StructOp] = list(inserts.values())
     for sheet, rows in deletes.items():
         for start, cnt in _runs(sorted(rows)):
-            struct_ops.append(StructOp(sheet, "delete", start, cnt, reason="absent records removed per approved "
-                                       "absence policy"))
+            owners = {delete_owner[(sheet, r)].id for r in range(start, start + cnt)}
+            # one op per owning region so each deletion is authorised by exactly one rule
+            if len(owners) == 1:
+                reg0 = delete_owner[(sheet, start)]
+                struct_ops.append(StructOp(sheet, "delete", start, cnt, region_id=reg0.id,
+                                           reason=f"absent records removed per approved absence policy of {reg0.id}"
+                                           if reg0.kind == "records" else
+                                           f"rows linking to removed records of {reg0.source_region}"))
+            else:
+                for r in range(start, start + cnt):
+                    reg0 = delete_owner[(sheet, r)]
+                    struct_ops.append(StructOp(sheet, "delete", r, 1, region_id=reg0.id,
+                                               reason=f"absent record removed per approved policy of {reg0.id}"))
     struct_ops.sort(key=lambda o: (o.sheet, -o.at, 0 if o.kind == "delete" else 1))
     mapper = RowMapper(struct_ops)
     op_index = {(o.sheet, o.at): i for i, o in enumerate(struct_ops) if o.kind == "insert"}
@@ -151,6 +183,23 @@ def build_plan(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", pe
     if feats.get("signatures") and not options.get("allow_signature_invalidation"):
         excs.append(PlanException("blocked-signature", "blocking", "unsupported",
                                   "workbook is digitally signed; any edit invalidates the signature"))
+    # 2b. two-dimensional collision analysis: full-row edits must not touch anything outside the region
+    del_auth: dict[tuple[str, int], tuple[list, dict]] = {}
+    for o in struct_ops:
+        reg = regions.get(o.region_id) if o.region_id else None
+        if reg is None:
+            continue
+        if o.kind == "insert":
+            col = check_insert(ref_model, reg, o.at)
+        else:
+            auth, col = check_delete(ref_model, reg, set(range(o.at, o.at + o.count)))
+            del_auth[(o.sheet, o.at)] = (auth, {"region": reg.id, "rule": o.reason,
+                                                "keys": sorted(delete_keys.get((o.sheet, r), "")
+                                                               for r in range(o.at, o.at + o.count))})
+        if col is not None:
+            excs.append(PlanException(f"collision-{o.sheet}-{o.kind}-{o.at}", "blocking", "structural_collision",
+                                      col.reason + "; IronXL fails closed instead of damaging neighbouring content",
+                                      col.cells, region_id=reg.id))
     for sheet, rows in deletes.items():
         sd = ref_model.by_name[sheet]
         for (r, c), ci in sd.cells.items():
@@ -171,6 +220,11 @@ def build_plan(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", pe
     for o in struct_ops:
         d = {"op": "insert_rows" if o.kind == "insert" else "delete_rows", "sheet": o.sheet, "at": o.at,
              "count": o.count, "reason": o.reason}
+        if o.kind == "delete":
+            auth, why = del_auth.get((o.sheet, o.at), ([], {}))
+            d["region_id"] = o.region_id
+            d["authorized_cells"] = auth
+            d["authorization"] = why
         if o.kind == "insert":
             d["exemplar_row"] = o.exemplar_row
             if o.extension:
@@ -200,7 +254,7 @@ def build_plan(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", pe
         sums = {f.id: Decimal(0) for f in inputs}
         mapped_by_row = {}
         absent_rows = {r.row for r in rm.absent}
-        conflicted_rows = {r.row for r in rm.conflicted}
+        conflicted_rows = {r.row for r in rm.conflicted} | {r.row for r in rm.unaddressable}
         for m in rm.matches:
             if m.status in ("mapped", "aggregated"):
                 mapped_by_row.setdefault(m.target.row, []).append(m)
@@ -235,6 +289,16 @@ def build_plan(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", pe
                             missing_seeds.add((reg.sheet, rr.row, f.col))
                             missing_final.append(cell)
                             continue
+                    if len(vals) > 1 and any(v is None for v in vals):
+                        excs.append(PlanException(f"partial-agg-{cell}", "review", "incomplete_aggregate",
+                                                  f"{rr.key} / {f.header or f.id}: {len(vals)} source records are "
+                                                  f"summed but {sum(v is None for v in vals)} have no value; the "
+                                                  "total would be understated, so it is left unknown",
+                                                  [cell], region_id=reg.id))
+                        ops.append(_setv(reg.sheet, frow, f.col, None, "blank", "incomplete aggregate"))
+                        missing_seeds.add((reg.sheet, rr.row, f.col))
+                        missing_final.append(cell)
+                        continue
                     total = sum((v for v in vals if v is not None), Decimal(0))
                     guard_cell(reg.sheet, rr.row, f.col)
                     ops.append(_setv(reg.sheet, frow, f.col, str(total), "number",
@@ -249,7 +313,7 @@ def build_plan(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", pe
                     missing_seeds.add((reg.sheet, rr.row, f.col))
                     missing_final.append(cell)
                 else:
-                    pol = reg.absence
+                    pol = reg.absence if (rm.binding is not None and f.id in rm.binding.field_map) else "flag"
                     if pol == "zero":
                         ops.append(_setv(reg.sheet, frow, f.col, "0", "number", "zero-if-absent (approved policy)"))
                         excs.append(PlanException(f"zero-{cell}", "info", "policy_applied",
@@ -277,6 +341,7 @@ def build_plan(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", pe
         expected["regions"][reg.id] = {"sheet": reg.sheet, "sums": {k: str(v) for k, v in sums.items()}}
 
     insert_cursor = defaultdict(int)
+    new_hist_rows: list[tuple] = []      # (mirror region, historical field, final row, record match, source region)
     for (key, reg, m, src_reg) in new_rows_plan:
         idx = op_index[key]
         frow = mapper.inserted_rows(idx)[insert_cursor[key]]
@@ -327,53 +392,113 @@ def build_plan(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", pe
                     ops.append({"op": "fill_formula", "sheet": reg.sheet, "row": frow, "col": f.col,
                                 "from_row": ex_final, "reason": f"repeat pattern {f.pattern}"})
                 elif f.role == "historical":
-                    excs.append(PlanException(f"nohist-{reg.id}-{m.key}-{f.id}", "info", "no_comparative",
-                                              f"no prior-period comparative for new line '{m.raw_key}' "
-                                              f"(prior-period column); left blank", [f"{reg.sheet}!{cell_name(frow, f.col)}"],
-                                              region_id=reg.id))
+                    new_hist_rows.append((reg, f, frow, m, src_reg))
 
-    # ---- 4. historical columns -------------------------------------------------------------------------
+    # ---- 4. comparative (historical) columns ----------------------------------------------------------
+    # A comparative column labelled FY(Y) must hold FY(Y) data, and nothing else. After relabelling, a column
+    # learned as FY(Yf) is labelled FY(Yf + delta); its data must come from a source *for that period*:
+    # a reference column whose learned period equals it, or a history dataset supplied for it.
+    ref_period = int(bp.period.reference) if (bp.period.reference or "").isdigit() else None
+    target = int(period) if period and str(period).isdigit() else ref_period
+    delta = (target - ref_period) if (target is not None and ref_period is not None) else 0
     hist_headers_frozen: set[str] = set()
+    expected["historical"] = []
     for reg in bp.regions:
         for f in reg.fields:
             if f.role != "historical":
                 continue
-            pol = (bp.rules.historical.get(f"{reg.id}:{f.id}") or bp.rules.region_policies.get(reg.id, {})
-                   .get("fields", {}).get(f.id, {}) or {}).get("policy") or \
-                bp.rules.region_policies.get(reg.id, {}).get("historical")
+            pol = _hist_policy(bp, reg, f)
             header_cell = f"{reg.sheet}!{cell_name(reg.header_row, f.col)}" if reg.header_row else None
-            if pol == "rollforward":
-                cur = next((x for x in reg.fields if x.role in ("link", "input")), None)
-                for rr in reg.rows:
-                    frow = fin(reg.sheet, rr.row)
-                    if frow is None or cur is None:
-                        continue
-                    try:
-                        val = ref_eval.value(reg.sheet, rr.row, cur.col)
-                    except Exception:
-                        val = None
-                    if isinstance(val, (int, float)) and not isinstance(val, bool):
-                        ops.append(_setv(reg.sheet, frow, f.col, repr(float(val)) if val != int(val) else str(int(val)),
-                                         "number", f"rollforward: prior period = reference {cur.header or cur.id}"))
-                    else:
-                        ops.append(_setv(reg.sheet, frow, f.col, None, "blank", "rollforward source unavailable"))
-            elif pol == "clear":
+            fy = int(f.period) if (f.period or "").isdigit() else None
+            if pol in (None, "retain"):
+                if header_cell:
+                    hist_headers_frozen.add(header_cell)
+                if pol is None:
+                    excs.append(PlanException(f"hist-{header_cell or reg.id + f.id}", "review", "historical_policy",
+                                              f"historical column '{f.header}' in {reg.sheet} has no approved policy; "
+                                              "values and header retained unchanged", [header_cell] if header_cell else [],
+                                              region_id=reg.id,
+                                              proposal={"rule": "historical", "key": f"{reg.id}:{f.id}",
+                                                        "options": ["rollforward", "retain", "clear"]}))
+                expected["historical"].append(_hist_expect(reg, f, fin, header_cell, fy, fy, "reference-retained",
+                                                           pol or "unresolved", frozen=True))
+                continue
+            label = fy + delta if fy is not None else None
+            if pol == "clear":
                 for rr in reg.rows:
                     frow = fin(reg.sheet, rr.row)
                     if frow is not None:
                         ops.append(_setv(reg.sheet, frow, f.col, None, "blank", "historical cleared per policy"))
-            elif pol == "retain":
+                expected["historical"].append(_hist_expect(reg, f, fin, header_cell, label, None, "cleared", pol))
+                continue
+            # rollforward
+            if fy is None or (delta and header_cell not in set(bp.period.cells)):
+                excs.append(PlanException(f"hist-period-{reg.id}-{f.id}", "review", "historical_period",
+                                          f"comparative column '{f.header}' in {reg.sheet}: its period label could not "
+                                          "be identified, so its data cannot be matched to a period; left unchanged",
+                                          [header_cell] if header_cell else [], region_id=reg.id))
                 if header_cell:
                     hist_headers_frozen.add(header_cell)
-            else:
-                if header_cell:
-                    hist_headers_frozen.add(header_cell)
-                excs.append(PlanException(f"hist-{header_cell or reg.id + f.id}", "review", "historical_policy",
-                                          f"historical column '{f.header}' in {reg.sheet} has no approved policy; "
-                                          "values and header retained unchanged", [header_cell] if header_cell else [],
-                                          region_id=reg.id,
-                                          proposal={"rule": "historical", "key": f"{reg.id}:{f.id}",
-                                                    "options": ["rollforward", "retain", "clear"]}))
+                continue
+            if delta == 0:
+                expected["historical"].append(_hist_expect(reg, f, fin, header_cell, fy, fy, "reference-retained", pol))
+                continue
+            src = _hist_source(reg, f, label, regions, hist_values)
+            written = 0
+            if src is None:
+                excs.append(PlanException(f"hist-missing-{reg.id}-{f.id}", "review", "historical_unavailable",
+                                          f"comparative column '{f.header}' in {reg.sheet} becomes FY{label}, but no "
+                                          f"FY{label} data is available (the reference holds "
+                                          f"{_ref_periods(reg)}); supply it with history={{'{label}': [...]}} / "
+                                          f"--history {label}=FILE. Cells left blank, never filled from another year",
+                                          [header_cell] if header_cell else [], region_id=reg.id,
+                                          proposal={"supply_history": str(label)}))
+            for rr in reg.rows:
+                frow = fin(reg.sheet, rr.row)
+                if frow is None:
+                    continue
+                cell = f"{reg.sheet}!{cell_name(frow, f.col)}"
+                val, prov = (None, None) if src is None else _hist_value(src, reg, rr, ref_eval, ref_model, regions)
+                if val is None:
+                    ops.append(_setv(reg.sheet, frow, f.col, None, "blank",
+                                     f"FY{label} comparative unavailable" + (f" for '{rr.key}'" if src else "")))
+                    missing_seeds.add((reg.sheet, rr.row, f.col))
+                    missing_final.append(cell)
+                    if src is not None:
+                        excs.append(PlanException(f"hist-gap-{cell}", "review", "historical_unavailable",
+                                                  f"no FY{label} value for '{rr.key}' in {src['label']}; left blank",
+                                                  [cell], region_id=reg.id))
+                    continue
+                op = _setv(reg.sheet, frow, f.col, str(val), "number", f"FY{label} comparative from {src['label']}")
+                op["provenance"] = dict(prov, period=str(label))
+                ops.append(op)
+                expected["written"][cell] = str(val)
+                written += 1
+            for (mreg, mf, frow, m, src_reg) in new_hist_rows:
+                if mreg.id != reg.id or mf.id != f.id:
+                    continue
+                cell = f"{reg.sheet}!{cell_name(frow, f.col)}"
+                val, prov = (None, None)
+                if src is not None and src["kind"] == "dataset":
+                    val, prov = _hist_lookup(src, norm_key(m.raw_key), mreg, regions)
+                if val is None:
+                    excs.append(PlanException(f"nohist-{reg.id}-{m.key}-{f.id}", "info", "no_comparative",
+                                              f"no FY{label} comparative for new line '{m.raw_key}'"
+                                              f"{'' if src is None else ' in ' + src['label']}; left blank",
+                                              [cell], region_id=reg.id))
+                    continue
+                op = _setv(reg.sheet, frow, f.col, str(val), "number", f"FY{label} comparative from {src['label']}")
+                op["provenance"] = dict(prov, period=str(label))
+                ops.append(op)
+                expected["written"][cell] = str(val)
+            expected["historical"].append(_hist_expect(reg, f, fin, header_cell, label,
+                                                       label if src is not None else None,
+                                                       src["label"] if src else "unavailable", pol))
+    for (mreg, mf, frow, m, src_reg) in new_hist_rows:
+        if _hist_policy(bp, mreg, mf) != "rollforward" or delta == 0:
+            excs.append(PlanException(f"nohist-{mreg.id}-{m.key}-{mf.id}", "info", "no_comparative",
+                                      f"no comparative for new line '{m.raw_key}' (column '{mf.header}'); left blank",
+                                      [f"{mreg.sheet}!{cell_name(frow, mf.col)}"], region_id=mreg.id))
 
     # ---- 5. period relabel -----------------------------------------------------------------------------
     if period:
@@ -422,6 +547,8 @@ def build_plan(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", pe
 
     # ---- 7. finalise ---------------------------------------------------------------------------------
     expected["missing_cells"] = sorted(set(missing_final))
+    expected["columns"] = columns
+    expected["accounting"] = _value_accounting(all_tables, plan.ledger, columns)
     expected["row_counts"] = {}
     for reg in bp.regions:
         n_del = sum(1 for rr in reg.rows if fin(reg.sheet, rr.row) is None)
@@ -435,8 +562,195 @@ def build_plan(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", pe
     plan.row_maps = {s: [[o["at"], o["count"] if o["op"] == "insert_rows" else -o["count"]]
                          for o in ops if o["op"] in ("insert_rows", "delete_rows") and o["sheet"] == s]
                      for s in struct_sheets}
-    plan.plan_id = "plan-" + content_hash(plan, exclude=Plan.VOLATILE_FIELDS)[:16]
-    return plan
+    return seal(plan)
+
+
+def _hist_policy(bp, reg: Region, f) -> str | None:
+    return (bp.rules.historical.get(f"{reg.id}:{f.id}") or bp.rules.region_policies.get(reg.id, {})
+            .get("fields", {}).get(f.id, {}) or {}).get("policy") or \
+        bp.rules.region_policies.get(reg.id, {}).get("historical")
+
+
+def _ref_periods(reg: Region) -> str:
+    ps = sorted({f.period for f in reg.fields if f.period})
+    return ", ".join(f"FY{p}" for p in ps) or "no labelled periods"
+
+
+def _hist_expect(reg, f, fin, header_cell, label, source_period, source, policy, frozen=False) -> dict:
+    hc = None
+    if header_cell and reg.header_row:
+        fr = fin(reg.sheet, reg.header_row)
+        hc = f"{reg.sheet}!{cell_name(fr, f.col)}" if fr else None
+    return {"region": reg.id, "field": f.id, "col": f.col, "header_cell": hc, "learned_period": f.period,
+            "label_period": None if label is None else str(label),
+            "source_period": None if source_period is None else str(source_period),
+            "source": source, "policy": policy, "frozen": frozen}
+
+
+def _hist_source(reg: Region, f, label: int, regions: dict, hist_values: dict) -> dict | None:
+    """Where FY(label) data for this comparative column comes from, or None."""
+    if str(label) in hist_values:
+        if reg.kind == "mirror":
+            lf = next((x for x in reg.fields if x.role == "link"), None)
+            src_reg = regions.get(reg.source_region) if reg.source_region else None
+            if lf is None or src_reg is None:
+                return None
+            sf = next((x for x in src_reg.fields if x.col == lf.link_col and x.role == "input"), None)
+            vals = hist_values[str(label)].get(src_reg.id)
+            if sf is None or vals is None:
+                return None
+            return {"kind": "dataset", "label": f"FY{label} history data ({vals['table']})", "values": vals,
+                    "field": sf.id, "sign": lf.link_sign, "link_field": lf, "source_region": src_reg.id}
+        vals = hist_values[str(label)].get(reg.id)
+        cur = [x for x in reg.fields if x.role == "input"]
+        if vals is not None and len(cur) == 1:
+            return {"kind": "dataset", "label": f"FY{label} history data ({vals['table']})", "values": vals,
+                    "field": cur[0].id, "sign": 1, "link_field": None, "source_region": reg.id}
+        return None
+    same = [x for x in reg.fields if x.period == str(label) and x.role in ("link", "input", "historical")]
+    if len(same) == 1:
+        g = same[0]
+        return {"kind": "reference", "label": f"reference column {g.header or g.id} (FY{label})", "field_spec": g}
+    return None
+
+
+def _hist_value(src: dict, reg: Region, rr, ref_eval, ref_model, regions) -> tuple:
+    if src["kind"] == "reference":
+        g = src["field_spec"]
+        try:
+            val = ref_eval.value(reg.sheet, rr.row, g.col)
+        except Exception:
+            return None, None
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return None, None
+        d = Decimal(repr(val)) if isinstance(val, float) else Decimal(val)
+        d = d.normalize() if d == d.to_integral_value() else d
+        return _dec_str(d), {"source": "reference", "cell": f"{reg.sheet}!{cell_name(rr.row, g.col)}"}
+    key = rr.key
+    if reg.kind == "mirror":
+        from ..infer.regions import link_target
+        lf = src["link_field"]
+        ci = ref_model.get(reg.sheet, rr.row, lf.col)
+        lt = link_target(ci.formula, reg.sheet) if ci is not None and ci.formula else None
+        sreg = regions[src["source_region"]]
+        if lt:
+            srow = next((x for x in sreg.rows if x.row == lt[1]), None)
+            key = srow.key if srow else key
+    return _hist_lookup(src, norm_key(key), reg, regions)
+
+
+def _hist_lookup(src: dict, nkey: str | None, reg, regions) -> tuple:
+    rec = src["values"]["by_key"].get(nkey) if nkey else None
+    if rec is None or rec["values"].get(src["field"]) is None:
+        return None, None
+    v = rec["values"][src["field"]] * src["sign"]
+    return _dec_str(v), {"source": "dataset", "table": rec["table"], "line": rec["line"], "key": rec["raw_key"],
+                         "field": src["field"], "sign": src["sign"]}
+
+
+def _dec_str(d: Decimal) -> Decimal:
+    if d == d.to_integral_value():
+        return d.quantize(Decimal(1))
+    return d.normalize()
+
+
+def _history_values(bp, history: dict, policy: str, model=None):
+    """Map each history dataset with the same bindings/rules as current data -> values by region and key."""
+    out: dict[str, dict] = {}
+    ledger_all, excs_all, binds_all = [], [], []
+    for year in sorted(history):
+        tabs = history[year]
+        hb, he = bind(bp, tabs, year)
+        hm, hl, he2 = match_records(bp, tabs, hb, policy, model=model)
+        for e in he + he2:
+            if e.kind in ("conflict", "ambiguous", "invalid_value", "unbound_table", "missing_field"):
+                e.id = f"h{year}-{e.id}"
+                e.message = f"[FY{year} history] {e.message}"
+                excs_all.append(e)
+        for le in hl:
+            le.note = (le.note + "; " if le.note else "") + f"FY{year} history"
+        ledger_all += hl
+        for b in hb:
+            b.evidence.append(f"history period {year}")
+        binds_all += hb
+        per_region = {}
+        for rm in hm:
+            if rm.binding is None:
+                continue
+            by_key = {}
+            for m in rm.matches:
+                if m.status in ("mapped", "new"):
+                    k = norm_key(m.target.key) if m.target else norm_key(m.raw_key)
+                    by_key[k] = {"values": dict(m.values), "table": m.table, "line": m.line,
+                                 "raw_key": None if m.raw_key is None else str(m.raw_key)}
+            per_region[rm.region.id] = {"table": rm.binding.table, "by_key": by_key}
+        out[year] = per_region
+    return out, ledger_all, excs_all, binds_all
+
+
+def _column_dispositions(bp, tables: list[Table], bindings) -> tuple[dict, list[PlanException]]:
+    """Every source column is consumed by a binding, excluded by an approved rule, empty, or unresolved."""
+    out, excs = {}, []
+    by_table = {}
+    for b in bindings:
+        by_table.setdefault(b.table, []).append(b)
+    for t in tables:
+        base = t.name.split("@FY")[0]
+        excluded = set(bp.rules.ignore_columns.get("*", [])) | set(bp.rules.ignore_columns.get(base, [])) | \
+            set(bp.rules.ignore_columns.get(t.name, []))
+        uses: dict[str, str] = {}
+        for b in by_table.get(t.name, []):
+            uses[b.key_column] = "key"
+            if b.group_column:
+                uses[b.group_column] = "group"
+            for fid, c in b.key_columns.items():
+                uses.setdefault(c, f"identity:{fid}")
+            for fid, c in b.field_map.items():
+                uses[c] = f"field:{b.region_id}:{fid}"
+        disp = {}
+        for c in t.columns:
+            nonnull = sum(1 for r in t.rows if r.get(c) not in (None, ""))
+            if c in uses:
+                disp[c] = uses[c]
+            elif c in excluded:
+                disp[c] = "excluded:ignore_columns"
+            elif nonnull == 0:
+                disp[c] = "empty"
+            else:
+                disp[c] = "unconsumed"
+                if t.name in by_table:
+                    excs.append(PlanException(f"unconsumed-{t.name}-{c}", "review", "unconsumed_column",
+                                              f"source column '{c}' of {t.name} ({nonnull} values) is not used by any "
+                                              "binding; bind it or approve ignore_columns so no data is dropped "
+                                              "silently", [f"{t.name}:{c}"],
+                                              proposal={"rule": "ignore_columns", "table": base, "column": c}))
+        out[t.name] = disp
+    return out, excs
+
+
+def _value_accounting(tables: list[Table], ledger, columns: dict) -> dict:
+    """Counts of non-null source values by disposition (consumed / excluded / unresolved)."""
+    status = {(e.table, e.line): e.status for e in ledger}
+    acc = {}
+    for t in tables:
+        c = {"consumed": 0, "excluded": 0, "unresolved": 0, "ignored": 0}
+        disp = columns.get(t.name, {})
+        for row, line in zip(t.rows, t.lines):
+            st_ = status.get((t.name, line), "quarantined")
+            for col in t.columns:
+                if row.get(col) in (None, ""):
+                    continue
+                d = disp.get(col, "unconsumed")
+                if d.startswith("excluded") or d == "empty":
+                    c["excluded"] += 1
+                elif st_ == "ignored":
+                    c["ignored"] += 1
+                elif d == "unconsumed" or st_ in ("quarantined", "conflict"):
+                    c["unresolved"] += 1
+                else:
+                    c["consumed"] += 1
+        acc[t.name] = c
+    return acc
 
 
 def rm_has(fid: str, mappings: list[RegionMapping], reg: Region) -> bool:

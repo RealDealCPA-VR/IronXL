@@ -252,6 +252,8 @@ class Rules:
     historical: dict[str, dict[str, Any]] = field(default_factory=dict)       # "Sheet!col" -> {policy}
     invariants: list[Invariant] = field(default_factory=list)
     ignore_keys: list[str] = field(default_factory=list)
+    ignore_columns: dict[str, list[str]] = field(default_factory=dict)        # table name|"*" -> columns excluded
+    key_fields: dict[str, list[str]] = field(default_factory=dict)            # region_id -> identity field ids
 
 
 @dataclass
@@ -342,6 +344,9 @@ class Binding:
     group_column: Optional[str] = None
     confidence: float = 0.0
     evidence: list[str] = field(default_factory=list)
+    key_columns: dict[str, str] = field(default_factory=dict)     # identity field id -> source column
+    identity: list[str] = field(default_factory=list)             # identity field ids, in order
+    period: Optional[str] = None                                  # data period this binding feeds
 
 
 @dataclass
@@ -366,8 +371,9 @@ class Plan:
     incomplete: list[str] = field(default_factory=list)
     expected: dict = field(default_factory=dict)
     row_maps: dict = field(default_factory=dict)     # sheet -> list of [old_row, new_row|None]
+    content_sha256: str = ""   # seal over every field except created/plan_id/content_sha256
 
-    VOLATILE_FIELDS = ("created", "plan_id")
+    VOLATILE_FIELDS = ("created", "plan_id", "content_sha256")
 
 
 @dataclass
@@ -393,6 +399,7 @@ class Report:
     blueprint_id: str = ""
     blueprint_version: int = 0
     calc: dict = field(default_factory=dict)
+    statuses: dict = field(default_factory=dict)   # structural | numerical | semantic -> verified/review/failed
     checks: list[Check] = field(default_factory=list)
     summary: dict = field(default_factory=dict)
     exceptions: list[dict] = field(default_factory=list)

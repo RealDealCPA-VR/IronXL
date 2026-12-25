@@ -26,10 +26,12 @@ class Table:
     lines: list[int] = field(default_factory=list)     # source line/row number of each data row
     sha256: str = ""
     format: str = ""
+    malformed: dict[int, str] = field(default_factory=dict)   # line -> problem (record kept but quarantined)
 
     def manifest(self) -> dict:
         return {"name": self.name, "source": self.source, "format": self.format, "sha256": self.sha256,
-                "columns": self.columns, "rows": len(self.rows)}
+                "columns": self.columns, "rows": len(self.rows),
+                "malformed": {str(k): v for k, v in sorted(self.malformed.items())}}
 
 
 def load_tables(sources, *, limits: Limits | None = None) -> list[Table]:
@@ -59,12 +61,21 @@ def load_tables(sources, *, limits: Limits | None = None) -> list[Table]:
 def records_table(name: str, records: list[dict]) -> Table:
     cols: list[str] = []
     for r in records:
+        if not isinstance(r, dict):
+            continue
         for k in r:
             if k not in cols:
                 cols.append(str(k))
     data = json.dumps(records, sort_keys=True, default=str).encode()
-    return Table(name, "<python>", cols, [dict(r) for r in records], list(range(1, len(records) + 1)),
-                 sha256_bytes(data), "records")
+    t = Table(name, "<python>", cols, [dict(r) if isinstance(r, dict) else {} for r in records], list(range(1, len(records) + 1)),
+              sha256_bytes(data), "records")
+    for i, r in enumerate(records, start=1):
+        if not isinstance(r, dict):
+            t.malformed[i] = "record is not an object"
+            t.rows[i - 1] = {}
+        elif any(isinstance(v, (dict, list)) for v in r.values()):
+            t.malformed[i] = "record holds nested values that cannot be placed in a cell"
+    return t
 
 
 def load_path(path, *, limits: Limits) -> list[Table]:
@@ -109,6 +120,10 @@ def _csv(p: Path, raw: bytes, digest: str, delim: str | None) -> Table:
         for j, col in enumerate(header):
             v = r[j] if j < len(r) else None
             rec[col] = None if v is None or v.strip() == "" else v
+        if len(r) > len(header) and any(x.strip() for x in r[len(header):]):
+            t.malformed[i] = f"{len(r)} fields for {len(header)} columns: values beyond the header would be lost"
+        elif len(r) < len(header):
+            t.malformed[i] = f"{len(r)} fields for {len(header)} columns: record is truncated"
         t.rows.append(rec)
         t.lines.append(i)
     return t

@@ -277,3 +277,26 @@ if __name__ == "__main__":  # pragma: no cover
     write_csv(out / "tb_2026.csv", *tb_2026_rows())
     write_csv(out / "monthly_2026.csv", *monthly_2026_rows())
     print(json.dumps({"written": str(out)}))
+
+
+def side_by_side(path: str | Path, *, side_rows: int = 9, side_below: bool = False) -> Path:
+    """Two independent tables sharing worksheet rows: accounts in A:B, a rate table in E:F."""
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Data"
+    _header(ws, 1, ["Account", "Amount"])
+    accts = [("Cash", 1000), ("Receivables", 2500), ("Inventory", 4200), ("Prepaids", 300), ("Equipment", 9000),
+             ("Deposits", 150)]
+    for i, (a, v) in enumerate(accts, start=2):
+        ws.cell(i, 1, a)
+        ws.cell(i, 2, v)
+    ws.cell(8, 1, "Total")
+    ws.cell(8, 2, "=SUM(B2:B7)")
+    top = 12 if side_below else 1
+    ws.cell(top, 5, "Code").font = Font(bold=True)
+    ws.cell(top, 6, "Rate").font = Font(bold=True)
+    for j in range(side_rows):
+        ws.cell(top + 1 + j, 5, f"R{j + 1:02d}")
+        ws.cell(top + 1 + j, 6, round(0.01 * (j + 1), 2))
+    wb.save(path)
+    return Path(path)

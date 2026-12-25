@@ -26,3 +26,17 @@ jobs:
       - run: pip install -e ".[dev]"
       - run: python -m pytest -q
       - run: python examples/annual_report/run_example.py
+
+  libreoffice:
+    name: native calculation · LibreOffice
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libreoffice-calc
+      - run: pip install -e ".[dev]"
+      - run: python -m pytest -q tests/test_verifier_mutations.py -rs
+      - name: LibreOffice backend must not be skipped
+        run: python -c "import ironxl.verify.backends as b; assert 'libreoffice' in b.available()"

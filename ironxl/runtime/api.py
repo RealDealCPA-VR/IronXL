@@ -9,20 +9,23 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import uuid
 from collections import Counter
 from pathlib import Path
 
 from ..adapters.data import Table, load_tables
-from ..errors import InvalidInputError
+from ..errors import InvalidInputError, OutputExistsError, PreconditionError, VerificationError
 from ..infer.compile import apply_rules, compile_blueprint, now_iso
-from ..ir.bundle import Bundle, load_bundle, save_bundle
+from ..ir.bundle import Bundle, atomic_write, load_bundle, save_bundle
+from ..ir.plan_integrity import PlanIntegrityError, check_seal, load_plan_json
 from ..ir.schema import (Blueprint, Invariant, Plan, Report, Rules, VersionEntry, from_dict, pretty_json,
                          to_jsonable)
 from ..limits import Limits
 from ..planner.plan import build_plan
 from ..verify.diff import diff_workbooks
 from ..verify.verifier import verify as _verify
-from ..writer.recreate import RecreateResult, execute
+from ..writer.recreate import RecreateResult, ReviewRequiredError, execute
 from .trace import emit
 
 ALLOWED = {"expansion": {"none", "proposed", "authorized"}, "absence": {"flag", "zero", "remove", "carryforward"},
@@ -93,34 +96,74 @@ def explain_cell(blueprint, ref: str) -> dict:
 
 
 # --- plan ------------------------------------------------------------------------------------------
-def plan(blueprint, data, *, period: str | int | None = None, policy: str | None = None,
-         out: str | Path | None = None, options: dict | None = None, limits: Limits | None = None) -> Plan:
-    b, path = _bundle(blueprint)
+def _as_list(data) -> list:
     if isinstance(data, (str, Path, dict, Table)):
-        data = [data]
-    tables = load_tables([str(d) if isinstance(d, Path) else d for d in data], limits=limits)
+        return [data]
+    return list(data)
+
+
+def _load_history(history, limits) -> dict[str, list[Table]]:
+    out: dict[str, list[Table]] = {}
+    for year, srcs in (history or {}).items():
+        y = str(year)
+        if not y.isdigit():
+            raise InvalidInputError(f"history period {year!r} must be a year such as 2026")
+        tabs = load_tables([str(d) if isinstance(d, Path) else d for d in _as_list(srcs)], limits=limits)
+        for t in tabs:
+            if "@FY" not in t.name:
+                t.name = f"{t.name}@FY{y}"
+        out[y] = tabs
+    return out
+
+
+def plan(blueprint, data, *, period: str | int | None = None, policy: str | None = None,
+         out: str | Path | None = None, options: dict | None = None, limits: Limits | None = None,
+         history: dict | None = None) -> Plan:
+    """``history`` supplies data for earlier periods, e.g. ``{"2026": ["tb_2026.csv"]}``. Comparative columns
+    are filled only from data for the period they are labelled with."""
+    b, path = _bundle(blueprint)
+    tables = load_tables([str(d) if isinstance(d, Path) else d for d in _as_list(data)], limits=limits)
+    hist = _load_history(history, limits)
     p = build_plan(b, tables, bundle_path=path, period=str(period) if period is not None else None,
-                   policy=policy, options=options)
-    p._bundle = b  # type: ignore[attr-defined]
+                   policy=policy, options=options, history=hist)
+    p._bundle, p._tables, p._history = b, tables, hist  # type: ignore[attr-defined]
     if out:
-        Path(out).write_text(pretty_json(p), encoding="utf-8")
+        atomic_write(Path(out), pretty_json(p).encode("utf-8"))
     emit("plan", {"plan_id": p.plan_id, "status": p.status, "ops": len(p.operations),
                   "exceptions": len(p.exceptions)})
     return p
 
 
 def load_plan(path: str | Path) -> Plan:
-    try:
-        return from_dict(Plan, json.loads(Path(path).read_text(encoding="utf-8")))
-    except (OSError, ValueError) as exc:
-        raise InvalidInputError(f"cannot read plan {path}: {exc}") from exc
+    """Load a serialised plan: strict schema validation plus seal check (any modification is rejected)."""
+    return load_plan_json(path)
 
 
-def _plan_and_bundle(p) -> tuple[Plan, Bundle, str]:
+def _contained(path: str | Path, workspace: str | Path | None, what: str) -> Path:
+    p = Path(path)
+    if workspace is None:
+        return p
+    root = Path(workspace).resolve()
+    rp = (root / p).resolve() if not p.is_absolute() else p.resolve()
+    if rp != root and root not in rp.parents:
+        raise PlanIntegrityError(f"{what} {str(path)!r} is outside the workspace")
+    return rp
+
+
+def _plan_and_bundle(p, workspace=None) -> tuple[Plan, Bundle, str]:
     if isinstance(p, (str, Path)):
-        p = load_plan(p)
+        p = load_plan(_contained(p, workspace, "plan"))
+    elif isinstance(p, Plan):
+        check_seal(p)
+    else:
+        raise InvalidInputError("expected a Plan or a path to a plan JSON file")
     b = getattr(p, "_bundle", None)
     path = p.blueprint_path
+    if path:
+        _contained(path, workspace, "blueprint referenced by the plan")
+    for inp in p.inputs:
+        if inp.get("source") and inp["source"] != "<python>":
+            _contained(inp["source"], workspace, "data source referenced by the plan")
     if b is None:
         if not path:
             raise InvalidInputError("plan does not reference a saved blueprint bundle")
@@ -128,32 +171,117 @@ def _plan_and_bundle(p) -> tuple[Plan, Bundle, str]:
     return p, b, path
 
 
+def _reload_inputs(p: Plan, limits=None) -> tuple[list[Table], dict[str, list[Table]]]:
+    """Re-read every input named by the plan from disk, in the original order, and check its hash."""
+    cur_srcs, hist_srcs = [], {}
+    for inp in p.inputs:
+        src = inp.get("source")
+        if not src or src == "<python>":
+            raise PlanIntegrityError("this plan was built from in-memory records and cannot be re-derived from disk; "
+                                     "execute the Plan object returned by ironxl.plan()")
+        role = inp.get("role", "current")
+        bucket = cur_srcs if role == "current" else hist_srcs.setdefault(role.split(":", 1)[1], [])
+        if src not in bucket:
+            bucket.append(src)
+    tables = load_tables(cur_srcs, limits=limits)
+    hist = _load_history(hist_srcs, limits)
+    return tables, hist
+
+
+def _revalidate(p: Plan, b: Bundle, path: str, *, limits=None) -> None:
+    """Re-derive the plan from the bundle and hashed inputs; execution requires the identical seal."""
+    tables = getattr(p, "_tables", None)
+    hist = getattr(p, "_history", None)
+    if tables is None:
+        tables, hist = _reload_inputs(p, limits)
+    by_name = {t.name: t for t in list(tables) + [t for ts in (hist or {}).values() for t in ts]}
+    for inp in p.inputs:
+        t = by_name.get(inp["name"])
+        if t is None:
+            raise PreconditionError(f"input table {inp['name']!r} named by the plan is no longer present")
+        if t.sha256 != inp.get("sha256"):
+            raise PreconditionError(f"input {inp.get('source')} changed since the plan was made")
+    params = p.params or {}
+    again = build_plan(b, list(tables), bundle_path=path, period=params.get("period"), policy=params.get("policy"),
+                       options=params.get("options") or {}, history=hist or {})
+    if again.content_sha256 != p.content_sha256:
+        raise PlanIntegrityError("the plan does not match what the planner derives now from the same blueprint, "
+                                 "inputs and policies; re-run `ironxl plan`",
+                                 details={"plan": p.plan_id, "derived": again.plan_id})
+
+
+def _in_memory(p: Plan) -> dict:
+    tabs = list(getattr(p, "_tables", None) or []) + [t for ts in (getattr(p, "_history", None) or {}).values()
+                                                       for t in ts]
+    return {t.name: t for t in tabs}
+
+
 # --- recreate / verify -------------------------------------------------------------------------------
-def recreate(plan_obj, output: str | Path, *, allow_partial: bool = False, overwrite: bool = False) -> RecreateResult:
-    p, b, path = _plan_and_bundle(plan_obj)
-    res = execute(p, b, output, bundle_path=path or None, allow_partial=allow_partial, overwrite=overwrite)
-    res._plan, res._bundle = p, b  # type: ignore[attr-defined]
-    emit("recreate", {"run_id": res.run_id, "plan_id": p.plan_id, "partial": res.partial})
+def recreate(plan_obj, output: str | Path, *, allow_partial: bool = False, overwrite: bool = False,
+             workspace: str | Path | None = None, report_out: str | Path | None = None,
+             backends: list[str] | None = None) -> RecreateResult:
+    """Execute a plan, verify the result, and only then publish it at ``output``.
+
+    The workbook is written to a private staging file next to ``output`` and verified there. A verified
+    result is atomically renamed into place. A review result is published only with ``allow_partial``
+    (and is never certified). A failed result is moved to ``.ironxl-quarantine/`` and raises."""
+    p, b, path = _plan_and_bundle(plan_obj, workspace)
+    out = _contained(output, workspace, "output")
+    if out.exists() and not overwrite:
+        raise OutputExistsError(f"{out} already exists (pass overwrite to replace it)")
+    ref = getattr(b, "path", None)
+    if ref and out.resolve() == Path(ref).resolve():
+        raise OutputExistsError("refusing to write over the blueprint bundle")
+    _revalidate(p, b, path)
+    run_id = "run-" + uuid.uuid4().hex[:12]
+    staging = out.parent / f".{out.name}.{run_id}.staging.xlsx"
+    try:
+        res = execute(p, b, staging, bundle_path=path or None, allow_partial=allow_partial, overwrite=True)
+        res.run_id = run_id
+        rep = _verify(staging, p, b, run_id=run_id, backends=backends, in_memory=_in_memory(p))
+    except BaseException:
+        staging.unlink(missing_ok=True)
+        raise
+    rep.output_path = str(out)
+    report_path = Path(report_out) if report_out else Path(str(out) + ".report.json")
+    if rep.status == "verified" or (rep.status == "review_required" and allow_partial):
+        os.replace(staging, out)
+        res.output_path = str(out)
+        atomic_write(report_path, pretty_json(rep).encode("utf-8"))
+    else:
+        qdir = out.parent / ".ironxl-quarantine"
+        qdir.mkdir(exist_ok=True)
+        qpath = qdir / f"{out.stem}.{run_id}{out.suffix or '.xlsx'}"
+        os.replace(staging, qpath)
+        rep.output_path = str(qpath)
+        atomic_write(qdir / f"{out.stem}.{run_id}.report.json", pretty_json(rep).encode("utf-8"))
+        emit("recreate", {"run_id": run_id, "plan_id": p.plan_id, "status": rep.status, "promoted": False})
+        err = VerificationError if rep.status == "failed" else ReviewRequiredError
+        raise err(f"output not published: verification {rep.status}; quarantined at {qpath}",
+                  details={"report": to_jsonable(rep), "quarantine": str(qpath)})
+    res._plan, res._bundle, res.report = p, b, rep  # type: ignore[attr-defined]
+    emit("recreate", {"run_id": run_id, "plan_id": p.plan_id, "partial": res.partial, "status": rep.status})
     return res
 
 
-def verify(result, *, blueprint=None, plan=None, report_out: str | Path | None = None) -> Report:
+def verify(result, *, blueprint=None, plan=None, report_out: str | Path | None = None,
+           workspace: str | Path | None = None, backends: list[str] | None = None) -> Report:
     if isinstance(result, RecreateResult):
         out = result.output_path
         p = plan or getattr(result, "_plan", None)
         b = getattr(result, "_bundle", None)
         run_id = result.run_id
     else:
-        out, p, b, run_id = str(result), plan, None, None
+        out, p, b, run_id = str(_contained(result, workspace, "output")), plan, None, None
     if p is None:
         raise InvalidInputError("verify needs the plan that produced the output")
-    p, pb, _ = _plan_and_bundle(p)
+    p, pb, _ = _plan_and_bundle(p, workspace)
     if blueprint is not None:
         b, _ = _bundle(blueprint)
     b = b or pb
-    rep = _verify(out, p, b, run_id=run_id)
+    rep = _verify(out, p, b, run_id=run_id, backends=backends, in_memory=_in_memory(p))
     if report_out:
-        Path(report_out).write_text(pretty_json(rep), encoding="utf-8")
+        atomic_write(Path(report_out), pretty_json(rep).encode("utf-8"))
     emit("verify", {"run_id": rep.run_id, "status": rep.status,
                     "checks": {c.id: c.status for c in rep.checks}})
     return rep

@@ -52,19 +52,35 @@ def test_section10_review_draft_then_verified(tmp_path, reference, amended, data
     assert str(tb.data_validations.dataValidation[0].sqref) == "B4:B12"
 
 
-def test_reuse_blueprint_with_new_dataset_no_manual_mapping(tmp_path, amended):
-    """Next year: same blueprint, new data, no LLM, no rule changes."""
+def test_reuse_blueprint_with_new_dataset_no_manual_mapping(tmp_path, amended, data2026):
+    """Two years on: same blueprint, new data, no LLM, no rule changes. The FY2026 comparative column must hold
+    FY2026 data: the 2025 reference cannot supply it, so the plan asks for it, and uses it once supplied."""
     hdr, rows = G.tb_2026_rows(include_insurance=True)
     rows = [[round(r[0] * 1.07, 2), r[1], r[2]] for r in rows]
     tb = G.write_csv(tmp_path / "tb_2027.csv", hdr, rows)
     mon = G.write_csv(tmp_path / "m_2027.csv", ["month", "expenses", "revenue"],
                       [[f"2027-{i:02d}", 60000 + i, 90000 + i] for i in range(1, 10)])
     p = ironxl.plan(amended, [tb, mon], period="2027")
+    assert p.status == "review"
+    assert any(e.kind == "historical_unavailable" and "FY2026" in e.message for e in p.exceptions)
+    # comparative cells are blank, never 2025 values under a 2026 label
+    hist_ops = [o for o in p.operations if o["op"] == "set_value" and o["sheet"] == "Income Statement"
+                and o["col"] == 3 and o["row"] > 3]
+    assert hist_ops and all(o["type"] == "blank" for o in hist_ops)
+
+    p = ironxl.plan(amended, [tb, mon], period="2027", history={"2026": [data2026["tb_full"]]})
     assert p.status == "ready", [e.message for e in p.exceptions]
     rep = ironxl.verify(ironxl.recreate(p, tmp_path / "fy2027.xlsx"))
     assert rep.status == "verified", rep.human()
     wb = openpyxl.load_workbook(tmp_path / "fy2027.xlsx")
-    assert wb["Income Statement"]["A2"].value.endswith("2027")
+    inc = wb["Income Statement"]
+    assert inc["A2"].value.endswith("2027") and inc["B3"].value == "FY2027" and inc["C3"].value == "FY2026"
+    fy26 = {r[1]: r[0] for r in G.tb_2026_rows(include_insurance=True)[1]}
+    assert inc["C6"].value == fy26["Sales Revenue"]            # FY2026 actuals, not the reference's FY2025
+    assert inc["C21"].value == fy26["Software"]                 # new line gets its FY2026 comparative too
+    for o in p.operations:
+        if o["op"] == "set_value" and o.get("provenance"):
+            assert o["provenance"]["period"] == "2026"
 
 
 def test_noop_round_trip_is_identical(tmp_path, bundle_path, reference):
