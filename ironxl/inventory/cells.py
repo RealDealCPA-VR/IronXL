@@ -145,7 +145,19 @@ def scan_xml_safety(pkg: SafePackage) -> None:
                                        details={"part": name})
 
 
-def _style_key(c) -> str:
+def _style_key(c, cache: dict | None = None) -> str:
+    """Content hash of a cell's effective style. Cells sharing an identical style array share the computed
+    key (the content, not the index, is hashed, so keys compare across workbooks)."""
+    if cache is not None:
+        try:
+            sid = tuple(c._style)
+        except Exception:
+            sid = None
+        if sid is not None:
+            k = cache.get(sid)
+            if k is None:
+                k = cache[sid] = _style_key(c)
+            return k
     try:
         parts = (repr(c.font), repr(c.fill), repr(c.border), c.number_format, repr(c.alignment),
                  repr(c.protection))
@@ -172,6 +184,7 @@ def load_model(pkg: SafePackage) -> WorkbookModel:
     except Exception as exc:
         raise InvalidInputError(f"{pkg.name}: workbook could not be read: {exc}") from exc
     sheets: list[SheetData] = []
+    style_cache: dict = {}
     for idx, ws in enumerate(wb.worksheets + list(getattr(wb, "chartsheets", []))):
         is_chart = ws.__class__.__name__ == "Chartsheet"
         sd = SheetData(ws.title, wb.sheetnames.index(ws.title) if ws.title in wb.sheetnames else idx,
@@ -212,7 +225,7 @@ def load_model(pkg: SafePackage) -> WorkbookModel:
                     cached = ExcelError(cached)
                 ci.cached = cached
             ci.number_format = cell.number_format or "General"
-            ci.style_key = _style_key(cell)
+            ci.style_key = _style_key(cell, style_cache)
             f = cell.font
             ci.bold = bool(f and f.b)
             ci.italic = bool(f and f.i)

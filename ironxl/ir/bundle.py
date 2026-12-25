@@ -17,8 +17,8 @@ import zipfile
 from pathlib import Path
 
 from ..adapters.package import sha256_bytes
-from ..errors import InvalidInputError, OutputExistsError, UnsafeInputError
-from .schema import Blueprint, from_dict, pretty_json
+from ..errors import InvalidInputError, OutputExistsError, UnsafeInputError, UnsupportedOperationError
+from .schema import Blueprint, from_dict, to_jsonable
 
 BUNDLE_SCHEMA = "ironxl.bundle/1"
 _MAX_BUNDLE_PART = 512 * 1024 * 1024
@@ -35,6 +35,10 @@ class Bundle:
     @property
     def reference_sha256(self) -> str:
         return sha256_bytes(self.reference)
+
+
+def _compact(obj) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
 def save_bundle(bundle: Bundle, path: str | Path, *, overwrite: bool = True) -> str:
@@ -56,13 +60,24 @@ def save_bundle(bundle: Bundle, path: str | Path, *, overwrite: bool = True) -> 
         "data_bearing_parts": [f"reference/workbook.{ext}", "blueprint.json (cell values, cached results)"],
         "history_versions": sorted(bundle.history),
     }
+    # compact canonical JSON: a blueprint records every relevant cell (~250 bytes each), so indentation alone
+    # would double the size of a million-cell bundle
+    parts = {
+        "manifest.json": json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8"),
+        "blueprint.json": _compact(to_jsonable(bp)),
+        manifest["reference_part"]: bundle.reference,
+    }
+    for v, data in sorted(bundle.history.items()):
+        parts[f"history/v{v}.json"] = _compact(data)
+    for name, data in parts.items():
+        if len(data) > _MAX_BUNDLE_PART:   # never write a bundle that load_bundle would refuse
+            raise UnsupportedOperationError(
+                f"{name} would be {len(data) / 2**20:.0f} MiB, over the {_MAX_BUNDLE_PART // 2**20} MiB per-part "
+                "limit; split the workbook or raise the limit deliberately")
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("manifest.json", json.dumps(manifest, indent=2, sort_keys=True))
-        zf.writestr("blueprint.json", pretty_json(bp))
-        zf.writestr(manifest["reference_part"], bundle.reference)
-        for v, data in sorted(bundle.history.items()):
-            zf.writestr(f"history/v{v}.json", json.dumps(data, sort_keys=True, indent=1))
+        for name, data in parts.items():
+            zf.writestr(name, data)
     atomic_write(p, buf.getvalue())
     return sha256_bytes(buf.getvalue())
 
