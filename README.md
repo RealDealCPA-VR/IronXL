@@ -294,25 +294,36 @@ Details: [docs/security.md](docs/security.md)
 
 ## ✦ Benchmarks
 
-Synthetic ledger + linked statement (`python benchmarks/bench.py`). Windows 11, 24 logical CPUs, Python 3.13.
-Every run ended `verified`.
+Synthetic ledger + linked statement (`python benchmarks/bench.py --cells 100000 1000000`). Windows 11, 24 logical CPUs,
+Python 3.13. `recreate+verify` includes independent recomputation of every formula. Every run ended `verified`.
 
-| Accounts | Relevant cells | learn | plan | recreate | verify |
-|---:|---:|---:|---:|---:|---:|
-| 1,000 | 5,009 | 0.45 s | 0.93 s | 0.11 s | 0.55 s |
-| 10,000 | 50,009 | 4.77 s | 9.73 s | 1.33 s | 6.19 s |
-| 25,000 | 125,009 | 12.54 s | 25.16 s | 3.42 s | 16.67 s |
+| Workbook cells | learn | plan | recreate+verify | peak memory |
+|---:|---:|---:|---:|---:|
+| 100,006 | 10.0 s | 21.4 s | 42.7 s | 1.6 GiB |
+| 1,000,006 | 99.4 s | 201.2 s | 403.3 s | 14.4 GiB |
+
+The million-cell run is correct but slower and heavier than the PRD targets (5 min, 4 GB). Details and causes are in
+[docs/quality-gates.md](docs/quality-gates.md#benchmarks).
+
+<img src="docs/assets/divider.svg" width="100%" alt="">
 
 ## ✦ Status, honestly
 
-IronXL **v0.4.0** passes **74 tests**: unit, golden, end-to-end, adversarial and Hypothesis property tests.
-The tests cover the tokenizer round-trip, structural translation, mapping policies, the writer, the verifier and every interface.
-Outputs are checked by an independent openpyxl re-read and IronXL's own package inspection. **They have not yet been
-opened in Microsoft Excel or LibreOffice by the test suite.** A native calculation and render backend is on the roadmap.
-Gate-by-gate status, including what is *not* yet measured: [docs/quality-gates.md](docs/quality-gates.md).
+IronXL **v0.5.0** passes **143 tests** (unit, golden, end-to-end, adversarial, mutation, differential and Hypothesis
+property tests) on Windows, macOS and Linux × Python 3.10–3.13, plus a CI job that recomputes outputs in
+**LibreOffice**. The design goal is that IronXL never produces a confidently wrong workbook: what it cannot establish
+independently, it sends to review.
 
-**Roadmap:** native Excel/LibreOffice backend · held-out mapping benchmark · column-axis structural edits ·
-sanitised blueprint export · optional consented semantic assist.
+- **Verified independently:** every output is recomputed by the `formulas` engine (and LibreOffice where installed),
+  re-read by a different XML reader, re-translated by a second formula translator, and reconciled against a second
+  reading of the source files. 16 kinds of seeded corruption are each caught.
+- **Measured:** mapping precision is 100% on 800 synthetic cases (0 wrong bindings; 18% of held-out cases go to review).
+- **Not done:** Microsoft Excel is not driven as a backend. Column insertion and partial-row shifts fail closed.
+  Crosstab, transposed and multi-row-header regions are not detected. There is no client blueprint library or
+  semantic assist.
+
+Every capability, with its status and evidence: [docs/capability-matrix.md](docs/capability-matrix.md#engine-capabilities-evidence)
+· gate-by-gate status: [docs/quality-gates.md](docs/quality-gates.md).
 
 ## ✦ Repository layout
 
