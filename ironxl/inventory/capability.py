@@ -80,8 +80,8 @@ MATRIX: dict[str, tuple[str, str, bool]] = {
     "unknown_parts": (CAP_PRESERVE, "unrecognised parts kept byte-identical", False),
     "column_insertion": (CAP_UNSUPPORTED, "horizontal expansion is not yet certified", False),
     "recalculation": (CAP_BACKEND, "caches refreshed by the built-in engine (~70 functions); certification "
-                                   "needs an independent engine: `formulas` package (bundled) or LibreOffice "
-                                   "headless. Microsoft Excel is not driven", False),
+                                   "needs an independent engine: `formulas` package (bundled), LibreOffice "
+                                   "headless, or Microsoft Excel (Windows desktop, opt-in)", False),
 }
 
 

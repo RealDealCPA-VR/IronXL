@@ -566,7 +566,7 @@ def _numerical(rep, out_path, out_model, ref_model, fmap, backends, incomplete, 
                             f"{len(formula_cells)} formulas; {len(mism)} inconsistent; {unver} outside the built-in "
                             "subset (not used for certification)", mism[:30]))
     names = [s.name for s in out_model.sheets]
-    chosen = B.available() if backends is None else [b for b in backends if b in ("formulas", "libreoffice")]
+    chosen = B.available() if backends is None else [b for b in backends if b in ("formulas", "libreoffice", "excel")]
     cyclic = {k for comp in graph.cycles() for k in comp} if len(formula_cells) > B.WORKBOOK_MODE_MAX else set()
     results = [B.run(b, out_path, names, model=out_model, cyclic=cyclic) for b in chosen]
     good = [res for res in results if res.available and not res.failed]

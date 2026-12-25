@@ -69,4 +69,16 @@ Optional, not a Python dependency: **LibreOffice** (`soffice` on `PATH` or `IRON
 throw-away profile that forces "always recalculate" on load, on a private copy of the output, with a timeout. It is
 installed from the distribution's package manager in CI only.
 
+Optional, Windows desktop only: **Microsoft Excel** through COM (`pywin32`), used only when asked for
+(`--backend excel`, or `IRONXL_EXCEL=1` to include it automatically). Each run starts a separate hidden Excel
+instance (`DispatchEx`, never the user's running Excel) in a worker process (`python -m ironxl.verify.excel_worker`),
+opens a private copy read-only with macros forced off (`AutomationSecurity` = force disable), events, alerts and
+link updates off, recalculates it fully and closes it without saving. The worker reports the Excel process id; on a
+timeout the parent ends that process only, after checking it is still `EXCEL.EXE`. Excel is not sandboxed the way
+LibreOffice's throw-away profile is, so workbooks that could make it reach the network or run code are refused
+before Excel starts (their formulas go to review): external links, data connections, query tables, linked data
+types, data models, VBA, Excel 4 macro sheets, ActiveX, embedded objects, and `WEBSERVICE`, `RTD`, `CALL`,
+`REGISTER`, `IMAGE`, `STOCKHISTORY`, `TRANSLATE`, `DETECTLANGUAGE`, `PY`, `COPILOT` and `CUBE*` functions.
+Microsoft does not support unattended server-side Office automation; this backend is for desktops.
+
 Dev-only: `pytest`, `hypothesis`.

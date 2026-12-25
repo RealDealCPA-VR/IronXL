@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.7.0 — 2026-12-25
+
+- **Microsoft Excel as an independent calculation backend** (Windows desktop, opt-in: `--backend excel` or
+  `IRONXL_EXCEL=1`; `pip install ironxl[excel]` adds `pywin32`). A separate hidden Excel instance in a worker
+  process opens a private read-only copy with macros forced off and links never updated, recalculates it fully
+  (`CalculateFullRebuild`), returns every formula result and closes without saving; on a timeout only that Excel
+  process is ended. Workbooks that could make Excel reach the network or run code (external links, connections,
+  data types, data models, VBA, macro sheets, ActiveX, embedded objects, web/cloud/RTD/CALL functions) are refused
+  before Excel starts → review.
+- Tested against real Excel 16: values and error codes, certification of a correct output, a tampered cache caught,
+  refusals never start Excel, no process left behind; the whole suite also passes with Excel joining every
+  verification. Fake-worker tests cover hangs, crashes and garbled replies (nothing certified) on every platform.
+  CI runners have no Office, so Excel is exercised locally only.
+- 1M cells: Excel recomputes 200,003 formulas in 65 s (the bundled engine: 23 s); 100k: 1.9 s (3.9 s).
+
 ## 0.6.0 — 2026-12-25
 
 Scale release: the million-cell targets, without weakening verification.

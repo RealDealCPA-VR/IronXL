@@ -234,9 +234,15 @@ never published: it is quarantined next to its evidence.
 | semantic | Generated formulas and links | a new line whose formula, or link target record, isn't the one it must be |
 | semantic | Source reconciliation (independent re-read) | dropped, duplicated, invented or stale values; unused source columns |
 | semantic | Period provenance | FY2025 data under an FY2026 label |
-| numerical | Independent engine (`formulas`, LibreOffice) | cached results that don't recompute; new Excel errors. No engine → never `verified` |
+| numerical | Independent engine (`formulas`, LibreOffice, Microsoft Excel) | cached results that don't recompute; new Excel errors. No engine → never `verified` |
 
 Every check is proven by a seeded mutation in `tests/test_verifier_mutations.py`.
+
+To have Microsoft Excel recompute outputs as well (Windows with desktop Excel; `pip install ironxl[excel]` adds
+`pywin32`), pass
+`--backend excel` (repeatable alongside `--backend formulas`), or set `IRONXL_EXCEL=1` to add it to every
+verification. It runs a separate hidden Excel on a private read-only copy with macros off, and refuses workbooks
+that could reach the network or run code (those formulas go to review). Details: [docs/security.md](docs/security.md).
 
 Exit codes: **0** verified · **2** review · **3** unsupported or unsafe · **4** verification failure · **5** I/O or invalid input.
 
@@ -311,16 +317,17 @@ million cells in under 5 minutes and 4 GB, engine workers included. Details in
 
 ## ✦ Status, honestly
 
-IronXL **v0.6.0** passes **192 tests** (unit, golden, end-to-end, adversarial, mutation, differential and Hypothesis
+IronXL **v0.7.0** passes **223 tests** (unit, golden, end-to-end, adversarial, mutation, differential and Hypothesis
 property tests) on Windows, macOS and Linux × Python 3.10–3.13, plus a CI job that recomputes outputs in
 **LibreOffice**. The design goal is that IronXL never produces a confidently wrong workbook: what it cannot establish
 independently, it sends to review.
 
-- **Verified independently:** every output is recomputed by the `formulas` engine (and LibreOffice where installed),
+- **Verified independently:** every output is recomputed by the `formulas` engine (and by LibreOffice or Microsoft Excel where installed),
   re-read by a different XML reader, re-translated by a second formula translator, and reconciled against a second
   reading of the source files. 16 kinds of seeded corruption are each caught.
 - **Measured:** mapping precision is 100% on 800 synthetic cases (0 wrong bindings; 18% of held-out cases go to review).
-- **Not done:** Microsoft Excel is not driven as a backend. Column insertion and partial-row shifts fail closed.
+- **Not done:** Microsoft Excel is tested on a Windows desktop only (CI runners have no Office). Column insertion and
+  partial-row shifts fail closed.
   Crosstab, transposed and multi-row-header regions are not detected. There is no client blueprint library or
   semantic assist.
 
@@ -340,7 +347,7 @@ ironxl/
   planner/    operations · policies · occupancy/collision analysis
   writer/     OOXML patcher · recreate
   verify/     verifier · independent translator (shadow) · source re-reader · reconciliation ·
-              positional objects · calculation backends (formulas, LibreOffice) · diff
+              positional objects · calculation backends (formulas, LibreOffice, Excel) · diff
   runtime/    API · CLI · MCP · batch · sanitised export · trace
   ui/         local three-screen app
 tests/        fixtures (synthetic generator with ground truth) · unit · e2e · security · property

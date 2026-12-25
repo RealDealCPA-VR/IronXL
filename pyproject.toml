@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ironxl"
-version = "0.6.0"
+version = "0.7.0"
 description = "Semantic Workbook Compiler: learn an Excel workbook once, recreate it with new data, verify every result."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -34,6 +34,8 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "hypothesis>=6.100"]
+# Microsoft Excel as a calculation backend (Windows desktop with Excel installed): COM automation
+excel = ["pywin32>=306; sys_platform == 'win32'"]
 
 [project.scripts]
 ironxl = "ironxl.runtime.cli:main"

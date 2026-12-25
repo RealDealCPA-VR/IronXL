@@ -88,7 +88,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--verify", action="store_true", help=argparse.SUPPRESS)   # always verified now
     s.add_argument("--workspace", help="refuse any plan, input or output path outside this directory")
     s.add_argument("--report", help="evidence file (default <out>.report.json)")
-    s.add_argument("--backend", action="append", choices=["formulas", "libreoffice"],
+    s.add_argument("--backend", action="append", choices=["formulas", "libreoffice", "excel"],
                    help="independent calculation engine(s) (default: every one available)")
     s.add_argument("--json", action="store_true")
 
@@ -97,7 +97,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--plan", required=True)
     s.add_argument("--report")
     s.add_argument("--workspace")
-    s.add_argument("--backend", action="append", choices=["formulas", "libreoffice"])
+    s.add_argument("--backend", action="append", choices=["formulas", "libreoffice", "excel"])
     s.add_argument("--json", action="store_true")
 
     s = sub.add_parser("export", help="write a sanitised, data-free template bundle")

@@ -8,16 +8,22 @@ shares no code with the writer:
 * ``libreoffice`` - LibreOffice Calc, headless: the file is recalculated with the user profile forced to
                     "always recalculate" OOXML on load, saved, and its cached results are read back.
 
-Microsoft Excel itself is not driven (no automation on this platform without Excel installed); the
-capability matrix states this. Each backend returns values for every formula cell it evaluated; a backend
-that is missing, times out or cannot evaluate a cell leaves those cells *unverified*, never verified.
+* ``excel``       - Microsoft Excel (Windows desktop, COM automation), opt-in: a separate hidden instance in a
+                    worker process opens a private read-only copy with macros forced off and links never
+                    updated, recalculates it fully and reads the results back. Workbooks that could make Excel
+                    reach the network or run code are refused before Excel sees them.
+
+Each backend returns values for every formula cell it evaluated; a backend that is missing, times out or
+cannot evaluate a cell leaves those cells *unverified*, never verified.
 """
 from __future__ import annotations
 
 import datetime as dt
 import os
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 from dataclasses import dataclass, field
@@ -62,7 +68,140 @@ def available() -> list[str]:
         pass
     if soffice_path():
         out.append("libreoffice")
+    if os.environ.get("IRONXL_EXCEL") == "1" and excel_path():   # opt-in: it starts a desktop application
+        out.append("excel")
     return out
+
+
+def excel_path() -> str | None:
+    """Path of a desktop Excel registered for automation, when pywin32 is installed (Windows only)."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import importlib.util
+        if importlib.util.find_spec("win32com") is None:
+            return None
+        import winreg
+        for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            try:
+                with winreg.OpenKey(root, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\excel.exe") as k:
+                    exe = winreg.QueryValue(k, None)
+                if exe and Path(exe).exists():
+                    with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, r"Excel.Application\CLSID"):
+                        return exe
+            except OSError:
+                continue
+    except Exception:
+        return None
+    return None
+
+
+# What could make Excel reach the network, refresh external data or run code: refused before Excel opens the
+# file (the cells go to review). Parts by prefix, functions by name (with or without _xlfn./_xlws. prefixes).
+_EXCEL_REFUSED_PARTS = {
+    "xl/externalLinks/": "external links", "xl/connections.xml": "data connections",
+    "xl/queryTables/": "query tables", "xl/richData/": "linked data types", "xl/vbaProject.bin": "VBA macros",
+    "xl/macrosheets/": "Excel 4 macro sheets", "xl/activeX/": "ActiveX controls", "xl/embeddings/": "embedded objects",
+    "xl/model/": "a data model", "customXml/": None,
+}
+_EXCEL_REFUSED_FUNCS = re.compile(
+    r"(?<![A-Za-z0-9_])(?:_xlfn\.|_xlws\.)*(WEBSERVICE|RTD|CALL|REGISTER(?:\.ID)?|IMAGE|STOCKHISTORY|TRANSLATE|"
+    r"DETECTLANGUAGE|PY|COPILOT|CUBE[A-Z]*)\s*\(", re.I)
+
+
+def excel_refusal(path: str | Path, model) -> str | None:
+    """Why this workbook must not be given to Excel, or None."""
+    import zipfile
+    with zipfile.ZipFile(path) as z:
+        names = z.namelist()
+    for prefix, what in _EXCEL_REFUSED_PARTS.items():
+        if what and any(n == prefix or n.startswith(prefix) for n in names):
+            return f"workbook has {what}; not given to Excel (it could reach the network or run code)"
+    for s, r, c, ci in model.formula_cells():
+        m = _EXCEL_REFUSED_FUNCS.search(ci.formula or "")
+        if m:
+            return f"{s} row {r} col {c} uses {m.group(1).upper()}; not given to Excel (network or code)"
+    return None
+
+
+EXCEL_WORKER = ["-m", "ironxl.verify.excel_worker"]      # interpreter arguments that start the worker
+
+
+def run_excel(path: str | Path, model, timeout: float | None = None) -> BackendResult:
+    import json
+    import time
+    t0 = time.time()
+    if not excel_path():
+        return BackendResult("excel", False, failed="Microsoft Excel with pywin32 not found (Windows desktop only)")
+    res = BackendResult("excel", True)
+    why = excel_refusal(path, model)
+    if why:
+        res.failed = why
+        return res
+    cells: dict[str, list] = {}
+    for s, r, c, _ci in model.formula_cells():
+        cells.setdefault(s, []).append([r, c])
+    if timeout is None:
+        timeout = float(os.environ.get("IRONXL_EXCEL_TIMEOUT", 120 + sum(map(len, cells.values())) / 500))
+    root = str(Path(__file__).resolve().parents[2])
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([root] + [p for p in [os.environ.get("PYTHONPATH")] if p]))
+    with tempfile.TemporaryDirectory(prefix="ironxl-xl-") as tmp:
+        src = Path(tmp) / ("w" + Path(path).suffix.lower())     # a private copy; the output is never opened
+        shutil.copyfile(path, src)
+        pid_file = Path(tmp) / "excel.pid"
+        req = json.dumps({"path": str(src), "cells": cells, "pid_file": str(pid_file)})
+        proc = subprocess.Popen([sys.executable, *EXCEL_WORKER], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=root)
+        try:
+            out, err = proc.communicate(req.encode("utf-8"), timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            res.failed = f"Excel did not finish within {timeout:.0f} s"
+            return res
+        finally:
+            _end_excel(pid_file)       # only the instance this run started, and only if it is still there
+        try:
+            reply = json.loads(out.decode("utf-8"))
+        except ValueError:          # empty or garbled: the worker died or something else wrote to its output
+            reply = {"error": f"no reply from the Excel worker (exit {proc.returncode}): "
+                              f"{err.decode(errors='replace')[-300:]}"}
+    if "error" in reply or "values" not in reply:
+        res.failed = reply.get("error", "no values returned")
+        return res
+    res.mode = f"Microsoft Excel {reply.get('excel_version', '?')}, full recalculation"
+    for sheet, triples in reply["values"].items():
+        for r, c, v in triples:
+            if isinstance(v, dict):
+                if "error" in v:
+                    res.values[(sheet, r, c)] = v["error"]
+                else:
+                    res.uncovered[(sheet, r, c)] = f"Excel returned an unsupported value type {v}"
+            else:
+                res.values[(sheet, r, c)] = v
+    res.seconds = time.time() - t0
+    return res
+
+
+def _end_excel(pid_file: Path) -> None:
+    try:
+        pid = int(pid_file.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return
+    try:
+        import win32api
+        import win32con
+        import win32process
+        h = win32api.OpenProcess(win32con.PROCESS_TERMINATE | win32con.PROCESS_QUERY_INFORMATION, False, pid)
+        try:
+            if win32process.GetExitCodeProcess(h) == 259:      # STILL_ACTIVE
+                exe = win32process.GetModuleFileNameEx(h, 0)
+                if exe.lower().endswith("excel.exe"):            # never a reused pid of something else
+                    win32api.TerminateProcess(h, 1)
+        finally:
+            win32api.CloseHandle(h)
+    except Exception:
+        pass
 
 
 def soffice_path() -> str | None:
@@ -234,7 +373,13 @@ def run(name: str, path: str | Path, sheet_names: list[str], model=None, cyclic=
         return run_formulas(path, sheet_names)
     if name == "libreoffice":
         return run_libreoffice(path)
+    if name == "excel":
+        if model is None:
+            from ..adapters.package import SafePackage
+            from ..inventory.cells import load_model
+            model = load_model(SafePackage(Path(path).read_bytes(), name=Path(path).name))
+        return run_excel(path, model)
     return BackendResult(name, False, failed="unknown backend")
 
 
-__all__ = ["available", "run", "BackendResult", "is_error", "ERRORS", "soffice_path"]
+__all__ = ["available", "run", "BackendResult", "is_error", "ERRORS", "soffice_path", "excel_path"]

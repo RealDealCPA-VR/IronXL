@@ -1,4 +1,4 @@
-# Quality gates: honest status (v0.6.0)
+# Quality gates: honest status (v0.7.0)
 
 The PRD's thresholds are *release acceptance targets*. This page reports what is measured today, on which fixtures,
 and what is not yet measured. Nothing here is a claim beyond the evidence listed. Per-capability evidence is in
@@ -13,7 +13,7 @@ and what is not yet measured. Nothing here is a claim beyond the evidence listed
 | Historical periods | comparative data from the labelled period only | **Met on project fixtures** | `test_e2e.py` 2027 reuse; verifier `historical_provenance`; mutations |
 | Formulas | reference equivalence; zero new `#REF!`; independent recomputation | **Met on project fixtures** for the supported function set; others are *unverifiable* → review | `test_formulas.py`, `test_formula_functions.py` (hand-computed ground truth + differential vs `formulas`) |
 | Fidelity | unchanged styles; new rows match their exemplar; objects point where they should | **Met on project fixtures** | verifier `style_parity`, `objects`; mutations `style_changed`, `chart_series_ref`, `defined_name_ref`, `cf_sqref`, `dv_sqref` |
-| Integrity | certified Excel-compatible backend; verifier catches seeded corruption | **Met with LibreOffice and `formulas`; not with Microsoft Excel.** 16 seeded corruptions plus tampered caches are each caught by the named check. LibreOffice headless recomputes the outputs in CI (`native calculation · LibreOffice` job). Microsoft Excel is not driven: no automation without Excel, and Excel is not available on CI runners | `test_verifier_mutations.py`, `.github/workflows/ci.yml` |
+| Integrity | certified Excel-compatible backend; verifier catches seeded corruption | **Met with `formulas`, LibreOffice and Microsoft Excel.** 16 seeded corruptions plus tampered caches are each caught by the named check. LibreOffice headless recomputes the outputs in CI (`native calculation · LibreOffice` job). Microsoft Excel 16 (Windows desktop) certifies correct outputs and catches a tampered cache; the whole suite passes with Excel joining every verification. Excel runs locally only: CI runners have no Office | `test_verifier_mutations.py`, `.github/workflows/ci.yml` |
 | Performance | 100k cells compile ≤30 s; recreate+verify ≤20 s; 1M cells ≤5 min, <4 GB | **Met on the benchmark workbook.** 100k: compile 3.6 s, recreate+verify 12.8–13.2 s. 1M: 203–213 s end to end, peak 2,930 MiB main + 638 MiB engine workers (3.48 GiB). Every run verified on all three axes | `benchmarks/bench.py`, table below |
 | Reliability/security | no source mutation, no macro/network execution, unsafe input rejected, deterministic replay, no unverified publication, green on Win/macOS/Linux | **Met on project fixtures.** CI: Windows, macOS, Linux × Python 3.10–3.13, plus the LibreOffice job | `test_security.py`, `test_p0_safety.py`, `test_interfaces.py`, `test_batch.py`, `test_export.py` |
 
@@ -49,13 +49,24 @@ What got it there (0.5.0 → 0.6.0 at 1M cells: learn+plan+recreate 704 s → 20
 - Cyclic garbage collection kept off the large long-lived structures during a call (not on CPython 3.12, where the
   interpreter fills the permanent generation itself and the scope stands aside; expect 3.12 to be slower).
 
+**Microsoft Excel as the engine** (opt-in; Excel 16, same machine, same outputs; verification alone):
+
+| Workbook cells | formulas | `formulas` engine | whole verify | Excel engine | whole verify | result |
+|---:|---:|---:|---:|---:|---:|---|
+| 100,006 | 20,003 | 3.9 s | 9.6 s | 1.9 s | 7.8 s | both verified |
+| 1,000,006 | 200,003 | 22.7 s | 107.7 s | 64.8 s | 152.8 s | both verified |
+
+Excel's time includes starting it, opening the private copy, a full recalculation and reading every formula result
+back over COM. Excel's own memory is not included in the figures above. The performance targets are met with the
+default engine; Excel is an additional, optional check.
+
 Limits of this evidence: one synthetic workbook shape (a ledger and a linked statement), one machine. Workbooks
 dominated by large ranges read by many formulas, or by features local-consistency mode does not cover, will be
 slower or go to review; they are not benchmarked here.
 
 ## Known gaps (roadmap)
 
-- Microsoft Excel as a calculation/render backend (Windows-only automation; not available in CI).
+- Microsoft Excel in CI (runners have no Office) and on macOS; Excel as a render check (charts, layout).
 - Column-axis structural edits (insert/delete columns) and partial-row shifts: both fail closed today.
 - Multi-row headers, crosstab and transposed regions; standalone input cells outside tables.
 - A multi-domain workbook corpus (the calibration corpus covers value-field binding only).
