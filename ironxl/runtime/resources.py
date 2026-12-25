@@ -62,7 +62,12 @@ def bulk_phase():
         with _gc_lock:
             _gc_depth -= 1
             if _gc_depth == 0 and _gc_owned:
-                _gc.unfreeze()
+                # one unfreeze() empties the permanent generation, except on CPython 3.12, where CI showed
+                # objects left behind that a second call releases; it was empty when this scope began
+                for _ in range(8):
+                    _gc.unfreeze()
+                    if not _gc.get_freeze_count():
+                        break
                 _gc_owned = False
 
 
