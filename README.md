@@ -311,7 +311,7 @@ million cells in under 5 minutes and 4 GB, engine workers included. Details in
 
 ## ✦ Status, honestly
 
-IronXL **v0.6.0** passes **188 tests** (unit, golden, end-to-end, adversarial, mutation, differential and Hypothesis
+IronXL **v0.6.0** passes **192 tests** (unit, golden, end-to-end, adversarial, mutation, differential and Hypothesis
 property tests) on Windows, macOS and Linux × Python 3.10–3.13, plus a CI job that recomputes outputs in
 **LibreOffice**. The design goal is that IronXL never produces a confidently wrong workbook: what it cannot establish
 independently, it sends to review.
