@@ -1,0 +1,119 @@
+"""Execute an approved plan against a fresh copy of the reference package (copy-on-write)."""
+from __future__ import annotations
+
+import json
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from lxml import etree
+
+from ..adapters.package import sha256_bytes, sha256_file
+from ..errors import (IronXLError, OutputExistsError, PreconditionError, UnsupportedOperationError,
+                      EXIT_REVIEW)
+from ..formulas.translate import Extension, rewrite_single_ref_row, translate_formula_copy
+from ..ir.bundle import Bundle, atomic_write
+from ..ir.schema import Plan
+from .ooxml import Patcher, q
+
+
+class ReviewRequiredError(IronXLError):
+    code = "review_required"
+    exit_code = EXIT_REVIEW
+
+
+@dataclass
+class RecreateResult:
+    run_id: str
+    output_path: str
+    output_sha256: str
+    plan_id: str
+    partial: bool
+    patch: dict = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        return {"run_id": self.run_id, "output_path": self.output_path, "output_sha256": self.output_sha256,
+                "plan_id": self.plan_id, "partial": self.partial, "patch": self.patch}
+
+
+def check_preconditions(plan: Plan, bundle: Bundle, bundle_path: str | None) -> None:
+    if bundle.reference_sha256 != plan.reference_sha256:
+        raise PreconditionError("reference package changed since the plan was made",
+                                details={"expected": plan.reference_sha256, "actual": bundle.reference_sha256})
+    if bundle.blueprint.blueprint_id != plan.blueprint_id or bundle.blueprint.version != plan.blueprint_version:
+        raise PreconditionError("blueprint id/version differs from the plan's")
+    if plan.blueprint_sha256 and bundle_path and Path(bundle_path).exists() and \
+            sha256_file(bundle_path) != plan.blueprint_sha256:
+        raise PreconditionError("blueprint bundle bytes changed since the plan was made")
+    for inp in plan.inputs:
+        src = inp.get("source")
+        if src and src != "<python>" and Path(src).exists() and sha256_file(src) != inp.get("sha256"):
+            raise PreconditionError(f"input {src} changed since the plan was made")
+
+
+def execute(plan: Plan, bundle: Bundle, output: str | Path, *, bundle_path: str | None = None,
+            allow_partial: bool = False, overwrite: bool = False, reference_path: str | None = None) -> RecreateResult:
+    out = Path(output)
+    if reference_path and out.resolve() == Path(reference_path).resolve():
+        raise OutputExistsError("refusing to write over the reference workbook")
+    if out.exists() and not overwrite:
+        raise OutputExistsError(f"{out} already exists (pass overwrite to replace it)")
+    if plan.status == "blocked":
+        blockers = [e.message for e in plan.exceptions if e.severity == "blocking"]
+        raise UnsupportedOperationError("plan is blocked: " + "; ".join(blockers[:5]), details={"blocking": blockers})
+    if plan.status == "review" and not allow_partial:
+        raise ReviewRequiredError("plan requires review; resolve exceptions or pass allow_partial to write a draft "
+                                  "that is marked incomplete and can never be certified",
+                                  details={"exceptions": [e.message for e in plan.exceptions
+                                                          if e.severity == "review"][:20]})
+    check_preconditions(plan, bundle, bundle_path)
+    p = Patcher(bundle.reference, name=bundle.reference_name)
+    for op in plan.operations:
+        kind = op["op"]
+        if kind == "insert_rows":
+            exts = [Extension(**e) for e in op.get("extensions", [])]
+            p.insert_rows(op["sheet"], op["at"], op["count"], op.get("exemplar_row"), exts)
+        elif kind == "delete_rows":
+            p.delete_rows(op["sheet"], op["at"], op["count"])
+        elif kind == "set_value":
+            value = op["value"]
+            if op["type"] == "number" and value is not None:
+                from decimal import Decimal
+                value = Decimal(value)
+            p.set_value(op["sheet"], op["row"], op["col"], value, op["type"])
+        elif kind in ("fill_formula", "link_formula"):
+            src = _formula_at(p, op["sheet"], op["from_row"], op["col"])
+            if src is None:
+                raise UnsupportedOperationError(f"exemplar {op['sheet']} row {op['from_row']} col {op['col']} has no "
+                                                "formula to repeat")
+            if kind == "fill_formula":
+                text = translate_formula_copy(src, op["row"] - op["from_row"], 0)
+            else:
+                text = rewrite_single_ref_row(src, op["target_row"])
+            p.set_formula(op["sheet"], op["row"], op["col"], text, style_from=(op["from_row"], op["col"]))
+        else:
+            raise UnsupportedOperationError(f"unknown plan operation {kind!r}")
+    p.refresh_caches()
+    data = p.save_bytes()
+    atomic_write(out, data)
+    return RecreateResult("run-" + uuid.uuid4().hex[:12], str(out), sha256_bytes(data), plan.plan_id,
+                          plan.status != "ready", p.log.to_dict())
+
+
+def _formula_at(p: Patcher, sheet: str, row: int, col: int) -> str | None:
+    root = p.sheet_root(sheet)
+    r = p._row(root, row, create=False)
+    if r is None:
+        return None
+    c = p._cell(r, row, col, create=False)
+    if c is None:
+        return None
+    f = c.find(q("f"))
+    return f.text if f is not None and f.text else None
+
+
+def write_sidecar(path: str | Path, payload: dict) -> None:
+    atomic_write(Path(path), json.dumps(payload, indent=2, sort_keys=True, default=str).encode())
+
+
+__all__ = ["execute", "RecreateResult", "ReviewRequiredError", "etree"]

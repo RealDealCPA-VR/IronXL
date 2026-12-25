@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IronXL — Semantic Workbook Compiler</title>
+<style>
+  :root { --bg:#0b1220; --panel:#111a2e; --line:#1f2a44; --text:#e6ecf5; --muted:#8a97b2; --teal:#14b8a6;
+          --green:#10b981; --amber:#f59e0b; --red:#ef4444; --steel:#c9d3e3; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family:-apple-system,"Segoe UI",Helvetica,Arial,sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; align-items:center; gap:16px; padding:18px 28px; border-bottom:1px solid var(--line); }
+  .logo { font-size:22px; font-weight:800; letter-spacing:.5px;
+          background:linear-gradient(90deg,#8fa3bf,#f1f5fb,#8fa3bf); -webkit-background-clip:text; color:transparent; }
+  .tag { color:var(--muted); font-size:13px; }
+  nav { margin-left:auto; display:flex; gap:6px; }
+  nav button { background:none; border:1px solid var(--line); color:var(--muted); padding:8px 16px; border-radius:999px; cursor:pointer; font-size:14px; }
+  nav button.on { color:var(--text); border-color:var(--teal); box-shadow:0 0 0 1px var(--teal) inset; }
+  main { max-width:1100px; margin:28px auto; padding:0 24px; }
+  section { display:none; } section.on { display:block; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:20px 22px; margin-bottom:18px; }
+  h2 { margin:0 0 6px; font-size:18px; } p.sub { margin:0 0 16px; color:var(--muted); font-size:14px; }
+  label { display:block; font-size:13px; color:var(--muted); margin:12px 0 6px; }
+  input[type=text] { background:#0d1526; border:1px solid var(--line); color:var(--text); padding:9px 12px; border-radius:8px; width:220px; }
+  .btn { background:var(--teal); color:#022; border:0; padding:10px 18px; border-radius:9px; font-weight:700; cursor:pointer; margin-top:14px; }
+  .btn.ghost { background:none; color:var(--teal); border:1px solid var(--teal); }
+  .btn:disabled { opacity:.4; cursor:not-allowed; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:600; }
+  .pill { display:inline-block; padding:2px 9px; border-radius:999px; font-size:12px; font-weight:700; }
+  .ok { background:rgba(16,185,129,.15); color:var(--green); } .warn { background:rgba(245,158,11,.15); color:var(--amber); }
+  .bad { background:rgba(239,68,68,.15); color:var(--red); } .info { background:rgba(138,151,178,.15); color:var(--muted); }
+  .status { font-size:28px; font-weight:800; margin:4px 0 10px; }
+  .grid { display:grid; grid-template-columns:repeat(4,1fr); gap:12px; }
+  .stat { background:#0d1526; border:1px solid var(--line); border-radius:10px; padding:12px; }
+  .stat b { display:block; font-size:22px; } .stat span { color:var(--muted); font-size:12px; }
+  pre { background:#0d1526; border:1px solid var(--line); border-radius:10px; padding:12px; overflow:auto; font-size:12px; }
+  .msg { color:var(--muted); font-size:13px; margin-top:10px; min-height:18px; }
+  a { color:var(--teal); }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">IronXL</div><div class="tag">Learn once. Recreate repeatedly. Verify every result.</div>
+  <nav><button data-t="learn" class="on">1 · Learn</button><button data-t="recreate">2 · Recreate</button><button data-t="results">3 · Results</button></nav>
+</header>
+<main>
+<section id="learn" class="on">
+  <div class="card"><h2>Learn a reference workbook</h2><p class="sub">IronXL inventories every sheet, infers regions and roles, and compiles a reusable blueprint. Nothing leaves this machine.</p>
+    <input type="file" id="ref" accept=".xlsx,.xlsm">
+    <br><button class="btn" id="learnBtn">Learn</button><div class="msg" id="learnMsg"></div></div>
+  <div class="card" id="bpCard" style="display:none"><h2>Blueprint <span id="bpId" class="pill info"></span></h2>
+    <p class="sub">Review once: confirm or correct interpretations. Approved rules become a new blueprint version.</p>
+    <table id="regions"></table><label>Capabilities</label><div id="caps"></div></div>
+</section>
+<section id="recreate">
+  <div class="card"><h2>Recreate with new data</h2><p class="sub">Select one or more data files (CSV, TSV, JSON, XLSX). The plan is a dry run: nothing is written until you recreate.</p>
+    <input type="file" id="data" multiple accept=".csv,.tsv,.json,.xlsx">
+    <label>Period (optional)</label><input type="text" id="period" placeholder="e.g. 2026">
+    <br><button class="btn" id="planBtn" disabled>Plan (dry run)</button><div class="msg" id="planMsg"></div></div>
+  <div class="card" id="planCard" style="display:none"><h2>Plan <span id="planStatus" class="pill"></span></h2>
+    <div class="grid" id="ledgerStats"></div><label>Exception queue</label><table id="excs"></table>
+    <label><input type="checkbox" id="partial"> Write a draft even though review is required (marked incomplete; never certified)</label>
+    <button class="btn" id="recBtn">Recreate &amp; verify</button><div class="msg" id="recMsg"></div></div>
+</section>
+<section id="results">
+  <div class="card"><h2>Results</h2><div class="status" id="resStatus">No run yet</div>
+    <div id="resLinks"></div><table id="checks"></table><label>Human summary</label><pre id="human"></pre></div>
+</section>
+</main>
+<script>
+const $ = s => document.querySelector(s);
+let S = {};
+document.querySelectorAll('nav button').forEach(b => b.onclick = () => show(b.dataset.t));
+function show(t){ document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',b.dataset.t===t));
+  document.querySelectorAll('section').forEach(s=>s.classList.toggle('on',s.id===t)); }
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+async function upload(f){ const r = await fetch('/api/upload?name='+encodeURIComponent(f.name),{method:'POST',body:f}); return (await r.json()).name; }
+async function call(path, body){ const r = await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const j = await r.json(); if (j.error) throw new Error(j.error.message || JSON.stringify(j.error)); return j; }
+$('#learnBtn').onclick = async () => {
+  const f = $('#ref').files[0]; if (!f) return; $('#learnMsg').textContent = 'Learning…';
+  try { const name = await upload(f); const j = await call('/api/learn',{reference:name}); S.blueprint = j.blueprint;
+    renderBp(j.inspect); $('#learnMsg').textContent = 'Blueprint saved as '+j.blueprint; $('#planBtn').disabled = false;
+  } catch(e){ $('#learnMsg').textContent = '✖ '+e.message; } };
+function renderBp(i){ $('#bpCard').style.display='block'; $('#bpId').textContent = i.blueprint_id+' · v'+i.version;
+  $('#regions').innerHTML = '<tr><th>Region</th><th>Kind</th><th>Rows</th><th>Fields</th><th>Policy</th><th>Confidence</th></tr>' +
+    i.regions.map(r=>`<tr><td><b>${esc(r.sheet)}</b> · ${esc(r.title||'')}<br><span class="tag">${esc(r.id)}</span></td><td>${r.kind}</td><td>${r.rows} (${r.records})</td>
+    <td>${r.fields.map(f=>esc(f.header||f.id)+' <span class="tag">'+f.role+'</span>').join('<br>')}</td><td>expand: ${r.expansion}<br>absent: ${r.absence}</td><td>${r.confidence}</td></tr>`).join('');
+  $('#caps').innerHTML = i.capabilities.map(c=>`<span class="pill ${c.status==='editable'?'ok':c.status==='preserve-only'?'info':'warn'}">${esc(c.feature)} ×${c.count}: ${c.status}</span> `).join(''); }
+$('#planBtn').onclick = async () => {
+  const fs = [...$('#data').files]; if (!fs.length) return; $('#planMsg').textContent = 'Planning…';
+  try { const names = []; for (const f of fs) names.push(await upload(f));
+    const j = await call('/api/plan',{blueprint:S.blueprint,data:names,period:$('#period').value}); S.plan = j.plan; renderPlan(j);
+    $('#planMsg').textContent = '';
+  } catch(e){ $('#planMsg').textContent = '✖ '+e.message; } };
+function renderPlan(j){ $('#planCard').style.display='block'; const st = $('#planStatus');
+  st.textContent = j.status.toUpperCase(); st.className = 'pill '+({ready:'ok',review:'warn',blocked:'bad'}[j.status]);
+  const c = {}; j.ledger.forEach(e=>c[e.status]=(c[e.status]||0)+1);
+  $('#ledgerStats').innerHTML = ['mapped','new','quarantined','conflict'].map(k=>`<div class="stat"><b>${c[k]||0}</b><span>${k}</span></div>`).join('');
+  $('#excs').innerHTML = '<tr><th>Severity</th><th>Kind</th><th>Message</th></tr>' + j.exceptions.map(e=>`<tr><td><span class="pill ${e.severity==='blocking'?'bad':e.severity==='review'?'warn':'info'}">${e.severity}</span></td><td>${esc(e.kind)}</td><td>${esc(e.message)}</td></tr>`).join('');
+  $('#recBtn').disabled = j.status==='blocked'; }
+$('#recBtn').onclick = async () => { $('#recMsg').textContent = 'Recreating and verifying…';
+  try { const j = await call('/api/recreate',{plan:S.plan,allow_partial:$('#partial').checked}); renderResult(j); show('results'); $('#recMsg').textContent='';
+  } catch(e){ $('#recMsg').textContent = '✖ '+e.message; } };
+function renderResult(j){ const r = j.report; const m = {verified:['VERIFIED','ok'],review_required:['REVIEW REQUIRED','warn'],failed:['FAILED','bad']}[r.status];
+  $('#resStatus').innerHTML = `<span class="pill ${m[1]}" style="font-size:20px;padding:6px 14px">${m[0]}</span>`;
+  $('#resLinks').innerHTML = `<a href="/api/download?name=${encodeURIComponent(j.output)}">Download workbook</a> · <a href="/api/download?name=${encodeURIComponent(j.report_file)}">Download evidence (JSON)</a>`;
+  $('#checks').innerHTML = '<tr><th>Check</th><th>Result</th><th>Detail</th></tr>' + r.checks.map(c=>`<tr><td>${esc(c.name)}</td><td><span class="pill ${({pass:'ok',warn:'warn',fail:'bad',skip:'info'})[c.status]}">${c.status}</span></td><td>${esc(c.detail)}</td></tr>`).join('');
+  $('#human').textContent = j.human; }
+</script>
+</body>
+</html>

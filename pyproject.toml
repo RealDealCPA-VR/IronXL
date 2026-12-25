@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ironxl"
+version = "0.4.0"
+description = "Semantic Workbook Compiler: learn an Excel workbook once, recreate it with new data, verify every result."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "IronXL contributors" }]
+keywords = ["excel", "xlsx", "ooxml", "accounting", "reporting", "compiler", "audit"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Financial and Insurance Industry",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Topic :: Office/Business :: Financial :: Spreadsheet",
+]
+# Pinned and justified (see docs/security.md#dependencies):
+#   openpyxl - mature, pure-Python OOXML reader used for the *independent* verification read path and inventory.
+#   lxml     - namespace/prefix-preserving XML round-trip for surgical OOXML patching (stdlib ElementTree
+#              rewrites prefixes and drops mc:Ignorable declarations, which corrupts workbooks).
+dependencies = [
+  "openpyxl==3.1.5",
+  "lxml>=5.2,<7",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "hypothesis>=6.100"]
+
+[project.scripts]
+ironxl = "ironxl.runtime.cli:main"
+ironxl-mcp = "ironxl.runtime.mcp_server:main"
+
+[tool.setuptools.packages.find]
+include = ["ironxl*"]
+
+[tool.setuptools.package-data]
+"ironxl.ui" = ["*.html"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

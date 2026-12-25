@@ -1,0 +1,217 @@
+"""Directed dependency graph over cells and ranges.
+
+Nodes are formula cells; edges point from a formula cell to every reference it reads (cells or
+ranges, across sheets and through defined names). Range containment is answered with a per-column
+sorted index so that dependents of a cell can be found without enumerating ranges cell by cell.
+"""
+from __future__ import annotations
+
+import bisect
+from collections import defaultdict
+from dataclasses import dataclass, field
+
+from . import tokenizer as T
+from .references import Ref, parse_ref
+
+CellKey = tuple[str, int, int]  # (sheet, row, col)
+
+
+@dataclass
+class FormulaInfo:
+    key: CellKey
+    formula: str
+    refs: list[tuple[str, int, int, int, int]] = field(default_factory=list)  # sheet,r1,c1,r2,c2
+    names: list[str] = field(default_factory=list)
+    functions: list[str] = field(default_factory=list)
+    external: bool = False
+    dynamic: bool = False          # INDIRECT/OFFSET etc. — dependencies not statically known
+    three_d: bool = False
+    ref_errors: int = 0
+    parse_error: str | None = None
+
+
+DYNAMIC_FUNCS = {"INDIRECT", "OFFSET", "INDEX"}   # INDEX can return references; tracked conservatively
+VOLATILE_FUNCS = {"NOW", "TODAY", "RAND", "RANDBETWEEN", "OFFSET", "INDIRECT", "INFO", "CELL"}
+
+
+def analyse_formula(key: CellKey, formula: str, resolve_name=None) -> FormulaInfo:
+    info = FormulaInfo(key, formula)
+    sheet = key[0]
+    try:
+        toks = T.tokenize(formula)
+    except T.TokenizeError as exc:
+        info.parse_error = str(exc)
+        return info
+    for t in toks:
+        if t.kind == T.FUNC:
+            fname = t.text[:-1].upper().removeprefix("_XLFN.").removeprefix("_XLWS.")
+            info.functions.append(fname)
+            if fname in ("INDIRECT", "OFFSET"):
+                info.dynamic = True
+        elif t.kind == T.ERROR and t.text.upper() == "#REF!":
+            info.ref_errors += 1
+        elif t.kind == T.OPERAND:
+            if t.sub == "ref":
+                ref = parse_ref(t.text)
+                if ref.is_error:
+                    info.ref_errors += 1
+                elif ref.is_external:
+                    info.external = True
+                elif ref.is_3d:
+                    info.three_d = True
+                else:
+                    r1, c1, r2, c2 = ref.bounds()
+                    info.refs.append((ref.resolved_sheet(sheet), r1, c1, r2, c2))
+            elif t.sub == "name":
+                info.names.append(t.text)
+                if resolve_name is not None:
+                    target = resolve_name(t.text, sheet)
+                    if target:
+                        for rt in _refs_of_text(target):
+                            if rt.is_external:
+                                info.external = True
+                            elif not rt.is_error and not rt.is_3d:
+                                r1, c1, r2, c2 = rt.bounds()
+                                info.refs.append((rt.resolved_sheet(sheet), r1, c1, r2, c2))
+            elif t.sub == "structured":
+                info.names.append(t.text.split("[", 1)[0])
+    return info
+
+
+def _refs_of_text(text: str) -> list[Ref]:
+    try:
+        return [parse_ref(t.text) for t in T.tokenize(text.lstrip("="))
+                if t.kind == T.OPERAND and t.sub == "ref"]
+    except T.TokenizeError:
+        return []
+
+
+class DependencyGraph:
+    def __init__(self):
+        self.formulas: dict[CellKey, FormulaInfo] = {}
+        # sheet -> col -> sorted rows of formula cells (for range -> formula-cells lookup)
+        self._fcols: dict[str, dict[int, list[int]]] = defaultdict(lambda: defaultdict(list))
+        self._dirty = True
+
+    def add(self, info: FormulaInfo) -> None:
+        self.formulas[info.key] = info
+        self._dirty = True
+
+    def _index(self):
+        if not self._dirty:
+            return
+        self._fcols = defaultdict(lambda: defaultdict(list))
+        for (s, r, c) in self.formulas:
+            self._fcols[s][c].append(r)
+        for s in self._fcols:
+            for c in self._fcols[s]:
+                self._fcols[s][c].sort()
+        # reverse index: single cells by exact key; ranges bucketed per column (wide ranges kept apart)
+        self._cell_readers: dict[CellKey, list[CellKey]] = defaultdict(list)
+        self._col_readers: dict[tuple[str, int], list[tuple[int, int, CellKey]]] = defaultdict(list)
+        self._wide_readers: dict[str, list[tuple[int, int, int, int, CellKey]]] = defaultdict(list)
+        for key, info in self.formulas.items():
+            for (s, r1, c1, r2, c2) in info.refs:
+                if r1 == r2 and c1 == c2:
+                    self._cell_readers[(s, r1, c1)].append(key)
+                elif c2 - c1 < 64:
+                    for c in range(c1, c2 + 1):
+                        self._col_readers[(s, c)].append((r1, r2, key))
+                else:
+                    self._wide_readers[s].append((r1, c1, r2, c2, key))
+        self._dirty = False
+
+    def formula_cells_in(self, sheet: str, r1: int, c1: int, r2: int, c2: int) -> list[CellKey]:
+        self._index()
+        out = []
+        cols = self._fcols.get(sheet, {})
+        for c, rows in cols.items():
+            if c1 <= c <= c2:
+                lo = bisect.bisect_left(rows, r1)
+                hi = bisect.bisect_right(rows, r2)
+                out.extend((sheet, r, c) for r in rows[lo:hi])
+        return out
+
+    def precedents(self, key: CellKey) -> list[CellKey]:
+        info = self.formulas.get(key)
+        if not info:
+            return []
+        out = []
+        for (s, r1, c1, r2, c2) in info.refs:
+            out.extend(self.formula_cells_in(s, r1, c1, r2, c2))
+        return out
+
+    def dependents_of_cell(self, key: CellKey) -> list[CellKey]:
+        self._index()
+        s, r, c = key
+        out = list(self._cell_readers.get(key, ()))
+        out += [dep for (r1, r2, dep) in self._col_readers.get((s, c), ()) if r1 <= r <= r2]
+        out += [dep for (r1, c1, r2, c2, dep) in self._wide_readers.get(s, ()) if r1 <= r <= r2 and c1 <= c <= c2]
+        return out
+
+    def downstream(self, seeds: set[CellKey]) -> set[CellKey]:
+        """All formula cells that (transitively) read any of ``seeds``."""
+        seen: set[CellKey] = set()
+        frontier = list(seeds)
+        while frontier:
+            cur = frontier.pop()
+            for dep in self.dependents_of_cell(cur):
+                if dep not in seen:
+                    seen.add(dep)
+                    frontier.append(dep)
+        return seen
+
+    def cycles(self) -> list[list[CellKey]]:
+        """Strongly connected components with >1 node or a self-loop (Tarjan, iterative)."""
+        index: dict[CellKey, int] = {}
+        low: dict[CellKey, int] = {}
+        on: set[CellKey] = set()
+        stack: list[CellKey] = []
+        out: list[list[CellKey]] = []
+        counter = 0
+        succ_cache: dict[CellKey, list[CellKey]] = {}
+
+        def succ(k):
+            if k not in succ_cache:
+                succ_cache[k] = self.precedents(k)
+            return succ_cache[k]
+
+        for root in self.formulas:
+            if root in index:
+                continue
+            work = [(root, 0)]
+            while work:
+                node, i = work.pop()
+                if i == 0:
+                    index[node] = low[node] = counter
+                    counter += 1
+                    stack.append(node)
+                    on.add(node)
+                nxt = succ(node)
+                recurse = False
+                while i < len(nxt):
+                    w = nxt[i]
+                    i += 1
+                    if w not in index:
+                        work.append((node, i))
+                        work.append((w, 0))
+                        recurse = True
+                        break
+                    if w in on:
+                        low[node] = min(low[node], index[w])
+                if recurse:
+                    continue
+                if low[node] == index[node]:
+                    comp = []
+                    while True:
+                        w = stack.pop()
+                        on.discard(w)
+                        comp.append(w)
+                        if w == node:
+                            break
+                    if len(comp) > 1 or node in succ(node):
+                        out.append(sorted(comp))
+                if work:
+                    parent = work[-1][0]
+                    low[parent] = min(low[parent], low[node])
+        return out

@@ -1,0 +1,158 @@
+"""Data-source adapters: CSV/TSV, JSON, XLSX and in-memory Python records.
+
+Each adapter yields :class:`Table` objects whose rows keep full provenance (file, table, line,
+original raw values). Values are *not* coerced here; normalisation happens in ``mapping``.
+An empty CSV field is an explicit null (``None``); an absent column is a missing field.
+"""
+from __future__ import annotations
+
+import csv
+import io
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from ..errors import InvalidInputError, UnsupportedFormatError
+from ..limits import Limits, default_limits
+from .package import sha256_bytes
+
+
+@dataclass
+class Table:
+    name: str
+    source: str
+    columns: list[str]
+    rows: list[dict] = field(default_factory=list)
+    lines: list[int] = field(default_factory=list)     # source line/row number of each data row
+    sha256: str = ""
+    format: str = ""
+
+    def manifest(self) -> dict:
+        return {"name": self.name, "source": self.source, "format": self.format, "sha256": self.sha256,
+                "columns": self.columns, "rows": len(self.rows)}
+
+
+def load_tables(sources, *, limits: Limits | None = None) -> list[Table]:
+    """``sources``: iterable of paths, or dicts ``{"name":..., "records":[...]}`` for Python records."""
+    limits = limits or default_limits()
+    out: list[Table] = []
+    names = set()
+    for src in sources:
+        if isinstance(src, dict):
+            tables = [records_table(src.get("name", f"records{len(out) + 1}"), src["records"])]
+        elif isinstance(src, Table):
+            tables = [src]
+        else:
+            tables = load_path(src, limits=limits)
+        for t in tables:
+            base, i = t.name, 2
+            while t.name in names:
+                t.name = f"{base}#{i}"
+                i += 1
+            names.add(t.name)
+            if len(t.rows) > limits.max_data_records:
+                raise InvalidInputError(f"{t.name}: more than {limits.max_data_records} records")
+            out.append(t)
+    return out
+
+
+def records_table(name: str, records: list[dict]) -> Table:
+    cols: list[str] = []
+    for r in records:
+        for k in r:
+            if k not in cols:
+                cols.append(str(k))
+    data = json.dumps(records, sort_keys=True, default=str).encode()
+    return Table(name, "<python>", cols, [dict(r) for r in records], list(range(1, len(records) + 1)),
+                 sha256_bytes(data), "records")
+
+
+def load_path(path, *, limits: Limits) -> list[Table]:
+    p = Path(path)
+    if not p.exists():
+        raise InvalidInputError(f"data source not found: {p}")
+    if p.stat().st_size > limits.max_file_bytes:
+        raise InvalidInputError(f"{p.name}: data file too large")
+    raw = p.read_bytes()
+    digest = sha256_bytes(raw)
+    ext = p.suffix.lower()
+    if ext in (".csv", ".tsv", ".txt"):
+        return [_csv(p, raw, digest, "\t" if ext == ".tsv" else None)]
+    if ext == ".json":
+        return _json(p, raw, digest)
+    if ext in (".xlsx", ".xlsm"):
+        return _xlsx(p, raw, digest, limits)
+    if ext in (".xls", ".xlsb", ".ods"):
+        raise UnsupportedFormatError(f"{p.name}: {ext} data sources need a conversion adapter")
+    raise InvalidInputError(f"{p.name}: unsupported data format {ext!r}")
+
+
+def _csv(p: Path, raw: bytes, digest: str, delim: str | None) -> Table:
+    text = raw.decode("utf-8-sig", errors="strict") if raw else ""
+    if delim is None:
+        try:
+            delim = csv.Sniffer().sniff(text[:4096], delimiters=",;\t|").delimiter
+        except csv.Error:
+            delim = ","
+    reader = csv.reader(io.StringIO(text), delimiter=delim)
+    rows = list(reader)
+    if not rows:
+        raise InvalidInputError(f"{p.name}: empty data file")
+    header = [h.strip() for h in rows[0]]
+    if len(set(header)) != len(header):
+        raise InvalidInputError(f"{p.name}: duplicate column names {header}")
+    t = Table(p.stem, str(p), header, sha256=digest, format="csv" if delim != "\t" else "tsv")
+    for i, r in enumerate(rows[1:], start=2):
+        if not any(cell.strip() for cell in r):
+            continue
+        rec = {}
+        for j, col in enumerate(header):
+            v = r[j] if j < len(r) else None
+            rec[col] = None if v is None or v.strip() == "" else v
+        t.rows.append(rec)
+        t.lines.append(i)
+    return t
+
+
+def _json(p: Path, raw: bytes, digest: str) -> list[Table]:
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise InvalidInputError(f"{p.name}: invalid JSON ({exc})") from exc
+    if isinstance(data, list):
+        t = records_table(p.stem, data)
+        t.source, t.sha256, t.format = str(p), digest, "json"
+        return [t]
+    if isinstance(data, dict) and isinstance(data.get("tables"), dict):
+        out = []
+        for name, recs in data["tables"].items():
+            t = records_table(name, recs)
+            t.source, t.sha256, t.format = str(p), digest, "json"
+            out.append(t)
+        return out
+    raise InvalidInputError(f"{p.name}: JSON must be a list of records or {{'tables': {{name: [records]}}}}")
+
+
+def _xlsx(p: Path, raw: bytes, digest: str, limits: Limits) -> list[Table]:
+    from ..adapters.package import SafePackage
+    from ..inventory.cells import scan_xml_safety
+    import openpyxl
+    pkg = SafePackage(raw, name=p.name, limits=limits)
+    scan_xml_safety(pkg)
+    wb = openpyxl.load_workbook(io.BytesIO(raw), data_only=True, read_only=True)
+    out = []
+    for ws in wb.worksheets:
+        rows = list(ws.iter_rows(values_only=True))
+        start = next((i for i, r in enumerate(rows) if any(v not in (None, "") for v in r)), None)
+        if start is None:
+            continue
+        header = [str(v).strip() if v is not None else f"col{j + 1}" for j, v in enumerate(rows[start])]
+        t = Table(f"{p.stem}:{ws.title}", str(p), header, sha256=digest, format="xlsx")
+        for i, r in enumerate(rows[start + 1:], start=start + 2):
+            if not any(v not in (None, "") for v in r):
+                continue
+            t.rows.append({h: (r[j] if j < len(r) else None) for j, h in enumerate(header)})
+            t.lines.append(i)
+        out.append(t)
+    wb.close()
+    return out

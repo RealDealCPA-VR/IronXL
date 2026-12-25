@@ -1,0 +1,249 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="340" viewBox="0 0 1200 340" role="img" aria-label="IronXL — Semantic Workbook Compiler. Learn once. Recreate repeatedly. Verify every result.">
+  <title>IronXL — Semantic Workbook Compiler</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0a1222"/>
+      <stop offset=".55" stop-color="#0e1a30"/>
+      <stop offset="1" stop-color="#080e1a"/>
+    </linearGradient>
+    <linearGradient id="steel" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset=".38" stop-color="#d9e0ea"/>
+      <stop offset=".52" stop-color="#8794a8"/>
+      <stop offset=".64" stop-color="#bcc6d4"/>
+      <stop offset="1" stop-color="#eef2f7"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#fff" stop-opacity="0"/>
+      <stop offset=".5" stop-color="#fff" stop-opacity=".85"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="cellfill" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#14b8a6"/>
+      <stop offset="1" stop-color="#10b981"/>
+    </linearGradient>
+    <radialGradient id="vignette" cx="600" cy="185" r="520" gradientUnits="userSpaceOnUse" gradientTransform="translate(600 185) scale(1 .42) translate(-600 -185)">
+      <stop offset="0" stop-color="#0b1424" stop-opacity=".97"/>
+      <stop offset=".55" stop-color="#0b1424" stop-opacity=".82"/>
+      <stop offset="1" stop-color="#0b1424" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow" cx="600" cy="130" r="300" gradientUnits="userSpaceOnUse" gradientTransform="translate(600 130) scale(1 .35) translate(-600 -130)">
+      <stop offset="0" stop-color="#14b8a6" stop-opacity=".22"/>
+      <stop offset="1" stop-color="#14b8a6" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#14b8a6" stop-opacity="0"/>
+      <stop offset=".5" stop-color="#14b8a6" stop-opacity=".7"/>
+      <stop offset="1" stop-color="#14b8a6" stop-opacity="0"/>
+    </linearGradient>
+    <pattern id="grid" width="40" height="24" patternUnits="userSpaceOnUse">
+      <path d="M40 0V24H0" fill="none" stroke="#1d2b45" stroke-width="1"/>
+    </pattern>
+    <rect id="cell" width="39" height="23" fill="url(#cellfill)"/>
+    <clipPath id="card"><rect width="1200" height="340" rx="16"/></clipPath>
+    <clipPath id="word">
+      <text x="600" y="158" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="112" font-weight="800" letter-spacing="-2">IronXL</text>
+    </clipPath>
+    <clipPath id="typeclip"><rect class="type" x="295.9" y="228" width="608.2" height="30"/></clipPath>
+  </defs>
+  <style>
+    .cells use { opacity: 0; animation: wave 8s ease-in-out infinite; }
+    @keyframes wave { 0% { opacity: 0; } 9% { opacity: .42; } 22% { opacity: 0; } 100% { opacity: 0; } }
+    .sweep { animation: sweep 7s cubic-bezier(.45,0,.25,1) infinite; }
+    @keyframes sweep { 0% { transform: translateX(-260px) skewX(-20deg); } 45% { transform: translateX(1300px) skewX(-20deg); } 100% { transform: translateX(1300px) skewX(-20deg); } }
+    .type { transform-box: fill-box; transform-origin: 0 0; animation: type 11.0s infinite; }
+    @keyframes type {
+      0% { transform: scaleX(0); }
+      10.909% { transform: scaleX(0); animation-timing-function: steps(53, end); }
+      36.364% { transform: scaleX(1); }
+      100% { transform: scaleX(1); }
+    }
+    .caret { animation: caret 11.0s infinite; }
+    @keyframes caret {
+      0% { transform: translateX(0); }
+      10.909% { transform: translateX(0); animation-timing-function: steps(53, end); }
+      36.364% { transform: translateX(604.2px); }
+      100% { transform: translateX(604.2px); }
+    }
+    .blink { animation: blink 1s steps(1, end) infinite; }
+    @keyframes blink { 0% { opacity: 1; } 50% { opacity: 0; } }
+    .tagfade { animation: tagfade 11.0s infinite; }
+    @keyframes tagfade { 0% { opacity: 0; } 6.364% { opacity: 0; } 9.091% { opacity: 1; } 91.818% { opacity: 1; } 97.273% { opacity: 0; } 100% { opacity: 0; } }
+    .rise { animation: rise 1.2s cubic-bezier(.2,.7,.2,1) both; }
+    .rise2 { animation: rise 1.2s .25s cubic-bezier(.2,.7,.2,1) both; }
+    .rise3 { animation: rise 1.2s .6s cubic-bezier(.2,.7,.2,1) both; }
+    @keyframes rise { 0% { opacity: 0; transform: translateY(10px); } 100% { opacity: 1; transform: translateY(0); } }
+    .breathe { animation: breathe 6s ease-in-out infinite; }
+    @keyframes breathe { 0%,100% { opacity: .75; } 50% { opacity: 1; } }
+    @media (prefers-reduced-motion: reduce) { * { animation: none !important; } .cells use { opacity: .15; } }
+  </style>
+  <g clip-path="url(#card)">
+    <rect width="1200" height="340" fill="url(#bg)"/>
+    <rect width="1200" height="340" fill="url(#grid)" opacity=".75"/>
+    <g class="cells">
+    <use href="#cell" x="41" y="1" style="animation-delay:0.17s"/>
+    <use href="#cell" x="121" y="1" style="animation-delay:0.51s"/>
+    <use href="#cell" x="241" y="1" style="animation-delay:1.02s"/>
+    <use href="#cell" x="321" y="1" style="animation-delay:1.36s"/>
+    <use href="#cell" x="401" y="1" style="animation-delay:1.70s"/>
+    <use href="#cell" x="441" y="1" style="animation-delay:1.87s"/>
+    <use href="#cell" x="561" y="1" style="animation-delay:2.38s"/>
+    <use href="#cell" x="601" y="1" style="animation-delay:2.55s"/>
+    <use href="#cell" x="841" y="1" style="animation-delay:3.57s"/>
+    <use href="#cell" x="961" y="1" style="animation-delay:4.08s"/>
+    <use href="#cell" x="1001" y="1" style="animation-delay:4.25s"/>
+    <use href="#cell" x="1121" y="1" style="animation-delay:4.76s"/>
+    <use href="#cell" x="121" y="25" style="animation-delay:0.62s"/>
+    <use href="#cell" x="161" y="25" style="animation-delay:0.79s"/>
+    <use href="#cell" x="201" y="25" style="animation-delay:0.96s"/>
+    <use href="#cell" x="561" y="25" style="animation-delay:2.49s"/>
+    <use href="#cell" x="841" y="25" style="animation-delay:3.68s"/>
+    <use href="#cell" x="961" y="25" style="animation-delay:4.19s"/>
+    <use href="#cell" x="1041" y="25" style="animation-delay:4.53s"/>
+    <use href="#cell" x="401" y="49" style="animation-delay:1.92s"/>
+    <use href="#cell" x="721" y="49" style="animation-delay:3.28s"/>
+    <use href="#cell" x="801" y="49" style="animation-delay:3.62s"/>
+    <use href="#cell" x="841" y="49" style="animation-delay:3.79s"/>
+    <use href="#cell" x="881" y="49" style="animation-delay:3.96s"/>
+    <use href="#cell" x="961" y="49" style="animation-delay:4.30s"/>
+    <use href="#cell" x="1001" y="49" style="animation-delay:4.47s"/>
+    <use href="#cell" x="1121" y="49" style="animation-delay:4.98s"/>
+    <use href="#cell" x="361" y="73" style="animation-delay:1.86s"/>
+    <use href="#cell" x="401" y="73" style="animation-delay:2.03s"/>
+    <use href="#cell" x="441" y="73" style="animation-delay:2.20s"/>
+    <use href="#cell" x="481" y="73" style="animation-delay:2.37s"/>
+    <use href="#cell" x="641" y="73" style="animation-delay:3.05s"/>
+    <use href="#cell" x="1001" y="73" style="animation-delay:4.58s"/>
+    <use href="#cell" x="81" y="97" style="animation-delay:0.78s"/>
+    <use href="#cell" x="161" y="97" style="animation-delay:1.12s"/>
+    <use href="#cell" x="201" y="97" style="animation-delay:1.29s"/>
+    <use href="#cell" x="241" y="97" style="animation-delay:1.46s"/>
+    <use href="#cell" x="281" y="97" style="animation-delay:1.63s"/>
+    <use href="#cell" x="361" y="97" style="animation-delay:1.97s"/>
+    <use href="#cell" x="401" y="97" style="animation-delay:2.14s"/>
+    <use href="#cell" x="441" y="97" style="animation-delay:2.31s"/>
+    <use href="#cell" x="481" y="97" style="animation-delay:2.48s"/>
+    <use href="#cell" x="561" y="97" style="animation-delay:2.82s"/>
+    <use href="#cell" x="681" y="97" style="animation-delay:3.33s"/>
+    <use href="#cell" x="721" y="97" style="animation-delay:3.50s"/>
+    <use href="#cell" x="841" y="97" style="animation-delay:4.01s"/>
+    <use href="#cell" x="1041" y="97" style="animation-delay:4.86s"/>
+    <use href="#cell" x="1081" y="97" style="animation-delay:5.03s"/>
+    <use href="#cell" x="41" y="121" style="animation-delay:0.72s"/>
+    <use href="#cell" x="81" y="121" style="animation-delay:0.89s"/>
+    <use href="#cell" x="201" y="121" style="animation-delay:1.40s"/>
+    <use href="#cell" x="281" y="121" style="animation-delay:1.74s"/>
+    <use href="#cell" x="561" y="121" style="animation-delay:2.93s"/>
+    <use href="#cell" x="761" y="121" style="animation-delay:3.78s"/>
+    <use href="#cell" x="1041" y="121" style="animation-delay:4.97s"/>
+    <use href="#cell" x="1161" y="121" style="animation-delay:5.48s"/>
+    <use href="#cell" x="1" y="145" style="animation-delay:0.66s"/>
+    <use href="#cell" x="81" y="145" style="animation-delay:1.00s"/>
+    <use href="#cell" x="401" y="145" style="animation-delay:2.36s"/>
+    <use href="#cell" x="441" y="145" style="animation-delay:2.53s"/>
+    <use href="#cell" x="481" y="145" style="animation-delay:2.70s"/>
+    <use href="#cell" x="521" y="145" style="animation-delay:2.87s"/>
+    <use href="#cell" x="801" y="145" style="animation-delay:4.06s"/>
+    <use href="#cell" x="1041" y="145" style="animation-delay:5.08s"/>
+    <use href="#cell" x="201" y="169" style="animation-delay:1.62s"/>
+    <use href="#cell" x="241" y="169" style="animation-delay:1.79s"/>
+    <use href="#cell" x="281" y="169" style="animation-delay:1.96s"/>
+    <use href="#cell" x="401" y="169" style="animation-delay:2.47s"/>
+    <use href="#cell" x="641" y="169" style="animation-delay:3.49s"/>
+    <use href="#cell" x="681" y="169" style="animation-delay:3.66s"/>
+    <use href="#cell" x="1001" y="169" style="animation-delay:5.02s"/>
+    <use href="#cell" x="1041" y="169" style="animation-delay:5.19s"/>
+    <use href="#cell" x="1121" y="169" style="animation-delay:5.53s"/>
+    <use href="#cell" x="1" y="193" style="animation-delay:0.88s"/>
+    <use href="#cell" x="81" y="193" style="animation-delay:1.22s"/>
+    <use href="#cell" x="521" y="193" style="animation-delay:3.09s"/>
+    <use href="#cell" x="601" y="193" style="animation-delay:3.43s"/>
+    <use href="#cell" x="641" y="193" style="animation-delay:3.60s"/>
+    <use href="#cell" x="721" y="193" style="animation-delay:3.94s"/>
+    <use href="#cell" x="1041" y="193" style="animation-delay:5.30s"/>
+    <use href="#cell" x="1121" y="193" style="animation-delay:5.64s"/>
+    <use href="#cell" x="681" y="217" style="animation-delay:3.88s"/>
+    <use href="#cell" x="841" y="217" style="animation-delay:4.56s"/>
+    <use href="#cell" x="881" y="217" style="animation-delay:4.73s"/>
+    <use href="#cell" x="961" y="217" style="animation-delay:5.07s"/>
+    <use href="#cell" x="1001" y="217" style="animation-delay:5.24s"/>
+    <use href="#cell" x="1041" y="217" style="animation-delay:5.41s"/>
+    <use href="#cell" x="1" y="241" style="animation-delay:1.10s"/>
+    <use href="#cell" x="121" y="241" style="animation-delay:1.61s"/>
+    <use href="#cell" x="241" y="241" style="animation-delay:2.12s"/>
+    <use href="#cell" x="481" y="241" style="animation-delay:3.14s"/>
+    <use href="#cell" x="641" y="241" style="animation-delay:3.82s"/>
+    <use href="#cell" x="761" y="241" style="animation-delay:4.33s"/>
+    <use href="#cell" x="881" y="241" style="animation-delay:4.84s"/>
+    <use href="#cell" x="1041" y="241" style="animation-delay:5.52s"/>
+    <use href="#cell" x="1" y="265" style="animation-delay:1.21s"/>
+    <use href="#cell" x="81" y="265" style="animation-delay:1.55s"/>
+    <use href="#cell" x="201" y="265" style="animation-delay:2.06s"/>
+    <use href="#cell" x="361" y="265" style="animation-delay:2.74s"/>
+    <use href="#cell" x="401" y="265" style="animation-delay:2.91s"/>
+    <use href="#cell" x="561" y="265" style="animation-delay:3.59s"/>
+    <use href="#cell" x="601" y="265" style="animation-delay:3.76s"/>
+    <use href="#cell" x="721" y="265" style="animation-delay:4.27s"/>
+    <use href="#cell" x="881" y="265" style="animation-delay:4.95s"/>
+    <use href="#cell" x="961" y="265" style="animation-delay:5.29s"/>
+    <use href="#cell" x="41" y="289" style="animation-delay:1.49s"/>
+    <use href="#cell" x="121" y="289" style="animation-delay:1.83s"/>
+    <use href="#cell" x="161" y="289" style="animation-delay:2.00s"/>
+    <use href="#cell" x="201" y="289" style="animation-delay:2.17s"/>
+    <use href="#cell" x="241" y="289" style="animation-delay:2.34s"/>
+    <use href="#cell" x="281" y="289" style="animation-delay:2.51s"/>
+    <use href="#cell" x="521" y="289" style="animation-delay:3.53s"/>
+    <use href="#cell" x="601" y="289" style="animation-delay:3.87s"/>
+    <use href="#cell" x="641" y="289" style="animation-delay:4.04s"/>
+    <use href="#cell" x="681" y="289" style="animation-delay:4.21s"/>
+    <use href="#cell" x="801" y="289" style="animation-delay:4.72s"/>
+    <use href="#cell" x="921" y="289" style="animation-delay:5.23s"/>
+    <use href="#cell" x="321" y="313" style="animation-delay:2.79s"/>
+    <use href="#cell" x="361" y="313" style="animation-delay:2.96s"/>
+    <use href="#cell" x="401" y="313" style="animation-delay:3.13s"/>
+    <use href="#cell" x="481" y="313" style="animation-delay:3.47s"/>
+    <use href="#cell" x="521" y="313" style="animation-delay:3.64s"/>
+    <use href="#cell" x="561" y="313" style="animation-delay:3.81s"/>
+    <use href="#cell" x="761" y="313" style="animation-delay:4.66s"/>
+    <use href="#cell" x="881" y="313" style="animation-delay:5.17s"/>
+    <use href="#cell" x="1121" y="313" style="animation-delay:6.19s"/>
+    <use href="#cell" x="81" y="337" style="animation-delay:1.88s"/>
+    <use href="#cell" x="241" y="337" style="animation-delay:2.56s"/>
+    <use href="#cell" x="321" y="337" style="animation-delay:2.90s"/>
+    <use href="#cell" x="401" y="337" style="animation-delay:3.24s"/>
+    <use href="#cell" x="481" y="337" style="animation-delay:3.58s"/>
+    <use href="#cell" x="521" y="337" style="animation-delay:3.75s"/>
+    <use href="#cell" x="601" y="337" style="animation-delay:4.09s"/>
+    <use href="#cell" x="1001" y="337" style="animation-delay:5.79s"/>
+    <use href="#cell" x="1121" y="337" style="animation-delay:6.30s"/>
+    </g>
+    <rect width="1200" height="340" fill="url(#vignette)"/>
+    <rect class="breathe" width="1200" height="340" fill="url(#glow)"/>
+    <rect y="0" width="1200" height="1.5" fill="url(#edge)" opacity=".8"/>
+    <rect y="338.5" width="1200" height="1.5" fill="url(#edge)" opacity=".35"/>
+  </g>
+  <rect x=".5" y=".5" width="1199" height="339" rx="15.5" fill="none" stroke="#22314b"/>
+
+  <g class="rise">
+    <text x="600" y="162" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="112" font-weight="800" letter-spacing="-2" fill="#000" opacity=".35">IronXL</text>
+    <text x="600" y="158" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="112" font-weight="800" letter-spacing="-2" fill="url(#steel)">IronXL</text>
+    <g clip-path="url(#word)">
+      <rect class="sweep" x="0" y="40" width="110" height="140" fill="url(#shine)" opacity=".75"/>
+    </g>
+  </g>
+  <text class="rise2" x="600" y="202" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" font-weight="600" letter-spacing="7" fill="#8fa0b8">SEMANTIC WORKBOOK COMPILER</text>
+
+  <g class="tagfade">
+    <g clip-path="url(#typeclip)">
+      <text x="297.9" y="250" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="19" fill="#e2e8f0" textLength="604.2" lengthAdjust="spacingAndGlyphs">Learn once. <tspan fill="#14b8a6">Recreate repeatedly.</tspan> <tspan fill="#10b981">Verify every result.</tspan></text>
+    </g>
+    <g class="caret"><rect class="blink" x="298.9" y="233" width="9" height="21" rx="1" fill="#14b8a6"/></g>
+  </g>
+
+  <g class="rise3">
+  <g transform="translate(253.1,290)"><rect width="129.8" height="28" rx="14" fill="#0f1a2e" fill-opacity=".85" stroke="#273449"/><circle cx="16" cy="14" r="4" fill="#14b8a6"/><text x="28" y="18.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" fill="#c3cddb" textLength="85.8" lengthAdjust="spacingAndGlyphs">local-first</text></g>
+  <g transform="translate(396.9,290)"><rect width="145.4" height="28" rx="14" fill="#0f1a2e" fill-opacity=".85" stroke="#273449"/><circle cx="16" cy="14" r="4" fill="#94a3b8"/><text x="28" y="18.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" fill="#c3cddb" textLength="101.4" lengthAdjust="spacingAndGlyphs">deterministic</text></g>
+  <g transform="translate(556.3,290)"><rect width="215.6" height="28" rx="14" fill="#0f1a2e" fill-opacity=".85" stroke="#273449"/><circle cx="16" cy="14" r="4" fill="#10b981"/><text x="28" y="18.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" fill="#c3cddb" textLength="171.6" lengthAdjust="spacingAndGlyphs">independently verified</text></g>
+  <g transform="translate(785.9,290)"><rect width="161.0" height="28" rx="14" fill="#0f1a2e" fill-opacity=".85" stroke="#273449"/><circle cx="16" cy="14" r="4" fill="#94a3b8"/><text x="28" y="18.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" fill="#c3cddb" textLength="117.0" lengthAdjust="spacingAndGlyphs">no LLM required</text></g>
+  </g>
+</svg>
