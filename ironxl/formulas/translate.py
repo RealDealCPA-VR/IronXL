@@ -197,6 +197,7 @@ def references_in(formula: str) -> list[Ref]:
 
 def names_in(formula: str) -> list[str]:
     try:
-        return [t.text for t in T.tokenize(formula) if t.kind == T.OPERAND and t.sub == "name"]
+        return [t.text for t in T.tokenize(formula) if t.kind == T.OPERAND and t.sub == "name"
+                and t.text[:6].lower() != "_xlpm."]      # LET/LAMBDA parameters are local, not names
     except T.TokenizeError:
         return []

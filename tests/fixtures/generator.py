@@ -266,7 +266,8 @@ def macro_workbook(path: str | Path, tmp: str | Path) -> Path:
 def unknown_part_workbook(path: str | Path, tmp: str | Path) -> Path:
     base = annual_report(Path(tmp) / "base_unknown.xlsx")
     return add_part(base, path, {"xl/vendorExtension/data.bin": b"opaque vendor payload \x00\x01\x02",
-                                 "customXml/item1.xml": b"<root xmlns='urn:x'><v>keep me</v></root>"})
+                                 "customXml/item1.xml": b"<root xmlns='urn:x'><v>keep me</v></root>"},
+                    content_types={"xl/vendorExtension/data.bin": "application/vnd.example.vendor-data"})
 
 
 if __name__ == "__main__":  # pragma: no cover

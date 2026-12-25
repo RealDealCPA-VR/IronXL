@@ -170,12 +170,15 @@ def test_a_failed_worker_verifies_nothing(tmp_path, monkeypatch, body, expect):
     assert expect in res.failed and res.values == {}
 
 
-def test_excel_is_opt_in(monkeypatch):
+def test_excel_takes_part_by_default_where_installed(monkeypatch):
     monkeypatch.setattr(B, "excel_path", lambda: "excel.exe")
     monkeypatch.delenv("IRONXL_EXCEL", raising=False)
+    assert "excel" in B.available() and B.excel_enabled()
+    monkeypatch.setenv("IRONXL_EXCEL", "0")
+    assert "excel" not in B.available() and not B.excel_enabled()
+    monkeypatch.setattr(B, "excel_path", lambda: None)
+    monkeypatch.delenv("IRONXL_EXCEL", raising=False)
     assert "excel" not in B.available()
-    monkeypatch.setenv("IRONXL_EXCEL", "1")
-    assert "excel" in B.available()
 
 
 # --- real Excel ------------------------------------------------------------------------------------------
@@ -198,6 +201,10 @@ def test_excel_computes_values_errors_and_leaves_no_process(tmp_path):
     assert not res.failed, res.failed
     assert res.values == {("S", 1, 2): 20.0, ("S", 2, 2): "#DIV/0!", ("S", 3, 2): "none", ("S", 4, 2): "#N/A",
                           ("S", 5, 2): True, ("S", 6, 2): "x10", ("S", 7, 2): 10 / 3}
+    import threading
+    for t in threading.enumerate():                    # Excel's shutdown is awaited in the background
+        if t.name == "ironxl-excel-reaper":
+            t.join()
     assert _excel_pids() <= before                     # the instance it started is gone
     assert p.read_bytes() == raw                       # the file given to it is untouched
 

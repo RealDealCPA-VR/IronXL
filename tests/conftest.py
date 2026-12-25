@@ -1,10 +1,15 @@
 import json
+import os
 import sys
 from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent / "fixtures"))
+
+# Microsoft Excel takes part in every verification wherever it is installed. The suite runs without it unless
+# asked (IRONXL_EXCEL=1 python -m pytest), so that a plain run does not start Excel a few hundred times.
+os.environ.setdefault("IRONXL_EXCEL", "0")
 
 import generator as G  # noqa: E402
 

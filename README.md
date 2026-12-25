@@ -238,11 +238,22 @@ never published: it is quarantined next to its evidence.
 
 Every check is proven by a seeded mutation in `tests/test_verifier_mutations.py`.
 
-To have Microsoft Excel recompute outputs as well (Windows with desktop Excel; `pip install ironxl[excel]` adds
-`pywin32`), pass
-`--backend excel` (repeatable alongside `--backend formulas`), or set `IRONXL_EXCEL=1` to add it to every
-verification. It runs a separate hidden Excel on a private read-only copy with macros off, and refuses workbooks
-that could reach the network or run code (those formulas go to review). Details: [docs/security.md](docs/security.md).
+**Microsoft Excel takes part automatically** wherever it is installed (Windows desktop; `pip install ironxl[excel]`
+adds `pywin32`; set `IRONXL_EXCEL=0` to leave it out). It runs a separate hidden Excel on a private read-only copy
+with macros off, and refuses workbooks that could reach the network or run code (those formulas go to review).
+With Excel present:
+
+- **The file must open in Excel.** An output Excel refuses to open (it would offer to repair it) fails; if Excel
+  refuses the reference too, the output goes to review instead.
+- **Excel supplies results IronXL's own engine cannot compute** (LET, LAMBDA, newer functions) and refreshes
+  TODAY/NOW/RAND results. Excel can't also certify what it supplied: a second engine (`formulas` or LibreOffice)
+  must agree, or the cell goes to review.
+
+Without Excel, nothing changes except that such results are left for review. Either way, formulas built on
+TODAY/NOW/RAND/CELL/INFO are not compared with their stored result (two correct calculations on different days
+differ); the formulas themselves are checked exactly. Array formulas that fill several cells, including spills
+such as SORT or FILTER, are never certified, because only their first cell is recomputed.
+Details: [docs/security.md](docs/security.md).
 
 Exit codes: **0** verified · **2** review · **3** unsupported or unsafe · **4** verification failure · **5** I/O or invalid input.
 
@@ -309,6 +320,10 @@ ended `verified` (structural, semantic and numerical). Two consecutive runs:
 | 100,006 | 3.6 s | 2.6 s | 12.8–13.2 s | 19.0–19.4 s | 370 + 540 MiB |
 | 1,000,006 | 45.8–45.9 s | 29.9–30.6 s | 127.7–136.0 s | 203.4–212.5 s | 2,930 + 638 MiB (3.48 GiB) |
 
+With Microsoft Excel joining every verification (the default where it is installed): 100k recreate+verify
+15.8–18.9 s, total 22.4–27.0 s; 1M recreate+verify 135.1 s, total 216.4 s, 3,169 MiB main. Excel itself
+recalculates and returns all 200,003 results in 4–6 s, peaking at 289 MiB.
+
 All PRD performance targets are met on this machine: 100k-cell compile ≤30 s, 100k recreate+verify ≤20 s, and a
 million cells in under 5 minutes and 4 GB, engine workers included. Details in
 [docs/quality-gates.md](docs/quality-gates.md#benchmarks).
@@ -317,17 +332,19 @@ million cells in under 5 minutes and 4 GB, engine workers included. Details in
 
 ## ✦ Status, honestly
 
-IronXL **v0.7.0** passes **223 tests** (unit, golden, end-to-end, adversarial, mutation, differential and Hypothesis
+IronXL **v0.8.0** passes **239 tests** (unit, golden, end-to-end, adversarial, mutation, differential and Hypothesis
 property tests) on Windows, macOS and Linux × Python 3.10–3.13, plus a CI job that recomputes outputs in
-**LibreOffice**. The design goal is that IronXL never produces a confidently wrong workbook: what it cannot establish
+**LibreOffice**, and the whole suite also passes on a Windows desktop with **Microsoft Excel** joining every
+verification. The design goal is that IronXL never produces a confidently wrong workbook: what it cannot establish
 independently, it sends to review.
 
 - **Verified independently:** every output is recomputed by the `formulas` engine (and by LibreOffice or Microsoft Excel where installed),
   re-read by a different XML reader, re-translated by a second formula translator, and reconciled against a second
   reading of the source files. 16 kinds of seeded corruption are each caught.
 - **Measured:** mapping precision is 100% on 800 synthetic cases (0 wrong bindings; 18% of held-out cases go to review).
-- **Not done:** Microsoft Excel is tested on a Windows desktop only (CI runners have no Office). Column insertion and
-  partial-row shifts fail closed.
+- **Not done:** Microsoft Excel is tested on a Windows desktop only (CI runners have no Office; Mac Excel untested).
+  Spilled and multi-cell array results are not recomputed beyond their first cell (they go to review). Column
+  insertion and partial-row shifts fail closed.
   Crosstab, transposed and multi-row-header regions are not detected. There is no client blueprint library or
   semantic assist.
 

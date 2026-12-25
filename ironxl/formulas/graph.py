@@ -31,7 +31,10 @@ class FormulaInfo:
 
 
 DYNAMIC_FUNCS = {"INDIRECT", "OFFSET", "INDEX"}   # INDEX can return references; tracked conservatively
-VOLATILE_FUNCS = {"NOW", "TODAY", "RAND", "RANDBETWEEN", "OFFSET", "INDIRECT", "INFO", "CELL"}
+VOLATILE_FUNCS = {"NOW", "TODAY", "RAND", "RANDBETWEEN", "RANDARRAY", "OFFSET", "INDIRECT", "INFO", "CELL"}
+# results that depend on when, where or by whom the workbook is calculated, not only on its cells: a stored
+# result is a snapshot, never evidence (two correct calculations at different times or paths differ)
+UNREPEATABLE_FUNCS = {"NOW", "TODAY", "RAND", "RANDBETWEEN", "RANDARRAY", "INFO", "CELL"}
 
 
 def analyse_formula(key: CellKey, formula: str, resolve_name=None) -> FormulaInfo:
@@ -63,6 +66,8 @@ def analyse_formula(key: CellKey, formula: str, resolve_name=None) -> FormulaInf
                     r1, c1, r2, c2 = ref.bounds()
                     info.refs.append((ref.resolved_sheet(sheet), r1, c1, r2, c2))
             elif t.sub == "name":
+                if t.text[:6].lower() == "_xlpm.":     # a LET/LAMBDA parameter, local to the formula
+                    continue
                 info.names.append(t.text)
                 if resolve_name is not None:
                     target = resolve_name(t.text, sheet)

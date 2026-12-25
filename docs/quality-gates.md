@@ -1,4 +1,4 @@
-# Quality gates: honest status (v0.7.0)
+# Quality gates: honest status (v0.8.0)
 
 The PRD's thresholds are *release acceptance targets*. This page reports what is measured today, on which fixtures,
 and what is not yet measured. Nothing here is a claim beyond the evidence listed. Per-capability evidence is in
@@ -13,8 +13,8 @@ and what is not yet measured. Nothing here is a claim beyond the evidence listed
 | Historical periods | comparative data from the labelled period only | **Met on project fixtures** | `test_e2e.py` 2027 reuse; verifier `historical_provenance`; mutations |
 | Formulas | reference equivalence; zero new `#REF!`; independent recomputation | **Met on project fixtures** for the supported function set; others are *unverifiable* → review | `test_formulas.py`, `test_formula_functions.py` (hand-computed ground truth + differential vs `formulas`) |
 | Fidelity | unchanged styles; new rows match their exemplar; objects point where they should | **Met on project fixtures** | verifier `style_parity`, `objects`; mutations `style_changed`, `chart_series_ref`, `defined_name_ref`, `cf_sqref`, `dv_sqref` |
-| Integrity | certified Excel-compatible backend; verifier catches seeded corruption | **Met with `formulas`, LibreOffice and Microsoft Excel.** 16 seeded corruptions plus tampered caches are each caught by the named check. LibreOffice headless recomputes the outputs in CI (`native calculation · LibreOffice` job). Microsoft Excel 16 (Windows desktop) certifies correct outputs and catches a tampered cache; the whole suite passes with Excel joining every verification. Excel runs locally only: CI runners have no Office | `test_verifier_mutations.py`, `.github/workflows/ci.yml` |
-| Performance | 100k cells compile ≤30 s; recreate+verify ≤20 s; 1M cells ≤5 min, <4 GB | **Met on the benchmark workbook.** 100k: compile 3.6 s, recreate+verify 12.8–13.2 s. 1M: 203–213 s end to end, peak 2,930 MiB main + 638 MiB engine workers (3.48 GiB). Every run verified on all three axes | `benchmarks/bench.py`, table below |
+| Integrity | certified Excel-compatible backend; verifier catches seeded corruption | **Met with `formulas`, LibreOffice and Microsoft Excel.** 16 seeded corruptions plus tampered caches are each caught by the named check. LibreOffice headless recomputes the outputs in CI (`native calculation · LibreOffice` job). Microsoft Excel 16 (Windows desktop, used automatically where installed) certifies correct outputs, catches a tampered cache and fails outputs it refuses to open; the whole suite passes with Excel joining every verification. Results Excel supplies are certified only when a second engine agrees. Excel runs locally only: CI runners have no Office | `test_verifier_mutations.py`, `.github/workflows/ci.yml` |
+| Performance | 100k cells compile ≤30 s; recreate+verify ≤20 s; 1M cells ≤5 min, <4 GB | **Met on the benchmark workbook, with and without Excel.** 100k: compile 3.6 s, recreate+verify 12.8–13.2 s (15.8–18.9 s with Excel). 1M: 203–213 s end to end (216 s with Excel), peak 2,930 MiB main + 638 MiB engine workers (3.48 GiB; 3,169 + 638 MiB with Excel, whose own peak is 289 MiB). Every run verified on all three axes | `benchmarks/bench.py`, table below |
 | Reliability/security | no source mutation, no macro/network execution, unsafe input rejected, deterministic replay, no unverified publication, green on Win/macOS/Linux | **Met on project fixtures.** CI: Windows, macOS, Linux × Python 3.10–3.13, plus the LibreOffice job | `test_security.py`, `test_p0_safety.py`, `test_interfaces.py`, `test_batch.py`, `test_export.py` |
 
 ## Benchmarks
@@ -30,6 +30,13 @@ counts the main process and, separately, the summed peaks of the engine worker p
 |---:|---:|---:|---:|---:|---:|---:|---:|---|
 | 20,000 | 100,006 | 3.63 / 3.67 s | 2.57 / 2.56 s | 13.23 / 12.77 s | 9.11 / 8.29 s | 19.4 / 19.0 s | 371 + 540 MiB | verified |
 | 200,000 | 1,000,006 | 45.80 / 45.92 s | 29.91 / 30.57 s | 127.72 / 136.00 s | 76.75 / 83.59 s | 203.4 / 212.5 s | 2,930 + 638 MiB | verified |
+
+With Microsoft Excel joining every verification (v0.8.0, the default where Excel is installed):
+
+| Accounts | Workbook cells | learn | plan | recreate+verify | re-verify | total | peak memory (main + workers) | result |
+|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 20,000 | 100,006 | 3.86 / 5.41 s | 2.74 / 2.71 s | 15.80 / 18.90 s | 13.31 / 11.74 s | 22.4 / 27.0 s | 371 + 539 MiB | verified |
+| 200,000 | 1,000,006 | 52.10 s | 29.19 s | 135.07 s | 83.64 s | 216.4 s | 3,169 + 638 MiB | verified |
 
 Against the PRD targets: **100k-cell compile ≤30 s: met (3.6 s). 100k recreate+verify ≤20 s: met (13 s).
 1M cells ≤5 min: met (203–213 s). <4 GB: met (3,568 MiB = 3.48 GiB = 3.74 GB, workers included).** Identical runs on
@@ -49,16 +56,18 @@ What got it there (0.5.0 → 0.6.0 at 1M cells: learn+plan+recreate 704 s → 20
 - Cyclic garbage collection kept off the large long-lived structures during a call (not on CPython 3.12, where the
   interpreter fills the permanent generation itself and the scope stands aside; expect 3.12 to be slower).
 
-**Microsoft Excel as the engine** (opt-in; Excel 16, same machine, same outputs; verification alone):
+**Microsoft Excel as the engine** (Excel 16, same machine, same outputs; verification alone):
 
 | Workbook cells | formulas | `formulas` engine | whole verify | Excel engine | whole verify | result |
 |---:|---:|---:|---:|---:|---:|---|
-| 100,006 | 20,003 | 3.9 s | 9.6 s | 1.9 s | 7.8 s | both verified |
-| 1,000,006 | 200,003 | 22.7 s | 107.7 s | 64.8 s | 152.8 s | both verified |
+| 100,006 | 20,003 | 3.7–4.0 s | 9.6 s | 2.0–4.1 s | 7.8 s | both verified |
+| 1,000,006 | 200,003 | 22.7 s | 107.7 s | 4.0–6.3 s (once 64.8 s) | 70.4–70.6 s | both verified |
 
 Excel's time includes starting it, opening the private copy, a full recalculation and reading every formula result
-back over COM. Excel's own memory is not included in the figures above. The performance targets are met with the
-default engine; Excel is an additional, optional check.
+back over COM; its shutdown is awaited in the background. The first 1M run took 64.8 s; four later runs took
+4.0–6.3 s, and the cause of the first is not established. Excel's own peak memory at 1M is 289 MiB, outside the
+main/worker figures. Running Excel side by side with the `formulas` engine was slower (they compete for the CPU),
+so engines run one after the other.
 
 Limits of this evidence: one synthetic workbook shape (a ledger and a linked statement), one machine. Workbooks
 dominated by large ranges read by many formulas, or by features local-consistency mode does not cover, will be

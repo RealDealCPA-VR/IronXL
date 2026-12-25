@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.8.0 — 2026-12-25
+
+Excel is the primary target. Found by running workbooks saved by Excel itself through IronXL:
+
+- **Fixed: TODAY/NOW/RAND failed verification.** A workbook saved on one day failed the next, because the
+  stored date no longer matched. Results of TODAY, NOW, RAND, RANDBETWEEN, RANDARRAY, CELL and INFO (and
+  everything computed from them) are no longer compared with their stored values; their formulas are still
+  checked exactly, and wrong results next to them are still caught.
+- **Fixed: LET and LAMBDA formulas failed as "references to undefined names"** (Excel stores their parameters
+  as `_xlpm.` names).
+- **New check: the output must open in Microsoft Excel.** IronXL's own reader accepted files Excel refuses
+  (the same cell written twice, rows out of order). Such an output now fails; if Excel refuses the reference
+  as well, it goes to review instead.
+- **Excel supplies results IronXL's own engine cannot compute** (LET, LAMBDA, newer functions; TODAY/NOW/RAND
+  are refreshed), on a private draft before verification. Excel never certifies a result it may have supplied:
+  `formulas` or LibreOffice must agree, otherwise the cell goes to review. Without Excel such results are left
+  blank and go to review, as before.
+- **Excel takes part automatically** wherever it is installed (`IRONXL_EXCEL=0` leaves it out). The test suite
+  runs without it unless `IRONXL_EXCEL=1`.
+- **Tightened: array formulas that fill several cells** (legacy CSE arrays and spills such as SORT or FILTER)
+  are never certified: only their first cell is recomputed, so the rest of the range and its size are not
+  checked.
+- Excel's shutdown is awaited in the background (an instance that has not exited within 30 s is ended; a hung one
+  at once), and its peak memory is reported. With Excel on: 100k recreate+verify 15.8–18.9 s, 1M end to end
+  216 s; Excel returns all 200,003 results of the 1M workbook in 4–6 s at 289 MiB.
+
 ## 0.7.0 — 2026-12-25
 
 - **Microsoft Excel as an independent calculation backend** (Windows desktop, opt-in: `--backend excel` or

@@ -69,8 +69,10 @@ Optional, not a Python dependency: **LibreOffice** (`soffice` on `PATH` or `IRON
 throw-away profile that forces "always recalculate" on load, on a private copy of the output, with a timeout. It is
 installed from the distribution's package manager in CI only.
 
-Optional, Windows desktop only: **Microsoft Excel** through COM (`pywin32`), used only when asked for
-(`--backend excel`, or `IRONXL_EXCEL=1` to include it automatically). Each run starts a separate hidden Excel
+Optional, Windows desktop only: **Microsoft Excel** through COM (`pywin32`), used automatically wherever it is
+installed (`IRONXL_EXCEL=0` leaves it out; `--backend` names engines explicitly). It is started twice at most per
+run: once, only if needed, to compute results IronXL's own engine cannot (on a private draft, before
+verification), and once to verify. Each run starts a separate hidden Excel
 instance (`DispatchEx`, never the user's running Excel) in a worker process (`python -m ironxl.verify.excel_worker`),
 opens a private copy read-only with macros forced off (`AutomationSecurity` = force disable), events, alerts and
 link updates off, recalculates it fully and closes it without saving. The worker reports the Excel process id; on a

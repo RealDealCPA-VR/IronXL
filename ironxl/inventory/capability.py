@@ -81,7 +81,7 @@ MATRIX: dict[str, tuple[str, str, bool]] = {
     "column_insertion": (CAP_UNSUPPORTED, "horizontal expansion is not yet certified", False),
     "recalculation": (CAP_BACKEND, "caches refreshed by the built-in engine (~70 functions); certification "
                                    "needs an independent engine: `formulas` package (bundled), LibreOffice "
-                                   "headless, or Microsoft Excel (Windows desktop, opt-in)", False),
+                                   "headless, or Microsoft Excel (used automatically where installed)", False),
 }
 
 

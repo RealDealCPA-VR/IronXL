@@ -29,7 +29,7 @@ from pathlib import Path
 from ..adapters.package import SafePackage, sha256_bytes
 from ..errors import IronXLError
 from ..formulas.evaluator import ENGINE_NAME, ENGINE_VERSION, CircularReference, Evaluator, Unverifiable
-from ..formulas.graph import DependencyGraph, analyse_formula
+from ..formulas.graph import UNREPEATABLE_FUNCS, DependencyGraph, analyse_formula
 from ..formulas.references import cell_name, split_cell
 from ..inventory.cells import load_model
 from ..inventory.package import inventory_package
@@ -469,7 +469,8 @@ def verify(output_path: str | Path, plan: Plan, bundle: Bundle, *, run_id: str |
 
     # 11. numerical: independent engines ----------------------------------------------------------------
     incomplete_cells = set(_incomplete(out_model, g_out, plan))
-    indep = _numerical(rep, out_path, out_model, ref_model, fmap, backends, incomplete_cells, g_out)
+    indep = _numerical(rep, out_path, out_model, ref_model, fmap, backends, incomplete_cells, g_out,
+                       reference=bundle.reference)
 
     # 12. invariants ---------------------------------------------------------------------------------
     ev = Evaluator(out_model)
@@ -539,7 +540,8 @@ def _finish(rep: Report, plan: Plan, incomplete: set) -> Report:
         if "warn" in sts or len(sts) < len(ids):
             return "review"
         return "verified"
-    rep.statuses = {"structural": dim(STRUCTURAL), "semantic": dim(SEMANTIC), "numerical": dim(NUMERICAL)}
+    structural = STRUCTURAL + (("excel_opens",) if "excel_opens" in by else ())   # only where Excel ran
+    rep.statuses = {"structural": dim(structural), "semantic": dim(SEMANTIC), "numerical": dim(NUMERICAL)}
     if any(c.status == "fail" for c in rep.checks):
         rep.status = "failed"
     elif plan.status != "ready" or incomplete or any(v != "verified" for v in rep.statuses.values()):
@@ -549,17 +551,21 @@ def _finish(rep: Report, plan: Plan, incomplete: set) -> Report:
     return rep
 
 
-def _numerical(rep, out_path, out_model, ref_model, fmap, backends, incomplete, graph) -> dict:
+def _numerical(rep, out_path, out_model, ref_model, fmap, backends, incomplete, graph, reference=None) -> dict:
     formula_cells = {(s, r, c): ci for s, r, c, ci in out_model.formula_cells()}
     # built-in oracle: self-consistency only (it is the writer's own engine)
     ev = Evaluator(out_model)
     mism, unver = [], 0
+    outside = set()        # beyond the writer's engine: the writer may have taken their results from Excel
     for (s, r, c), ci in formula_cells.items():
         try:
             val = ev.value(s, r, c)
             if ci.cached is not None and not _same(val, ci.cached):
                 mism.append(f"{s}!{cell_name(r, c)}: cached {ci.cached!r} vs built-in {val!r}")
-        except (Unverifiable, CircularReference):
+        except Unverifiable:
+            unver += 1
+            outside.add((s, r, c))
+        except CircularReference:
             unver += 1
     rep.checks.append(Check("calc_selfcheck", "Cached results consistent with the built-in engine (self-check)",
                             "fail" if mism else "pass",
@@ -580,11 +586,34 @@ def _numerical(rep, out_path, out_model, ref_model, fmap, backends, incomplete, 
                 for k in blind:
                     res.values.pop(k, None)
     bad_engine = [f"{res.name}: {res.failed}" for res in results if res.failed]
-    mismatch, uncovered, new_err = [], set(), []
+    xl = next((res for res in results if res.name == "excel" and res.available), None)
+    if xl is not None and xl.open_failed:
+        if reference is not None and _excel_refuses(reference):
+            rep.checks.append(Check("excel_opens", "Opens in Microsoft Excel", "warn",
+                                    "Excel refuses to open the reference workbook too: the output inherits the "
+                                    "problem (repair the reference in Excel and learn it again)", [xl.failed]))
+        else:
+            rep.checks.append(Check("excel_opens", "Opens in Microsoft Excel", "fail",
+                                    "Excel refused to open the file (Excel would offer to repair it); it opens "
+                                    "the reference", [xl.failed]))
+    elif xl is not None and not xl.failed:
+        rep.checks.append(Check("excel_opens", "Opens in Microsoft Excel", "pass",
+                                f"opened read-only and recalculated by {xl.mode}"))
+    # results that depend on when or where the workbook is calculated: the stored value is a snapshot
+    unrepeatable = {k for k, info in graph.formulas.items() if UNREPEATABLE_FUNCS.intersection(info.functions)}
+    if unrepeatable:
+        unrepeatable |= graph.downstream(unrepeatable)
+    mismatch, uncovered, new_err, excel_only, arrays = [], set(), [], [], []
     agreed: dict = {}
     ref_errs = _ref_errors(ref_model, fmap)
     for (s, r, c), ci in formula_cells.items():
         loc = f"{s}!{cell_name(r, c)}"
+        if (s, r, c) in unrepeatable:
+            continue
+        if ci.formula_type == "array" and ci.array_ref and ":" in ci.array_ref and \
+                ci.array_ref.split(":")[0] != ci.array_ref.split(":")[1]:
+            uncovered.add(loc)             # only the first cell of an array result is recomputed: the rest of
+            arrays.append(loc)             # its range (and the range's size) is not checked
         vals = [(res.name, res.values[(s, r, c)]) for res in good if (s, r, c) in res.values]
         if not vals:
             uncovered.add(loc)
@@ -594,6 +623,9 @@ def _numerical(rep, out_path, out_model, ref_model, fmap, backends, incomplete, 
                 uncovered.add(loc)
             elif not _same(v, ci.cached):
                 mismatch.append(f"{loc}: cached {ci.cached!r} but {name} computes {v!r}")
+        if (s, r, c) in outside and all(name == "excel" for name, _v in vals):
+            uncovered.add(loc)             # Excel may have supplied this result: it cannot also certify it
+            excel_only.append(loc)
         agreed[(s, r, c)] = vals[0][1]
         errs = [str(v).upper() for _n, v in vals if isinstance(v, str) and B.is_error(v)]
         if errs and ref_errs.get((s, r, c)) != errs[0]:
@@ -607,6 +639,15 @@ def _numerical(rep, out_path, out_model, ref_model, fmap, backends, incomplete, 
         status = "fail" if mismatch else ("warn" if uncovered else "pass")
         detail = (f"{len(formula_cells)} formulas recomputed by {', '.join(r.name for r in good)}; "
                   f"{len(mismatch)} mismatches; {len(uncovered)} not independently covered")
+        if excel_only:
+            detail += (f" ({len(excel_only)} computed only by Excel, which may also have supplied the stored "
+                       "result: a second engine must agree)")
+    if arrays:
+        detail += (f"; {len(arrays)} array formulas fill more than one cell: only their first cell is "
+                   "recomputed, so they are not certified")
+    if unrepeatable:
+        detail += (f"; {len(unrepeatable)} depend on TODAY/NOW/RAND/CELL/INFO: their result is set when the "
+                   "workbook is calculated, so it is not compared (the formulas themselves are checked exactly)")
     rep.checks.append(Check("calculation", "Calculation equivalence (independent engine)", status, detail,
                             (mismatch + sorted(uncovered) + bad_engine)[:50]))
     rep.checks.append(Check("new_errors", "No new Excel errors", "fail" if new_err else ("pass" if good else "warn"),
@@ -621,9 +662,19 @@ def _numerical(rep, out_path, out_model, ref_model, fmap, backends, incomplete, 
                 "builtin": f"{ENGINE_NAME}/{ENGINE_VERSION} (self-check only)",
                 "engine": ", ".join(r.name for r in good) or "none",
                 "status": {"pass": "verified", "warn": "partial", "fail": "failed"}[status],
-                "evaluated": len(formula_cells) - len(uncovered), "unverifiable": len(uncovered),
+                "evaluated": len(formula_cells) - len(uncovered) - len(unrepeatable),
+                "unverifiable": len(uncovered), "unrepeatable": len(unrepeatable), "excel_only": len(excel_only),
                 "mismatches": len(mismatch), "full_calc_on_load": True}
     return agreed
+
+
+def _excel_refuses(raw: bytes) -> bool:
+    """Whether Excel also refuses to open the reference (asked only when it refused the output)."""
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="ironxl-ref-") as tmp:
+        path = Path(tmp) / "reference.xlsx"
+        path.write_bytes(raw)
+        return B.excel_compute(path, {}).open_failed
 
 
 def _ref_errors(ref_model, fmap) -> dict:

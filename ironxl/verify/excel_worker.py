@@ -65,6 +65,20 @@ def _read(ws, keys: list[list[int]]) -> list[list]:
     return out
 
 
+def _peak_mb(pid) -> float:
+    try:
+        import win32api
+        import win32con
+        import win32process
+        h = win32api.OpenProcess(win32con.PROCESS_QUERY_INFORMATION | win32con.PROCESS_VM_READ, False, pid)
+        try:
+            return round(win32process.GetProcessMemoryInfo(h)["PeakWorkingSetSize"] / 2**20, 1)
+        finally:
+            win32api.CloseHandle(h)
+    except Exception:
+        return 0.0
+
+
 def main() -> int:
     req = json.loads(sys.stdin.read())
     import pythoncom
@@ -73,6 +87,7 @@ def main() -> int:
 
     pythoncom.CoInitialize()
     xl = wb = None
+    pid = None
     try:
         xl = win32com.client.DispatchEx("Excel.Application")     # a new instance, never the user's
         try:
@@ -87,8 +102,16 @@ def main() -> int:
         xl.EnableEvents = False
         xl.AskToUpdateLinks = False
         xl.AutomationSecurity = _MSO_AUTOMATION_SECURITY_FORCE_DISABLE
-        wb = xl.Workbooks.Open(req["path"], UpdateLinks=0, ReadOnly=True, IgnoreReadOnlyRecommended=True,
-                               Notify=False, AddToMru=False)
+        for attempt in (1, 2):         # a damaged file fails both times; a transient refusal does not
+            try:
+                wb = xl.Workbooks.Open(req["path"], UpdateLinks=0, ReadOnly=True, IgnoreReadOnlyRecommended=True,
+                                       Notify=False, AddToMru=False)
+                break
+            except Exception as exc:
+                if attempt == 2:
+                    sys.stdout.write(json.dumps({"error": f"Excel could not open the file: {exc}"[:500],
+                                                 "open_failed": True}))
+                    return 0
         opened_as = str(wb.Name)
         xl.CalculateFullRebuild()
         values = {}
@@ -98,7 +121,8 @@ def main() -> int:
             if ws is None:
                 continue
             values[sheet] = _read(ws, keys)
-        reply = {"values": values, "excel_version": str(xl.Version), "opened_as": opened_as}
+        reply = {"values": values, "excel_version": str(xl.Version), "opened_as": opened_as,
+                 "excel_peak_mb": _peak_mb(pid)}
     except Exception as exc:          # nothing is verified by a run that did not complete
         reply = {"error": f"{type(exc).__name__}: {exc}"[:500]}
     finally:

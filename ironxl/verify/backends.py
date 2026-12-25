@@ -8,7 +8,8 @@ shares no code with the writer:
 * ``libreoffice`` - LibreOffice Calc, headless: the file is recalculated with the user profile forced to
                     "always recalculate" OOXML on load, saved, and its cached results are read back.
 
-* ``excel``       - Microsoft Excel (Windows desktop, COM automation), opt-in: a separate hidden instance in a
+* ``excel``       - Microsoft Excel (Windows desktop, COM automation), used wherever it is installed unless
+                    IRONXL_EXCEL=0: a separate hidden instance in a
                     worker process opens a private read-only copy with macros forced off and links never
                     updated, recalculates it fully and reads the results back. Workbooks that could make Excel
                     reach the network or run code are refused before Excel sees them.
@@ -47,6 +48,7 @@ class BackendResult:
     mode: str = "whole workbook"
     worker_peak_mb: float = 0.0                     # summed peak memory of engine worker processes
     uncovered: dict = field(default_factory=dict)   # (sheet, row, col) -> why the engine did not cover it
+    open_failed: bool = False                       # Excel itself refused to open the file
 
 
 # Above this many formulas the formulas engine is run in local-consistency mode (engine_local.py): a
@@ -68,9 +70,14 @@ def available() -> list[str]:
         pass
     if soffice_path():
         out.append("libreoffice")
-    if os.environ.get("IRONXL_EXCEL") == "1" and excel_path():   # opt-in: it starts a desktop application
+    if excel_enabled():
         out.append("excel")
     return out
+
+
+def excel_enabled() -> bool:
+    """Microsoft Excel takes part wherever it is installed, unless IRONXL_EXCEL=0."""
+    return os.environ.get("IRONXL_EXCEL", "1") != "0" and excel_path() is not None
 
 
 def excel_path() -> str | None:
@@ -128,24 +135,30 @@ EXCEL_WORKER = ["-m", "ironxl.verify.excel_worker"]      # interpreter arguments
 
 
 def run_excel(path: str | Path, model, timeout: float | None = None) -> BackendResult:
-    import json
-    import time
-    t0 = time.time()
     if not excel_path():
         return BackendResult("excel", False, failed="Microsoft Excel with pywin32 not found (Windows desktop only)")
-    res = BackendResult("excel", True)
     why = excel_refusal(path, model)
     if why:
-        res.failed = why
-        return res
+        return BackendResult("excel", True, failed=why)
     cells: dict[str, list] = {}
     for s, r, c, _ci in model.formula_cells():
         cells.setdefault(s, []).append([r, c])
+    return excel_compute(path, cells, timeout)
+
+
+def excel_compute(path: str | Path, cells: dict[str, list], timeout: float | None = None) -> BackendResult:
+    """Recalculate a private copy of ``path`` in a new hidden Excel and return the requested cells' values.
+
+    The caller has already refused workbooks that could reach the network or run code (``excel_refusal``)."""
+    import json
+    import time
+    t0 = time.time()
+    res = BackendResult("excel", True)
     if timeout is None:
         timeout = float(os.environ.get("IRONXL_EXCEL_TIMEOUT", 120 + sum(map(len, cells.values())) / 500))
     root = str(Path(__file__).resolve().parents[2])
     env = dict(os.environ, PYTHONPATH=os.pathsep.join([root] + [p for p in [os.environ.get("PYTHONPATH")] if p]))
-    with tempfile.TemporaryDirectory(prefix="ironxl-xl-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="ironxl-xl-", ignore_cleanup_errors=True) as tmp:
         src = Path(tmp) / ("w" + Path(path).suffix.lower())     # a private copy; the output is never opened
         shutil.copyfile(path, src)
         pid_file = Path(tmp) / "excel.pid"
@@ -157,10 +170,10 @@ def run_excel(path: str | Path, model, timeout: float | None = None) -> BackendR
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.communicate()
+            _end_excel(pid_file, grace=0)      # hung: end the instance this run started, now
             res.failed = f"Excel did not finish within {timeout:.0f} s"
             return res
-        finally:
-            _end_excel(pid_file)       # only the instance this run started, and only if it is still there
+        _end_excel(pid_file)       # Quit() was asked for; ended only if it has not exited within 30 s
         try:
             reply = json.loads(out.decode("utf-8"))
         except ValueError:          # empty or garbled: the worker died or something else wrote to its output
@@ -168,8 +181,10 @@ def run_excel(path: str | Path, model, timeout: float | None = None) -> BackendR
                               f"{err.decode(errors='replace')[-300:]}"}
     if "error" in reply or "values" not in reply:
         res.failed = reply.get("error", "no values returned")
+        res.open_failed = bool(reply.get("open_failed"))
         return res
     res.mode = f"Microsoft Excel {reply.get('excel_version', '?')}, full recalculation"
+    res.worker_peak_mb = float(reply.get("excel_peak_mb") or 0.0)
     for sheet, triples in reply["values"].items():
         for r, c, v in triples:
             if isinstance(v, dict):
@@ -183,7 +198,12 @@ def run_excel(path: str | Path, model, timeout: float | None = None) -> BackendR
     return res
 
 
-def _end_excel(pid_file: Path) -> None:
+def _end_excel(pid_file: Path, grace: float = 30.0) -> None:
+    """End the Excel instance this run started if it has not exited within ``grace`` seconds.
+
+    Its handle is opened now (so its process id cannot be reused meanwhile); the wait happens on a
+    non-daemon thread, so callers do not pay for Excel's shutdown and the interpreter still waits for it.
+    """
     try:
         pid = int(pid_file.read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
@@ -191,12 +211,27 @@ def _end_excel(pid_file: Path) -> None:
     try:
         import win32api
         import win32con
+        h = win32api.OpenProcess(win32con.PROCESS_TERMINATE | win32con.PROCESS_QUERY_INFORMATION |
+                                 win32con.SYNCHRONIZE, False, pid)
+    except Exception:
+        return                      # already gone
+    if grace <= 0:
+        _reap(h, 0)
+    else:
+        import threading
+        threading.Thread(target=_reap, args=(h, grace), name="ironxl-excel-reaper", daemon=False).start()
+
+
+def _reap(h, grace: float) -> None:
+    try:
+        import win32api
+        import win32event
         import win32process
-        h = win32api.OpenProcess(win32con.PROCESS_TERMINATE | win32con.PROCESS_QUERY_INFORMATION, False, pid)
         try:
-            if win32process.GetExitCodeProcess(h) == 259:      # STILL_ACTIVE
+            win32event.WaitForSingleObject(h, int(grace * 1000))
+            if win32process.GetExitCodeProcess(h) == 259:          # STILL_ACTIVE
                 exe = win32process.GetModuleFileNameEx(h, 0)
-                if exe.lower().endswith("excel.exe"):            # never a reused pid of something else
+                if exe.lower().endswith("excel.exe"):                # never anything else
                     win32api.TerminateProcess(h, 1)
         finally:
             win32api.CloseHandle(h)
@@ -382,4 +417,4 @@ def run(name: str, path: str | Path, sheet_names: list[str], model=None, cyclic=
     return BackendResult(name, False, failed="unknown backend")
 
 
-__all__ = ["available", "run", "BackendResult", "is_error", "ERRORS", "soffice_path", "excel_path"]
+__all__ = ["available", "run", "BackendResult", "is_error", "ERRORS", "soffice_path", "excel_path", "excel_enabled", "excel_compute"]

@@ -25,7 +25,7 @@ from ..adapters.package import NS, SafePackage, parse_xml, serialize_xml
 from ..errors import UnsupportedOperationError
 from ..formulas import tokenizer as T
 from ..formulas.evaluator import (Cell, CircularReference, Evaluator, ExcelError, Unverifiable)
-from ..formulas.graph import DependencyGraph, analyse_formula
+from ..formulas.graph import UNREPEATABLE_FUNCS, DependencyGraph, analyse_formula
 from ..formulas.references import cell_name, idx_to_col, parse_ref, split_cell
 from ..formulas.translate import (Extension, StructuralEdit, _shift_index, translate_formula_copy,
                                   translate_formula_structural, translate_ref_structural, translate_sqref)
@@ -71,6 +71,7 @@ class Patcher:
         self.pkg = SafePackage(raw, name=name)
         self.trees: dict[str, etree._Element] = {}
         self.log = PatchLog()
+        self.uncomputed: list = []
         self.sheets = {s["name"]: s for s in self.pkg.sheet_parts()}
         self.wb_part = self.pkg.workbook_part()
         self.sst = self._load_sst()
@@ -662,24 +663,29 @@ class Patcher:
         self.log.notes.append("calcChain.xml removed (calculation-order cache; Excel rebuilds it)")
 
     # -- calculation caches ------------------------------------------------------------------------
-    def refresh_caches(self, extra_dirty: set | None = None) -> dict:
+    def refresh_caches(self, extra_dirty: set | None = None, *, unrepeatable: bool = False) -> dict:
         """Recompute caches of every formula downstream of an edit with the built-in oracle.
 
         Verified results are written as cached values; unverifiable dirty cells have their stale cache
         removed; untouched formulas keep their original (Excel-computed) cache. fullCalcOnLoad is set
-        whenever anything changed so Excel recalculates on open.
+        whenever anything changed so Excel recalculates on open. With ``unrepeatable`` the results of
+        TODAY/NOW/RAND/CELL/INFO formulas (and what depends on them) are refreshed too: their stored values
+        are then removed here and supplied by Excel (``fill_caches``).
         """
         src = PatchedSource(self)
         graph = DependencyGraph()
         for (sheet, r, c), cel in src.formula_elements():
             graph.add(analyse_formula((sheet, r, c), src.formula_text(cel), src.defined_name))
         seeds = set(self.log.changed_cells) | set(self._formula_cells_changed) | (extra_dirty or set())
+        if unrepeatable:
+            seeds |= {k for k, info in graph.formulas.items() if UNREPEATABLE_FUNCS.intersection(info.functions)}
         dirty = {k for k in seeds if k in graph.formulas} | graph.downstream(seeds)
         if self.log.rows_inserted or self.log.rows_deleted:
             dirty |= set(self._formula_cells_changed)
         ev = Evaluator(src)
         stats = {"evaluated": 0, "unverifiable": 0, "dirty": len(dirty), "kept_original_cache": 0,
                  "unverifiable_cells": []}
+        self.uncomputed = []         # (sheet, row, col) whose result the built-in engine cannot compute
         for key in sorted(dirty):
             sheet, r, c = key
             cel = src.element(sheet, r, c)
@@ -697,12 +703,30 @@ class Patcher:
                     del cel.attrib["t"]
                 stats["unverifiable"] += 1
                 stats["unverifiable_cells"].append({"cell": f"{sheet}!{cell_name(r, c)}", "reason": str(exc)})
+                if isinstance(exc, Unverifiable):     # a circular reference has no single result to supply
+                    self.uncomputed.append(key)
             self.touch(self.sheets[sheet]["part"])
         stats["kept_original_cache"] = len(graph.formulas) - len(dirty)
         if self.log.parts_modified:
             self._set_full_calc()
         self.log.calc = stats
         return stats
+
+    def fill_caches(self, values: dict) -> int:
+        """Store externally computed results (``{(sheet, row, col): value}``; errors as '#N/A'-style text)
+        for formula cells whose result the built-in engine could not compute."""
+        src = PatchedSource(self)
+        n = 0
+        for (sheet, r, c), val in values.items():
+            cel = src.element(sheet, r, c)
+            if cel is None or cel.find(q("f")) is None:
+                continue
+            if isinstance(val, str) and val.startswith("#") and val.upper() in _ERROR_CODES:
+                val = ExcelError(val.upper())
+            _write_cache(cel, val)
+            self.touch(self.sheets[sheet]["part"])
+            n += 1
+        return n
 
     def _set_full_calc(self) -> None:
         wb = self.tree(self.wb_part)
@@ -753,6 +777,10 @@ def _num_text(v) -> str:
     if f == int(f) and abs(f) < 1e15:
         return str(int(f))
     return repr(f)
+
+
+_ERROR_CODES = {"#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A", "#GETTING_DATA", "#SPILL!",
+                "#CONNECT!", "#BLOCKED!", "#UNKNOWN!", "#FIELD!", "#CALC!"}
 
 
 def _write_cache(cel, val) -> None:

@@ -242,7 +242,10 @@ def recreate(plan_obj, output: str | Path, *, allow_partial: bool = False, overw
     run_id = "run-" + uuid.uuid4().hex[:12]
     staging = out.parent / f".{out.name}.{run_id}.staging.xlsx"
     try:
-        res = execute(p, b, staging, bundle_path=path or None, allow_partial=allow_partial, overwrite=True)
+        from ..verify import backends as B
+        excel = B.excel_enabled() if backends is None else "excel" in backends
+        res = execute(p, b, staging, bundle_path=path or None, allow_partial=allow_partial, overwrite=True,
+                      excel=excel)
         res.run_id = run_id
         rep = _verify(staging, p, b, run_id=run_id, backends=backends, in_memory=_in_memory(p))
     except BaseException:

@@ -52,7 +52,10 @@ def check_preconditions(plan: Plan, bundle: Bundle, bundle_path: str | None) -> 
 
 
 def execute(plan: Plan, bundle: Bundle, output: str | Path, *, bundle_path: str | None = None,
-            allow_partial: bool = False, overwrite: bool = False, reference_path: str | None = None) -> RecreateResult:
+            allow_partial: bool = False, overwrite: bool = False, reference_path: str | None = None,
+            excel: bool = False) -> RecreateResult:
+    """With ``excel``, results the built-in engine cannot compute (and TODAY/NOW/RAND results) are taken from
+    Microsoft Excel; the verifier then accepts them only when an engine other than Excel agrees."""
     out = Path(output)
     if reference_path and out.resolve() == Path(reference_path).resolve():
         raise OutputExistsError("refusing to write over the reference workbook")
@@ -93,11 +96,37 @@ def execute(plan: Plan, bundle: Bundle, output: str | Path, *, bundle_path: str 
             p.set_formula(op["sheet"], op["row"], op["col"], text, style_from=(op["from_row"], op["col"]))
         else:
             raise UnsupportedOperationError(f"unknown plan operation {kind!r}")
-    p.refresh_caches()
+    p.refresh_caches(unrepeatable=excel)
+    if excel and p.uncomputed:
+        p.log.calc["excel_fill"] = _fill_from_excel(p)
     data = p.save_bytes()
     atomic_write(out, data)
     return RecreateResult("run-" + uuid.uuid4().hex[:12], str(out), sha256_bytes(data), plan.plan_id,
                           plan.status != "ready", p.log.to_dict())
+
+
+def _fill_from_excel(p: Patcher) -> dict:
+    """Have Excel compute the results the built-in engine could not, on a private draft, and store them."""
+    import tempfile
+    from ..adapters.package import SafePackage
+    from ..inventory.cells import load_model
+    from ..verify import backends as B
+    keys = sorted(set(p.uncomputed))
+    with tempfile.TemporaryDirectory(prefix="ironxl-fill-") as tmp:
+        draft = Path(tmp) / "draft.xlsx"
+        data = p.save_bytes()
+        draft.write_bytes(data)
+        why = B.excel_refusal(draft, load_model(SafePackage(data, name="draft.xlsx")))
+        if why:
+            return {"requested": len(keys), "filled": 0, "refused": why}
+        cells: dict[str, list] = {}
+        for s, r, c in keys:
+            cells.setdefault(s, []).append([r, c])
+        res = B.excel_compute(draft, cells)
+    if res.failed:
+        return {"requested": len(keys), "filled": 0, "failed": res.failed}
+    filled = p.fill_caches({k: res.values[k] for k in keys if k in res.values})
+    return {"requested": len(keys), "filled": filled, "engine": res.mode}
 
 
 def _formula_at(p: Patcher, sheet: str, row: int, col: int) -> str | None:
