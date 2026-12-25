@@ -13,7 +13,7 @@ and what is not yet measured. Nothing here is a claim beyond the evidence listed
 | Fidelity | unchanged styles in protected regions; new rows match exemplar | **Met on project fixtures** | style parity + exemplar checks in verifier; seeded style mutation test |
 | Integrity | opens in certified Excel-compatible backend; verifier catches seeded corruption | **Partially met.** Verifier catches seeded corruption, mapping and formula errors. **No Excel or LibreOffice backend has been run against outputs yet** — outputs are verified by an independent openpyxl re-read and IronXL's own package inspection only | `test_verifier_writer.py` |
 | Performance | 100k cells compile ≤30 s; recreate+verify ≤20 s; 1M cells ≤5 min, <4 GB | **100k-class met** (see below). 1M-cell run and peak-RAM measurement not yet done | `benchmarks/bench.py` |
-| Reliability/security | no source mutation, no macro/network execution, unsafe input rejected, deterministic replay, green on Win/macOS/Linux | **Met locally on Windows / Python 3.13.** CI matrix (Windows, macOS, Linux × 3.10–3.13) is configured in `.github/workflows/ci.yml` | `test_security.py`, `test_interfaces.py` |
+| Reliability/security | no source mutation, no macro/network execution, unsafe input rejected, deterministic replay, green on Win/macOS/Linux | **Met on project fixtures.** Suite and acceptance example green on all 12 CI jobs (Windows, macOS, Linux × Python 3.10–3.13), `.github/workflows/ci.yml` | `test_security.py`, `test_interfaces.py` |
 
 ## Benchmarks
 
