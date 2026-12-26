@@ -197,9 +197,10 @@ def _run(a) -> int:
                  "\n".join(f"  {j['id']:<24} {('skipped' if j.get('skipped') else j['status']):<9} "
                            f"{j.get('reason') or j.get('final') or ''}" for j in s_["jobs"]))
         _print(s_, a.json, human)
-        if not s_["published"] or c["rejected"]:
+        if any(j["status"] == "rejected" and not j.get("needs_review") for j in s_["jobs"]):
             return E.EXIT_VERIFY_FAILED
-        return E.EXIT_REVIEW if c["review"] else E.EXIT_VERIFIED
+        review = c["review"] or any(j.get("needs_review") for j in s_["jobs"]) or not s_["published"]
+        return E.EXIT_REVIEW if review else E.EXIT_VERIFIED
     if a.cmd == "diff":
         d = api.diff(a.a, a.b)
         human = (f"parts: +{len(d['parts']['added'])} -{len(d['parts']['removed'])} ~{len(d['parts']['changed'])}; "

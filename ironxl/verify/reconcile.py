@@ -20,8 +20,8 @@ from decimal import Decimal, InvalidOperation
 
 from ..formulas.references import cell_name
 from ..ir.schema import Check
-from .sources import (column_rules, file_sha256, key_text, month_axis_start, period_columns, points, read_source,
-                      region_currency, same_header, source_years, to_decimal, years_named)
+from .sources import (column_rules, file_sha256, is_date, key_text, month_axis_start, period_columns, points,
+                      read_source, region_currency, said_percent, same_header, source_years, to_decimal, years_named)
 
 
 def _dec(v) -> Decimal | None:
@@ -114,6 +114,12 @@ def reconcile(plan, bundle, out_model, final_rows, inputs) -> tuple[Check, dict]
         bound_regions.add(reg.id)
         _reconcile_region(bp, reg, b, tables[b.table], ledger, out_model, final_rows(reg), problems,
                           unresolved, stats, used[b.table])
+    # every current input lands somewhere: a table bound to no region leaves its records out of the output
+    for name, recs in tables.items():
+        left = [line for line, _r in recs if getattr(ledger.get((name, line)), "status", None) != "ignored"]
+        if roles.get(name, "current") == "current" and name not in {b.table for b in plan.bindings} and left:
+            unresolved.append(f"{name}: a current input bound to no region; {len(left)} records (lines "
+                              f"{left[:5]}) are not in the output")
     # bindable regions with no source: every input cell must be blank or an approved policy value
     for reg in bp.regions:
         if reg.kind != "records" or reg.id in bound_regions or not any(f.role == "input" for f in reg.fields):
@@ -176,7 +182,7 @@ def _vs_reference(bp, reg, b, recs, year, rules=None) -> list[bool]:
     out = []
     for fid, col in b.field_map.items():
         rule = rules[fid] if rules else column_rules(region_currency(reg), [r.get(col) for _l, r in recs], getattr(
-            recs, "decimal_comma", False), fields[fid].unit == "percent", points(fields[fid]))
+            recs, "decimal_comma", False), fields[fid].unit == "percent", points(fields[fid]), col)
         for _l, rec in recs:
             at = (rowof.get(key_text(rec.get(b.key_column), year, start)), fields[fid].col)
             if (v := to_decimal(rec.get(col), *rule)[0]) is not None and at in cells:
@@ -222,6 +228,8 @@ def _kt(v, year, start, clash) -> str | None:
 
 
 _CCY = r"(?:usd|eur|gbp|aud|cad|chf|jpy|inr|nzd|[$€£¥])"
+_CCY_NAMES = (("eur", r"euros?"), ("gbp", r"sterling|pounds?"), ("jpy", r"yen"), ("usd", r"us dollars?"),
+              ("chf", r"swiss francs?"))
 
 
 def _scale_of(text) -> int:
@@ -235,9 +243,11 @@ def _scale_of(text) -> int:
 
 
 def _ccy_of(text) -> set[str]:
-    """Currencies a header names, also fused with a scale ('EURm')."""
-    found = re.findall(rf"(?<![a-z])({_CCY})(?=(?:mn|bn|m|k)?(?![a-z]))", str(text or "").lower())
-    return {{"$": "usd", "€": "eur", "£": "gbp", "¥": "jpy"}.get(c, c) for c in found}
+    """Currencies a header names, also fused with a scale ('EURm'), or by name ('euros', 'sterling')."""
+    t = str(text or "").lower().replace("_", " ")
+    found = re.findall(rf"(?<![a-z])({_CCY})(?=(?:mn|bn|m|k)?(?![a-z]))", t)
+    return {{"$": "usd", "€": "eur", "£": "gbp", "¥": "jpy"}.get(c, c) for c in found} | {
+        code for code, name in _CCY_NAMES if re.search(rf"(?<![a-z])(?:{name})(?![a-z])", t)}
 
 
 def _out_identity(reg, ident, row, out_model, year, start, clash) -> str | None:
@@ -250,15 +260,16 @@ def _out_identity(reg, ident, row, out_model, year, start, clash) -> str | None:
     return None if any(p is None for p in parts) else " | ".join(parts)
 
 
-def _reconcile_region(bp, reg, b, recs, ledger, out_model, rows, problems, unresolved, stats, used=None) -> None:
+def _reconcile_region(bp, reg, b, recs, ledger, out_model, rows, problems, unresolved, stats, used) -> None:
     """``used``: filled with the source columns that play a real role here."""
+    columns = {c for _l, r in recs for c in r}
     unreported = {}         # field -> its approved null policy's value: the data has no column for it (YTD)
     for fid in (fid for fid, col in b.field_map.items() if col is None):
         f = next((x for x in reg.fields if x.id == fid and x.role == "input"), None)
         fp = bp.rules.region_policies.get(reg.id, {}).get("fields", {}).get(fid) or {}
         want = unreported[fid] = Decimal(0) if fp.get("null_policy") == "zero" else _dec(
             fp.get("default", f and f.default)) if fp.get("null_policy") == "default" else None
-        like = f and next((c for c in {c for _l, r in recs for c in r} if same_header(f.header, c) or same_header(
+        like = f and next((c for c in columns if same_header(f.header, c) or same_header(
             fid, c) or _month(f.header) and _month(f.header) == _month(c)), None)
         if f is None or want is None or like:
             problems.append(f"{b.table}: field {fid!r} of {reg.id} is read from no column, " + (
@@ -283,7 +294,11 @@ def _reconcile_region(bp, reg, b, recs, ledger, out_model, rows, problems, unres
     if dated and str(year) != bp.period.reference:
         unresolved.append(f"{dated[0]}: a date, not rolled from {bp.period.reference} to {year}")
     rules = {fid: column_rules(cur, [r.get(col) for _l, r in recs], getattr(recs, "decimal_comma", False), fid in pct,
-                               any(points(f) for f in reg.fields if f.id == fid)) for fid, col in b.field_map.items()}
+                               any(points(f) for f in reg.fields if f.id == fid), col) for fid, col in b.field_map.items()}
+    unresolved += [f"{b.table}: column '{col}' is headed in percent, but not every value is above 1: percentage "
+                   "points or fractions?" for fid, col in b.field_map.items() if fid in pct and rules[fid][2] !=
+                   "hundredths" and said_percent(col, vals := [r.get(col) for _l, r in recs]) and any(
+                       v not in (None, "") for v in vals)]
     raws = defaultdict(set)
     for rr in reg.rows:
         raws[key_text(rr.key, bp.period.reference, start)].add(str(rr.key).strip().casefold())
@@ -293,12 +308,12 @@ def _reconcile_region(bp, reg, b, recs, ledger, out_model, rows, problems, unres
     if set(ident) != set(own):
         problems.append(f"{b.table}: records identified by {ident}, but {reg.id}'s identity is {list(own)}")
     labels = {x.id for x in reg.fields if x.role == "label"}
-    (used if used is not None else set()).update(
+    used.update(
         {b.key_column, *b.field_map.values(), *(c for fid, c in b.label_columns.items() if fid in labels),
          *(c for fid, c in b.key_columns.items() if fid in ident), *(set(b.period_columns) & set(period_columns(recs))),
          *([b.group_column] if reg.group_field else [])} - {None})
     ignore_keys = {_kt(k, year, start, clash) for k in bp.rules.ignore_keys}
-    ref_group = {_kt(rr.key, bp.period.reference, start, clash): rr.group for rr in reg.rows}
+    ref_group = {rr.row: rr.group for rr in reg.rows}
     groups = {key_text(rr.group) for rr in reg.rows}
     runs = [g for i, g in enumerate(key_text(rr.group) for rr in reg.rows) if i == 0 or g != key_text(
         reg.rows[i - 1].group)]
@@ -316,7 +331,7 @@ def _reconcile_region(bp, reg, b, recs, ledger, out_model, rows, problems, unres
         other = f and next((x for x in reg.fields if x is not f and x.role == "input" and same_header(x.header, col)
                             and not same_header(f.header, col)), None)
         exact = f and not same_header(f.header, col, kin=False) and next(
-            (c for c in {c for _l, r in recs for c in r} if same_header(f.header, c, kin=False)), None)
+            (c for c in columns if same_header(f.header, c, kin=False)), None)
         if f and exact and not other and approved.get(fid) != col:
             problems.append(f"{b.table}: column '{col}' is bound to {f.header!r}, although '{exact}' is headed so")
         elif f and (other or approved.get(fid) != col and not same_header(f.header, col) and
@@ -325,15 +340,18 @@ def _reconcile_region(bp, reg, b, recs, ledger, out_model, rows, problems, unres
                 f"{b.table}: column '{col}' is bound to {f.header or fid!r}" + (
                     f" but is labelled like {other.header!r}" if other else ", whose header it does not match"))
         want = (_scale_of(f.header) if f and _scale_of(f.header) != 1 else _scale_of(reg.title))
-        if _scale_of(col) != want:
-            problems.append(f"{b.table}: column '{col}' is in units of {_scale_of(col)}, the field of {want}")
-        cc = _ccy_of(col)
+        said = getattr(recs, "stated", "")    # the source's title lines, file name, metadata: for columns silent
+        sc = _scale_of(col) if _scale_of(col) != 1 else _scale_of(said)
+        if sc != want:
+            problems.append(f"{b.table}: column '{col}' is in units of {sc}" + (
+                "" if sc == _scale_of(col) else f" (the source says '{said}')") + f", the field of {want}")
+        cc = _ccy_of(col) or _ccy_of(said)
         fc = _ccy_of(f and f.header) or _ccy_of(f and f.unit) or _ccy_of(cur) or _ccy_of(reg.title)
         if cc and fc and cc != fc:
             problems.append(f"{b.table}: column '{col}' is in {sorted(cc)}, the field in {sorted(fc)}")
     problems += [f"{b.table}: column '{c}' is bound as a label of {fid!r}, not a label field of {reg.id}"
-                 for fid, c in b.label_columns.items() if fid not in {x.id for x in reg.fields if x.role == "label"}]
-    for c in {c for _l, r in recs for c in r} - set(b.field_map.values()):      # 'Currency: EUR', 'Units: 000s'
+                 for fid, c in b.label_columns.items() if fid not in labels]
+    for c in columns - set(b.field_map.values()):      # 'Currency: EUR', 'Units: 000s'
         vals = {str(r.get(c)).strip().lower() for _l, r in recs if str(r.get(c) or "").strip()}
         if vals and all(re.fullmatch(_CCY, v) for v in vals) and _ccy_of(cur) and set().union(
                 *map(_ccy_of, vals)) != _ccy_of(cur):
@@ -349,6 +367,7 @@ def _reconcile_region(bp, reg, b, recs, ledger, out_model, rows, problems, unres
             index[k].append(row)
     fields = {f.id: f for f in reg.fields}
     ref_cells = {(c.row, c.col): c.value for c in bp.cells if c.sheet == reg.sheet}
+    ref_fmt = {(c.row, c.col): c.number_format for c in bp.cells if c.sheet == reg.sheet}
     ref_rows = {}                      # the reference's own record identities -> its row
     for rr in reg.rows:
         parts = [_kt(rr.key if fid == "key" else rr.group if fid == reg.group_field else ref_cells.get(
@@ -356,6 +375,8 @@ def _reconcile_region(bp, reg, b, recs, ledger, out_model, rows, problems, unres
         ref_rows[None if None in parts else " | ".join(parts)] = rr.row
     consumed_rows: dict[int, list] = defaultdict(list)
     present = set()                    # identities the source holds
+    kof = {}                           # source line -> its identity
+    unmatched = 0                      # records neither matched to a reference row nor ignored
     for line, rec in recs:
         stats["records"] += 1
         le = ledger.get((b.table, line))
@@ -370,6 +391,8 @@ def _reconcile_region(bp, reg, b, recs, ledger, out_model, rows, problems, unres
                 if " | ".join(alt) in index:
                     k = " | ".join(alt)
         status = le.status if le else "missing"
+        kof[line] = k
+        unmatched += status not in ("mapped", "aggregated", "ignored")
         where = f"{b.table}:{line}"
         if status in ("mapped", "aggregated", "new"):
             hits = index.get(k or "", [])
@@ -389,13 +412,13 @@ def _reconcile_region(bp, reg, b, recs, ledger, out_model, rows, problems, unres
                 col = {"group": b.group_column, "label": b.label_columns.get(f.id)}.get(f.role)
                 ci = out_model.get(reg.sheet, hits[0], f.col)
                 out = key_text(None if ci is None else ci.value)
-                if col and out != key_text(rec.get(col)):
-                    (unresolved if f.role == "label" and status != "new" else problems).append(
+                if col and out != key_text(rec.get(col)):     # a bound label lands like a value
+                    (unresolved if f.role == "label" and status == "aggregated" else problems).append(
                         f"{where}: {f.header or f.id} is {rec.get(col)!r} in the data but {out!r} in the output")
                 elif f.role == "group" and out not in groups and not (grows and status == "new" and out):
                     problems.append(f"{where}: category {ci and ci.value!r} is not one of {reg.sheet}'s")
-                elif f.role == "group" and k in ref_rows and ident == ["key"] and out != key_text(
-                        was := ref_group.get(k)) and (
+                elif f.role == "group" and k in ref_rows and out != key_text(
+                        was := ref_group.get(ref_rows[k])) and (
                         out is None or moved.get(key_text(rec.get(b.key_column))) != out):
                     problems.append(f"{where}: category {was!r} became {ci and ci.value!r} without an approved "
                                     "reclassification")
@@ -408,9 +431,21 @@ def _reconcile_region(bp, reg, b, recs, ledger, out_model, rows, problems, unres
         else:
             unresolved.append(f"{where} ({rec.get(b.key_column)!r}) {status}: {le.note if le else 'not in ledger'}")
     same = _vs_reference(bp, reg, b, recs, year, rules)
-    if len(same) > 2 and all(same) and b.period not in (None, bp.period.reference):
+    if len(same) > 2 and all(same) and b.period not in (None, bp.period.reference) and not unmatched and \
+            set(ref_rows) <= present:      # the same records, the same values: no record came or went
         unresolved.append(f"{b.table}: every value for {reg.sheet} equals the reference workbook's ({len(same)})")
     pol = bp.rules.region_policies.get(reg.id, {})
+    by_row = {}         # (field, line) -> rule, where the field's reference cells differ by row in being percents
+    for fid, col in b.field_map.items():
+        fmt = {rr.row: _pct_format(ref_fmt.get((rr.row, fields[fid].col))) for rr in reg.rows if fid in fields}
+        parts = defaultdict(list)
+        for line, rec in recs if len(set(fmt.values())) > 1 else ():
+            if (r0 := ref_rows.get(kof.get(line))) in fmt:
+                parts[fmt[r0]].append((line, rec.get(col)))
+        for c, part in parts.items():
+            rule = column_rules(cur, [v for _l, v in part], getattr(recs, "decimal_comma", False), c,
+                                points(fields[fid]), col)
+            by_row.update({(fid, line): rule for line, _v in part})
     for row, items in consumed_rows.items():
         if len(items) > 1 and pol.get("duplicates") != "sum":
             problems.append(f"{reg.sheet} row {row}: {len(items)} records land on one row without an approved "
@@ -430,13 +465,15 @@ def _reconcile_region(bp, reg, b, recs, ledger, out_model, rows, problems, unres
                 continue
             vals = []
             bad = False
-            for _l, rec, _st in items:
-                v, ok = to_decimal(rec.get(col), *rules[fid])
-                if not ok:
-                    bad = True
-                vals.append(v)
             ci = out_model.get(reg.sheet, row, f.col)
             loc = f"{reg.sheet}!{cell_name(row, f.col)}"
+            for line, rec, _st in items:
+                v, ok = to_decimal(rec.get(col), *by_row.get((fid, line), rules[fid]))
+                if not ok:
+                    bad = True
+                    if is_date(rec.get(col)):
+                        unresolved.append(f"{loc}: {b.table}:{line} gives a date, {rec.get(col)!r}, for a number")
+                vals.append(v)
             if bad or (len(vals) > 1 and any(v is None for v in vals)):
                 if not _blank(ci):
                     problems.append(f"{loc}: holds {ci.value!r} although its source value is invalid/incomplete")
@@ -462,6 +499,19 @@ def _reconcile_region(bp, reg, b, recs, ledger, out_model, rows, problems, unres
                 problems.append(f"{loc}: output {None if ci is None else ci.value!r} != source {want}")
             else:
                 stats["values_ok"] += len(items)
+    # an ignored column headed like a field the binding leaves unfed: the output keeps the reference's value there
+    fed = {*b.field_map, *b.label_columns, *([reg.group_field] if b.group_column else [])}
+    base = b.table.split("@FY")[0]
+    for c in set(bp.rules.ignore_columns.get("*", [])) | set(bp.rules.ignore_columns.get(base, [])) | set(
+            bp.rules.ignore_columns.get(b.table, [])):
+        for f in (f for f in reg.fields if f.role != "key" and f.id not in fed and same_header(f.header, c)):
+            for row, items in consumed_rows.items():
+                v, ci = items[0][1].get(c), out_model.get(reg.sheet, row, f.col)
+                got = None if ci is None else ci.value
+                if v is not None and ((_dec(v) != _dec(got)) if _dec(v) is not None and _dec(got) is not None else
+                                      key_text(v) != key_text(got)):
+                    unresolved.append(f"{reg.sheet}!{cell_name(row, f.col)}: {f.header or f.id} is {v!r} in the "
+                                      f"ignored column '{c}' but {got!r} in the output")
     for row in rows:
         k = _out_identity(reg, ident, row, out_model, year, start, clash)
         ref_row = ref_rows.get(k)
@@ -486,6 +536,11 @@ def _period_like(v) -> bool:
     k = key_text(v) or ""
     return k.startswith("month:") or bool(re.fullmatch(r"(?:(?:q[1-4]|h[12]) ?)?(?:(?:fy|cy) ?)?(?:(?:19|20)\d\d)?", k)) and \
         k != ""
+
+
+def _pct_format(fmt) -> bool:
+    """A number format showing a percent ('0.0%'; not '"%"' quoted or '\\%' escaped)."""
+    return "%" in re.sub(r'"[^"]*"|\\.', "", fmt or "")
 
 
 def _month(v) -> str | None:

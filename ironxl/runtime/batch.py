@@ -131,6 +131,7 @@ def _run_job(job: dict, staging: str, root: str, backends) -> dict:
                                                         if e.severity == "blocking")[:500]
             return res
         if p.status == "review" and not job["allow_partial"]:
+            res["needs_review"] = True
             res["reason"] = "plan requires review (job does not allow partial results)"
             res["exceptions"] = [e.message for e in p.exceptions if e.severity in ("blocking", "review")][:20]
             return res
@@ -142,6 +143,7 @@ def _run_job(job: dict, staging: str, root: str, backends) -> dict:
         res["report"] = str(sd / f"{job['id']}.report.json")
         res["statuses"] = r.report.statuses
     except (E.VerificationError, ReviewRequiredError) as exc:
+        res["needs_review"] = isinstance(exc, ReviewRequiredError)     # not a failure: rejected only for review
         res["reason"] = str(exc)[:500]
         q = (exc.details or {}).get("quarantine")
         if q:
@@ -165,9 +167,22 @@ def run_batch(manifest: str | Path, *, concurrency: int | None = None, executor:
     summary = {"run_id": run_id, "jobs": [], "counts": {"verified": 0, "review": 0, "rejected": 0, "skipped": 0},
                "atomic": m["atomic"], "published": True}
 
+    results: list[dict] = []
+
+    def finished(r: dict) -> None:
+        results.append(r)
+        if not m["atomic"]:
+            _publish(out, r)
+            _append(out, r)
+
     todo = []
     for job in m["jobs"]:
-        key = job_key(job, m["backends"])
+        try:
+            key = job_key(job, m["backends"])
+        except OSError as exc:        # an input that cannot be read rejects that job only
+            finished({"id": job["id"], "staging": str(stage_root / job["id"]), "status": "rejected", "key": None,
+                      "reason": f"input not readable: {exc}"[:500], "report": None, "output": None})
+            continue
         prev = journal.get(job["id"])
         if prev and prev.get("key") == key and prev.get("final") and Path(prev["final"]).exists() \
                 and _sha(Path(prev["final"])) == prev.get("final_sha256") and not m["atomic"]:
@@ -177,7 +192,6 @@ def run_batch(manifest: str | Path, *, concurrency: int | None = None, executor:
         todo.append((job, key))
 
     workers = concurrency or m["concurrency"]
-    results = []
     if executor == "thread" or workers == 1:
         pool = cf.ThreadPoolExecutor(max_workers=workers)
     else:
@@ -189,10 +203,7 @@ def run_batch(manifest: str | Path, *, concurrency: int | None = None, executor:
             job, key = futs[f]
             r = f.result()
             r["key"] = key
-            results.append(r)
-            if not m["atomic"]:
-                _publish(out, r)
-                _append(out, r)
+            finished(r)
 
     if m["atomic"]:
         if results and all(r["status"] == "verified" for r in results):

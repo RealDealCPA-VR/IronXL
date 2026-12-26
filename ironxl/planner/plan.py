@@ -29,7 +29,7 @@ from ..inventory.package import inventory_package
 from ..ir.bundle import Bundle
 from ..ir.plan_integrity import seal
 from ..ir.schema import Plan, PlanException, Region
-from ..mapping.matcher import RegionMapping, _period_column, bind, keyers, match_records
+from ..mapping.matcher import RegionMapping, _column_readers, _period_column, bind, keyers, match_records
 from .occupancy import cells_by_row, check_delete, check_insert
 from ..version import __version__
 
@@ -101,6 +101,7 @@ def build_plan(bundle: Bundle, tables: list[Table], *, refusals: list[str] | Non
     the dry run's result, when it is known (re-deriving a sealed plan before its execution, which is itself the
     writer's run: a refusal the plan did not record still stops it there)."""
     plan = _derive(bundle, tables, **kw)
+    _unwritable_expansions(bundle, plan.exceptions)
     if not any(e.severity == "blocking" for e in plan.exceptions):    # what recreate would refuse, refused now
         plan.exceptions += [PlanException("writer-refusal", "blocking", "writer_refusal", _REFUSES + m,
                                           proposal={"avoid_row_edits": "region_policies: expansion 'proposed', "
@@ -211,12 +212,7 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
                                               f"formulas reference rows individually and will not include "
                                               f"'{m.raw_key}'", [f"{mir.sheet}!R{mir.first_row}"], region_id=mir.id))
         gone = reg.absence == "remove" and rm.binding is not None and rm.absent
-        looks = [f"{fs}!{cell_name(fr, fc)}" for fs, fr, fc, ci in (ref_model.formula_cells() if news or gone else ())
-                 if (fs, fr) not in linked and (fs != reg.sheet or not reg.first_row <= fr <= reg.last_row) and
-                 _LOOKUP.search(ci.formula or "") and any(
-                     ref.resolved_sheet(fs) == reg.sheet and (ref.start.col or 1) <= reg.key_col <= (
-                         (ref.end or ref.start).col or 16384) and (ref.start.row or 1) <= reg.last_row and (
-                         (ref.end or ref.start).row or 1 << 20) >= reg.first_row for ref in references_in(ci.formula))]
+        looks = _column_readers(ref_model, reg, reg.key_col, _LOOKUP, linked) if news or gone else []
         # an absent record may be one a lookup names; a new record needs a line only where lines look records up
         # one by one (as many lookups as half the records), not where one cell reads a parameter
         if looks and (gone or len(looks) >= max(2, len(reg.rows) / 2)):
@@ -233,6 +229,16 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
                         deletes[mir.sheet].add(mrow)
                         delete_owner[(mir.sheet, mrow)] = mir
                         delete_keys[(mir.sheet, mrow)] = row.key
+    for reg in bp.regions:      # every row removed, none added: no data row is left for its formulas to read
+        if reg.rows and {rr.row for rr in reg.rows} <= deletes.get(reg.sheet, set()) and not any(
+                o.region_id == reg.id for o in inserts.values()):
+            excs.append(PlanException(f"emptied-{reg.id}", "review", "unsupported",
+                                      f"every record of {reg.sheet} region {reg.id} is absent and none is new: a "
+                                      "region left with no data rows is not supported (formulas over its rows would "
+                                      "lose their range). Keep its rows at zero with absence 'zero', or keep at "
+                                      "least one record in the data", region_id=reg.id,
+                                      proposal={"rule": "region_policies.absence", "region": reg.id,
+                                                "absence": "zero"}))
     struct_ops: list[StructOp] = list(inserts.values())
     for sheet, rows in deletes.items():
         for start, cnt in _runs(sorted(rows), {at for (sh, at) in inserts if sh == sheet}):
@@ -319,11 +325,14 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
         reg = regions.get(o.region_id)
         if o.kind == "insert" and reg and o.exemplar_row in deletes.get(o.sheet, ()):     # copy a row that stays
             alive = [rr.row for rr in reg.rows if rr.row not in deletes[o.sheet]]
-            o.exemplar_row = min(alive, key=lambda r: (r >= o.at, abs(r - o.at)), default=None)
-            if o.exemplar_row is None:
-                excs.append(PlanException(f"no-exemplar-{o.sheet}-{o.at}", "blocking", "unsupported",
+            # none stays (the whole list replaced): the row above the insert still stands when it is made (rows
+            # are edited bottom up); it lends its style, and its formulas are copied right then (from_reference_row)
+            if alive or o.exemplar_row >= o.at or any(f.role == "link" for f in reg.fields):
+                o.exemplar_row = min(alive, key=lambda r: (r >= o.at, abs(r - o.at)), default=None)
+            if o.exemplar_row is None and not any(e.id == f"no-exemplar-{reg.id}" for e in excs):
+                excs.append(PlanException(f"no-exemplar-{reg.id}", "blocking", "unsupported",
                                           f"every row of {reg.sheet} region {reg.id} is removed: the new rows would "
-                                          "have no row to take their formulas from", region_id=reg.id))
+                                          "have no row to take their links from", region_id=reg.id))
         d = {"op": "insert_rows" if o.kind == "insert" else "delete_rows", "sheet": o.sheet, "at": o.at,
              "count": o.count, "reason": o.reason}
         if o.kind == "delete":
@@ -372,6 +381,13 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
             for f in reg.fields if ms and ms[0].note == "reclassified (approved)" else ():
                 if f.role == "group":
                     ops.append(_setv(reg.sheet, frow, f.col, ms[0].group, "text", "approved reclassification"))
+            for f in reg.fields if ms and rm.binding else ():      # a bound name or grade is data
+                names = {str(m.labels.get(f.id) or "").strip() for m in ms}
+                old = ref_model.get(reg.sheet, rr.row, f.col)
+                if f.role == "label" and f.id in rm.binding.label_columns and len(names) == 1 and (
+                        new := names.pop()) and new != str(old.value if old is not None else "").strip():
+                    guard_cell(reg.sheet, rr.row, f.col)
+                    ops.append(_setv(reg.sheet, frow, f.col, new, "text", "name in the data"))
             for f in inputs:
                 cell = f"{reg.sheet}!{cell_name(frow, f.col)}"
                 if ms and f.id in (rm.binding.field_map if rm.binding else {}):
@@ -380,8 +396,9 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
                     if any(s == "invalid" for s in stats):
                         excs.append(PlanException(f"invalid-{cell}", "review", "invalid_value",
                                                   f"unreadable source value {[m.raw_values.get(f.id) for m in ms]} "
-                                                  "(not an unambiguous number in the region's currency) "
-                                                  f"for {rr.key} / {f.header or f.id}", [cell], region_id=reg.id))
+                                                  f"for {rr.key} / {f.header or f.id}: not one number this field "
+                                                  "can take (its currency, scale, percent or decimal mark is "
+                                                  "unclear, or differs from the field's)", [cell], region_id=reg.id))
                         ops.append(_setv(reg.sheet, frow, f.col, None, "blank", "invalid source value"))
                         missing_seeds.add((reg.sheet, rr.row, f.col))
                         missing_final.append(cell)
@@ -494,9 +511,10 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
                         expected["regions"][reg.id]["sums"][f.id] = str(
                             Decimal(expected["regions"][reg.id]["sums"][f.id]) + v)
                         expected["written"][cell] = str(v)
-                elif f.role == "formula" and ex_final:
+                elif f.role == "formula" and op.exemplar_row:      # a removed exemplar: copied while it stands
                     ops.append({"op": "fill_formula", "sheet": reg.sheet, "row": frow, "col": f.col,
-                                "from_row": ex_final, "reason": f"repeat pattern {f.pattern}"})
+                                **({"from_row": ex_final} if ex_final else {"from_reference_row": op.exemplar_row}),
+                                "reason": f"repeat pattern {f.pattern}"})
             excs.append(PlanException(f"inserted-{reg.id}-{m.key}", "info", "inserted",
                                       f"new record '{m.raw_key}' inserted into {reg.sheet} at row {frow}",
                                       [f"{reg.sheet}!{cell_name(frow, key_field.col)}"], region_id=reg.id))
@@ -674,6 +692,7 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
             mapped = {b.region_id for b in plan.bindings}       # the verifier's rule (historical_provenance)
             may = {(g.sheet, g.header_row, f.col) for g in bp.regions for f in g.fields
                    if f.role == "historical" or g.id in mapped and f.role in ("input", "link", "formula")}
+            rolled = []
             for ref in bp.period.cells:
                 if ref in hist_headers_frozen:
                     continue
@@ -685,6 +704,7 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
                 frow = fin(sheet, r)
                 if frow is None:
                     continue
+                rolled.append((sheet, r, c))
                 if rec.kind == "n":
                     y = str(int(rec.value))
                     ops.append(_setv(sheet, frow, c, shift.get(y, y), "number", f"period {ref_p}->{period}"))
@@ -697,8 +717,10 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
                         excs.append(PlanException(f"relabel-{ref}", "review", "historical_period",
                                                   f"{ref} ({rec.value!r}) labels typed values that are neither "
                                                   "rolled forward nor mapped; label left unchanged", [ref]))
+                        rolled.pop()
                         continue
                     ops.append(_setv(sheet, frow, c, new, "text", f"period {ref_p}->{period}"))
+            excs += _kept_constants(bp, ref_model, ops, fin, rolled, set(dated))
     else:
         excs.append(PlanException("period-none", "info", "period", "no period supplied; period labels unchanged"))
 
@@ -737,6 +759,25 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
 
 
 _PREFLIGHT: tuple[str, list[str]] = ("", [])     # the last (reference + operations digest, refusals): one entry
+
+
+def _unwritable_expansions(bundle: Bundle, excs: list[PlanException]) -> None:
+    """An expansion is proposed only where the writer would add the row: the dry run of one row inserted after the
+    region's last (as a new record goes) decides."""
+    regions, refused = {r.id: r for r in bundle.blueprint.regions}, {}
+    for e in excs:
+        reg = regions.get(e.region_id or "")
+        if reg is None or (e.proposal or {}).get("rule") != "region_policies.expansion":
+            continue
+        if reg.id not in refused:
+            ext = {"sheet": reg.sheet, "first": reg.first_row, "last": reg.last_row, "col_lo": reg.col_lo,
+                   "col_hi": reg.col_hi, "count": 1}
+            refused[reg.id] = _preflight(bundle.reference, [{
+                "op": "insert_rows", "sheet": reg.sheet, "at": reg.last_row + 1, "count": 1, "reason": "dry run",
+                "exemplar_row": reg.last_row, "extensions": [ext], "region_id": reg.id}])
+        if refused[reg.id]:
+            e.proposal = None
+            e.message += f"; expansion is not proposed, a new row could not be written: {refused[reg.id][0]}"
 
 
 def _preflight(reference: bytes, ops: list[dict]) -> list[str]:
@@ -904,7 +945,41 @@ def _history_values(bp, history: dict, policy: str, model=None):
     return out, ledger_all, excs_all, binds_all
 
 
-def _column_dispositions(bp, tables: list[Table], bindings, raised=(), ledger=()) -> tuple[dict, list[PlanException]]:
+def _kept_constants(bp, ref_model, ops, fin, rolled, dated) -> list[PlanException]:
+    """Typed numbers and dates outside every region row under a period label now rolled (its column below it, its
+    row right of it, or, a title, its sheet), that nothing writes: last period's value would stand for the new
+    one. Review, unless an approved rule makes the cell an assumption (header dates: reported as such, ``dated``)."""
+    rows = {(g.sheet, rr.row) for g in bp.regions for rr in g.rows}
+    sv = {(o["sheet"], o["row"], o["col"]) for o in ops if o["op"] == "set_value"}
+    out, seen = [], set()
+    for sheet, r, c in rolled:
+        sd = ref_model.by_name.get(sheet)
+        cells = [(rr, cc) for (rr, cc), ci in sd.cells.items() if ci.kind in ("n", "d")] if sd else []
+        scope = [x for x in cells if x[1] == c and x[0] > r] or [x for x in cells if x[0] == r and x[1] > c] or cells
+        numbered = set()        # a schedule's numbering (1, 2, 3 ... down its rows) holds no period's value
+        for rr, cc in cells:
+            n, run = sd.cells[(rr, cc)].value, [(rr, cc)]
+            if n in (0, 1) and getattr(sd.cells.get((rr - 1, cc)), "value", None) != n - 1:
+                while getattr(nx := sd.cells.get((rr + len(run), cc)), "kind", "") == "n" and nx.value == n + len(run):
+                    run.append((rr + len(run), cc))
+                numbered.update(run if len(run) > 1 else ())
+        scope = [x for x in scope if x not in numbered]
+        kept = [loc for rr, cc in sorted(scope) if (loc := f"{sheet}!{cell_name(rr, cc)}") not in seen | dated and
+                (sheet, rr) not in rows and loc not in bp.period.cells and fin(sheet, rr) is not None and
+                (sheet, fin(sheet, rr), cc) not in sv and bp.rules.role_overrides.get(loc) != "assumption"]
+        seen.update(kept)
+        if kept:
+            out.append(PlanException(f"kept-{sheet}!{cell_name(r, c)}", "review", "stale_constant",
+                                     f"{len(kept)} typed value(s) ({', '.join(kept[:4])}{', ...' if len(kept) > 4 else ''})"
+                                     f" sit under the period label {sheet}!{cell_name(r, c)}, now rolled, and nothing "
+                                     "writes them: last period's values would stand for this one. Supply them, or "
+                                     "approve them as assumptions that carry over", kept,
+                                     proposal={"rule": "role_overrides", "role_overrides": dict.fromkeys(kept,
+                                                                                                          "assumption")}))
+    return out
+
+
+def _column_dispositions(bp, tables: list[Table], bindings, raised, ledger) -> tuple[dict, list[PlanException]]:
     """Every source column is consumed by a binding, excluded by an approved rule, empty, or unresolved. Ignoring
     is not proposed for a column another exception names (a field binding's candidate, the periods that tell a
     long-format conflict's records apart): the proposals would contradict each other."""

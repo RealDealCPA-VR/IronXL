@@ -30,6 +30,8 @@ class Table:
     format: str = ""
     malformed: dict[int, str] = field(default_factory=dict)   # line -> problem (record kept but quarantined)
     decimal_comma: bool = False     # ';'-delimited: the source likely writes decimals with ','
+    stated: str = ""        # what the source says of all its values outside the columns (file name, title lines,
+    #                         JSON metadata): the scale and currency of columns that state none of their own
 
     def manifest(self) -> dict:
         return {"name": self.name, "source": self.source, "format": self.format, "sha256": self.sha256,
@@ -138,7 +140,7 @@ def _csv(p: Path, raw: bytes, digest: str, delim: str | None) -> Table:
     h = _csv_header_row(rows)
     header = _columns(p, rows[h], rows[h + 1:])
     t = Table(p.stem, str(p), header, sha256=digest, format="csv" if delim != "\t" else "tsv",
-              decimal_comma=delim == ";")
+              decimal_comma=delim == ";", stated=_stated([p.stem] + [c for r in rows[:h] for c in r]))
     for i, r in enumerate(rows[h + 1:], start=h + 2):
         if not any(cell.strip() for cell in r):
             continue
@@ -157,7 +159,8 @@ def _csv(p: Path, raw: bytes, digest: str, delim: str | None) -> Table:
 
 def _csv_header_row(rows: list[list[str]]) -> int:
     """Title lines above the header ('ACME LTD', 'Trial balance as at 31/12/2026', blank lines: one text at most
-    each) are not the header: it is the first row of two or more names, none a number, as wide as the rows below."""
+    each) are not the header: it is the first row of two or more names, none a number (a year may be: '2026'), as
+    wide as the rows below. The title lines are kept in ``Table.stated``."""
     def filled(r):
         return [v.strip() for v in r if v.strip()]
     h = next((i for i, r in enumerate(rows) if len(filled(r)) > 1), None)
@@ -170,6 +173,11 @@ def _csv_header_row(rows: list[list[str]]) -> int:
         not number.fullmatch(v) or re.fullmatch(r"(?:19|20)\d\d", v) for v in names) else 0
 
 
+def _stated(texts) -> str:
+    """The file name, title lines and metadata of a source, joined: 'tb_2026 | Trial balance (USD thousands)'."""
+    return " | ".join(str(x).strip() for x in texts if not _blank(x))
+
+
 def _json(p: Path, raw: bytes, digest: str) -> list[Table]:
     try:
         data = json.loads(raw.decode("utf-8-sig"))
@@ -177,13 +185,15 @@ def _json(p: Path, raw: bytes, digest: str) -> list[Table]:
         raise InvalidInputError(f"{p.name}: invalid JSON ({exc})") from exc
     if isinstance(data, list):
         t = records_table(p.stem, data)
-        t.source, t.sha256, t.format = str(p), digest, "json"
+        t.source, t.sha256, t.format, t.stated = str(p), digest, "json", _stated([p.stem])
         return [t]
     if isinstance(data, dict) and isinstance(data.get("tables"), dict):
         out = []
+        meta = _stated([p.stem] + [f"({v})" for k, v in data.items() if re.search(r"unit|scale|currenc|ccy", k, re.I)
+                                   and isinstance(v, (str, int)) and not isinstance(v, bool)])   # {"units": "k"}
         for name, recs in data["tables"].items():
             t = records_table(name, recs)
-            t.source, t.sha256, t.format = str(p), digest, "json"
+            t.source, t.sha256, t.format, t.stated = str(p), digest, "json", meta
             out.append(t)
         return out
     raise InvalidInputError(f"{p.name}: JSON must be a list of records or {{'tables': {{name: [records]}}}}")
@@ -215,7 +225,8 @@ def _xlsx(p: Path, raw: bytes, digest: str, limits: Limits) -> list[Table]:
             continue
         start = _header_row(rows, start)
         header = _columns(p, rows[start], rows[start + 1:])
-        t = Table(f"{p.stem}:{ws.title}", str(p), header, sha256=digest, format="xlsx")
+        t = Table(f"{p.stem}:{ws.title}", str(p), header, sha256=digest, format="xlsx",
+                  stated=_stated([p.stem] + [v for r in rows[:start] for v in r]))
         for i, r in enumerate(rows[start + 1:], start=start + 2):
             if not any(v not in (None, "") for v in r):
                 continue

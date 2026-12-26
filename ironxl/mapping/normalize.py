@@ -171,7 +171,8 @@ def decimal_mark(values, semicolon: bool = False) -> str | None:
 def parse_number(raw, mark: str | None = ".") -> tuple[Decimal | None, str, str | None]:
     """Return (value, status, currency) with status in ok | null | invalid; currency is the code of a symbol or
     code written on the value (None if unmarked). Ambiguous text is invalid: '1,5', '1.234,56', two currencies;
-    '1.100' unless ``mark`` (the column's decimal mark, see ``decimal_mark``) is '.'; '1,100' if it is ','.
+    '1.100' unless ``mark`` (the column's decimal mark, see ``decimal_mark``) is '.'; '1,100' if it is ','. With
+    ``mark`` 'eu' (a column of decimal commas, see ``eu_column``) '1.234,56' is 1234.56 and '1,234.50' invalid.
     So is anything beyond Excel's range or, unless already a float, its 15 significant digits."""
     if raw is None:
         return None, "null", None
@@ -256,16 +257,18 @@ def eu_column(values) -> bool:
 
 
 def column_rules(region_cur: str | None, values, semicolon: bool = False, percent: bool = False,
-                 points: bool = False) -> tuple:
+                 points: bool = False, headed: bool = False) -> tuple:
     """(currency, mark) to read one source column's values with: currency the region's, else the one marked on
     the values (None if unmarked); False (no value is readable) if they mix currencies, mix '12%' with bare
-    numbers, give a ``percent`` field bare numbers above 1, or a field of percentage ``points`` only bare
-    fractions (is 0.075 7.5 points?). Mark: see ``decimal_mark``."""
+    numbers, give a ``percent`` field bare numbers above 1 (or, from a column ``headed`` '%', any bare number of 1
+    or less: 0.8 under 'Margin (%)' is 0.8% or 80%?), or a field of percentage ``points`` only bare fractions (is
+    0.075 7.5 points?). Mark: 'eu' for a column of decimal commas (``eu_column``), else ``decimal_mark``."""
     vals = [v for v in values if v not in (None, "")]
     marked = {c for v in vals if isinstance(v, str) for c in currencies(v)}
     pct = [isinstance(v, str) and "%" in v for v in vals]
+    big = [abs(parse_number(v)[0] or 0) > 1 for v in vals]
     unclear = len(marked) > 1 or (any(pct) and not all(pct)) or (
-        percent and not any(pct) and any(abs(parse_number(v)[0] or 0) > 1 for v in vals)) or (
+        percent and not any(pct) and not all(big) if headed else percent and not any(pct) and any(big)) or (
         points and vals and not any(pct) and all(abs(parse_number(v)[0] or 0) <= 1 for v in vals))
     return (False if unclear else region_cur or next(iter(marked), None)), (
         "eu" if eu_column(vals) else decimal_mark(vals, semicolon))

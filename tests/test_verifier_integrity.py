@@ -1121,3 +1121,122 @@ def test_a_record_deleted_under_a_composite_key_is_judged_by_its_whole_identity(
         o["at"], o["authorized_cells"] = 6, [{"cell": f"AR!{c}6"} for c in "ABC"]
     c = _checks(_forge(tmp_path, plan, "unpaid", wrong))["deletions"]
     assert c.status == "fail" and any("AR row 6 ('Acme')" in i and "still contains" in i for i in c.items), c.items
+
+
+# --- round 13 -----------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("op,cell,src", [("fill_formula", "B16", {}),                   # net income overwritten
+                                         ("link_formula", "B16", {"target_row": 6}),
+                                         ("link_formula", "B7", {"target_row": 4}),     # a total relinked
+                                         ("fill_formula", "B8", {}), ("fill_formula", "B40", {})])   # blank cells
+def test_a_formula_is_generated_only_where_the_reference_repeats_one(statement, tmp_path, op, cell, src):
+    r, c = split_cell(cell)
+
+    def stray(ops):
+        ops.append(dict({"op": op, "sheet": "Income Statement", "row": r, "col": c, "cell": cell, "from_row": 5,
+                         "reason": "x"}, **src))
+    g = _checks(_forge(tmp_path, statement, "stray", stray))["generated_formulas"]
+    assert g.status == "fail" and g.items[0].startswith(f"Income Statement!{cell}: a generated formula over"), g.items
+
+
+def test_a_record_deleted_while_another_current_input_holds_it_fails(tmp_path):
+    _statement(tmp_path, {"absence": "remove"}, "")
+    (tmp_path / "a.csv").write_text("Account,Category,Balance\nSales,Revenue,1\nServices,Revenue,2\nCOGS,Expense,3\n")
+    (tmp_path / "b.csv").write_text("Account,Category,Balance\nSalaries,Expense,4\nRent,Expense,5\n")
+    plan = ironxl.plan(tmp_path / "b.ixl", [tmp_path / "a.csv", tmp_path / "b.csv"], period="2026")
+    assert any(o["op"] == "delete_rows" for o in plan.operations)
+    _ready(plan)                     # a planner that bound only the first input and deleted the second's records
+    c = _checks(_forge(tmp_path, plan, "split", lambda ops: None))["deletions"]
+    assert c.status == "fail" and any("('Rent') deleted although the source still contains" in i for i in c.items), \
+        c.items
+
+
+def test_a_plan_for_other_blueprint_bytes_fails(tmp_path):
+    plan = _statement(tmp_path, {"expansion": "authorized"}, "")
+    assert _sound(_forge(tmp_path, plan, "same", lambda ops: None))
+    (tmp_path / "b.ixl").write_bytes((tmp_path / "b.ixl").read_bytes() + b"\0")
+    c = _checks(_forge(tmp_path, plan, "changed", lambda ops: None))["plan_integrity"]
+    assert c.status == "fail" and "bundle bytes changed" in c.detail, c.detail
+
+
+@pytest.mark.parametrize("approved", [False, True])
+def test_a_constant_kept_under_a_rolled_period_label_is_left_for_review(tmp_path, approved):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "PL"
+    for r in [["Income statement"], [], ["Line", "FY2025"], ["Revenue", 500000], ["Cost of sales", -200000],
+              ["Gross profit", "=B4+B5"], ["Overheads", -150000], ["Operating profit", "=B6+B7"], ["Tax", -30000],
+              ["Net profit", "=B8+B9"]]:
+        ws.append(r)
+    wb.save(tmp_path / "ref.xlsx")
+    ironxl.learn(tmp_path / "ref.xlsx", out=tmp_path / "b.ixl")
+    if approved:                     # last year's overheads and tax approved as this year's assumptions
+        ironxl.amend(tmp_path / "b.ixl", {"role_overrides": {"PL!B7": "assumption", "PL!B9": "assumption"}})
+    (tmp_path / "d.csv").write_text("Line,FY2026\nRevenue,620000\nCost of sales,-250000\n")
+    plan = ironxl.plan(tmp_path / "b.ixl", [tmp_path / "d.csv"], period="2026")
+    _ready(plan)
+    c = _checks(_forge(tmp_path, plan, "kept", lambda ops: None))["historical_provenance"]
+    kept = [i for i in c.items if "kept from the reference" in i]
+    assert [i.split(":")[0] for i in kept] == ([] if approved else ["PL!B7", "PL!B9"]), c.items
+
+
+@pytest.mark.parametrize("gross", [False, True])
+def test_a_list_replaced_whole_takes_the_styles_and_formulas_of_its_reference_rows(tmp_path, gross):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Tx"
+    ws.append(["Transactions FY2025"])
+    ws.append([])
+    ws.append(["Ref", "Code", "Net"] + (["Gross"] if gross else []))
+    for i, (ref, code, net) in enumerate([("T1", "S", 100), ("T2", "R", 50), ("T3", "S", 80)], 4):
+        ws.append([ref, code, net] + ([f"=C{i}*1.2"] if gross else []))
+        ws.cell(i, 3).fill = PatternFill("solid", fgColor="FFF2CC")
+    ws.append(["Total", None, "=SUM(C4:C6)"])
+    wb.save(tmp_path / "ref.xlsx")
+    rid = ironxl.learn(tmp_path / "ref.xlsx", out=tmp_path / "b.ixl").blueprint.regions[0].id
+    ironxl.amend(tmp_path / "b.ixl", {"table_bindings": {rid: "d"},
+                                      "region_policies": {rid: {"absence": "remove", "expansion": "authorized"}}})
+    (tmp_path / "d.csv").write_text("Ref,Code,Net\nT7,S,10\nT8,R,20\nT9,S,30\nT10,R,40\n")    # every row new
+    plan = ironxl.plan(tmp_path / "b.ixl", [tmp_path / "d.csv"], period="2026")
+    ops = [o["op"] for o in plan.operations]
+    assert "delete_rows" in ops and "insert_rows" in ops, [e.message for e in plan.exceptions]
+    c = _checks(_forge(tmp_path, plan, "whole", lambda ops: None))
+    assert c["style_parity"].status == "pass" and c["generated_formulas"].status == "pass", \
+        (c["style_parity"].items, c["generated_formulas"].items)
+    if gross:                        # the same output, the plan naming the total row as the formulas' exemplar
+        import copy
+        from ironxl.ir.plan_integrity import seal
+        p2 = copy.deepcopy(plan)
+        for a in ("_bundle", "_tables", "_history"):
+            setattr(p2, a, getattr(plan, a))
+        for o in p2.operations:
+            if "from_reference_row" in o:
+                o["from_reference_row"] = 7
+        seal(p2)
+        g = _checks(ironxl.verify(tmp_path / "whole.xlsx", plan=p2, backends=[]))["generated_formulas"]
+        assert g.status == "fail" and "reference row 7 is not a row" in g.items[0], g.items
+
+
+def test_a_records_label_may_take_its_new_value(tmp_path):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Staff"
+    ws.append(["Staff list at 31 December 2025"])
+    ws.append([])
+    ws.append(["Employee ID", "Name", "Department", "Grade", "FTE"])
+    staff = [("E001", "Ann", "Finance", "G1", 1), ("E002", "Bob", "Finance", "G2", 0.5), ("E003", "Cid", "Sales", "G1", 1),
+             ("E004", "Dee", "Sales", "G2", 0.8), ("E005", "Eve", "Ops", "G1", 0.6)]
+    for e in staff:
+        ws.append(list(e))
+    ws.append(["Total", None, None, None, "=SUM(E4:E8)"])
+    wb.save(tmp_path / "ref.xlsx")
+    b = ironxl.learn(tmp_path / "ref.xlsx", out=tmp_path / "b.ixl").blueprint
+    if not any(f.role == "label" and f.col == 4 for f in b.regions[0].fields):
+        pytest.skip("Grade is not learned as a label field")
+    (tmp_path / "d.csv").write_text("Employee ID,Name,Department,Grade,FTE\n" + "".join(
+        f"{i},{n},{d},{'G3' if i == 'E004' else g},{f + 0.1}\n" for i, n, d, g, f in staff))     # Dee promoted
+    plan = ironxl.plan(tmp_path / "b.ixl", [tmp_path / "d.csv"], period="2026")
+    assert any(o["op"] == "set_value" and o["cell"] == "D7" and o["value"] == "G3" for o in plan.operations), \
+        [e.message for e in plan.exceptions]
+    p = _checks(_forge(tmp_path, plan, "promoted", lambda ops: None))["cell_parity"]
+    assert p.status == "pass", p.items

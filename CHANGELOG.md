@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.13.0 — 2026-12-26
+
+A thirteenth review round. One reviewer forged plans, one ran new end-to-end workbooks (VAT returns, bank
+reconciliations, headcount, loan and lease schedules, quarterly packs, budget against actual, batch over several
+entities, the browser UI), one looked for code to remove. Six wrong outputs they got through, four of them without
+forging anything, are now caught, and each fix has a test that fails without it. 817 tests (from 779); timings
+and memory unchanged (docs/quality-gates.md).
+
+**No longer verified:**
+- **Last period's numbers under this period's label:** a typed value outside every region (a one-line Overheads or
+  Tax between subtotals, a lease's commencement date) kept unchanged under a period label rolled to the new year
+  goes to review, in the plan and in the verifier, unless approved as an assumption (`role_overrides`). A schedule's
+  own numbering (Year 1, 2, 3…) is not such a value.
+- **Units stated outside the columns:** a scale or currency a source states in a title line, its file name or its
+  JSON metadata ("USD thousands", `tb_2026_in_thousands.csv`, `{"currency": "EUR"}`) now applies to every column
+  that states none of its own; a mismatch with the workbook is review, never converted.
+- **"%"-headed source columns:** a column headed "Margin (%)" holding 0.8 was written as 80%. Values without "%"
+  signs are read as points only when every one is above 1; otherwise review.
+- **Formulas written anywhere:** a forged plan could overwrite a total or add a stray formula. A generated formula
+  may only land where the reference repeats one: a new row's formula column or a region row's own pattern.
+- **A second input file dropped:** every current input must be bound, or its records are unresolved; a record
+  deleted while any current input holds it fails.
+- **An ignored column the workbook reads:** ignoring "Grade" to silence a promotion verified a stale grade. A
+  column headed like a field must agree with the output on every matched row.
+- A plan made for other blueprint bytes fails verification.
+
+**Dead ends removed:**
+- **Lists replaced each period** (VAT returns, deposits in transit): every old row removed and new rows inserted,
+  formula columns included (the formulas are copied from the old row before it is deleted). A list left with no rows
+  is one review proposing absence `zero`; a header-only CSV is a valid source of no records.
+- **Changed names and grades:** a bound label of a known record (a promotion from G1 to G2, a renamed account) is
+  written like any value; a change of group or category still needs `reclassify`.
+- **Codes with a year in them:** `INV26-0001` is never a rename of `INV25-0001`, and several new keys are never
+  proposed as aliases of one old key.
+- **Parameter tables:** "7.25%" in one row no longer makes "250000" in another unreadable; each value is read against
+  its own row's format, and a date among numbers is that record's question only.
+- **"Same data as last period?"** asked only when nothing changed at all.
+- **Expansions** are proposed only where the writer could add the row.
+- **Batch:** a missing input rejects only its own job; the batch exits 2 when jobs only need review, 4 when one
+  failed. **UI:** malformed requests get 400, not 500; `/api/plan` accepts `history`.
+
 ## 0.12.0 — 2026-12-26
 
 A twelfth review round. One reviewer forged plans in new ways, one built new accounting workbooks (cash flow,

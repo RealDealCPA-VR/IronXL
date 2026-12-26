@@ -742,3 +742,30 @@ def test_a_formula_never_calculated_gets_its_result_when_its_inputs_are_untouche
     p.refresh_caches()
     out = p.save_bytes()
     assert "<v>6</v>" in _cell(out, "B1") and "<v>7</v>" in _cell(out, "C1")
+
+
+def test_a_list_replaced_whole_takes_its_formulas_from_a_deleted_row():
+    from openpyxl.styles import Font
+    from ironxl.writer.recreate import apply_operations
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "V"
+    ws.append(["Item", "Net", "Rate", "VAT"])
+    for r, (k, net) in enumerate([("a", 100), ("b", 200), ("c", 300)], start=2):
+        ws.append([k, net, 0.2, f"=B{r}*C{r}"])
+        ws.cell(r, 4).font = Font(bold=True)
+    ws["D6"] = "=SUM(D2:D4)"
+    ext = {"sheet": "V", "first": 2, "last": 4, "col_lo": 1, "col_hi": 4, "count": 2}
+    ops = [{"op": "insert_rows", "sheet": "V", "at": 5, "count": 2, "exemplar_row": 4, "extensions": [ext]},
+           {"op": "delete_rows", "sheet": "V", "at": 2, "count": 3}]
+    ops += [{"op": "fill_formula", "sheet": "V", "row": r, "col": 4, "from_reference_row": 3} for r in (2, 3)]
+    p = Patcher(_bytes(wb))
+    apply_operations(p, ops)
+    out = p.save_bytes()
+    style = re.search(r' s="(\d+)"', _cell(_bytes(wb), "D3"))[1]
+    for r in (2, 3):
+        assert f"<f>B{r}*C{r}</f>" in _cell(out, f"D{r}") and f' s="{style}"' in _cell(out, f"D{r}")
+    assert "<f>SUM(D2:D3)</f>" in _cell(out, "D5")
+    with pytest.raises(UnsupportedOperationError, match="deleted before"):    # gone before its row is made
+        apply_operations(Patcher(_bytes(wb)), [ops[1], {"op": "insert_rows", "sheet": "V", "at": 2, "count": 2,
+                                                        "exemplar_row": 1}] + ops[2:])

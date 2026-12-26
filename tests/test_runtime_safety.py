@@ -583,7 +583,10 @@ def test_ui_limits_uploads_and_cleans_up(tmp_path, monkeypatch):
 
     def post(path, obj):
         req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=json.dumps(obj).encode(), method="POST")
-        return json.loads(urllib.request.urlopen(req).read())
+        try:
+            return json.loads(urllib.request.urlopen(req).read())
+        except urllib.error.HTTPError as exc:        # a malformed request: 400 with the error
+            return json.loads(exc.read())
     try:
         assert ws.is_dir() and ws.parent == tmp_path
         up = b"POST /api/upload?name=big.bin HTTP/1.1\r\nHost: 127.0.0.1\r\n"
@@ -598,7 +601,7 @@ def test_ui_limits_uploads_and_cleans_up(tmp_path, monkeypatch):
         outside = tmp_path / "outside_rules.json"
         outside.write_text('{"ignore_keys": ["SECRET"]}', encoding="utf-8")
         j = post("/api/amend", {"blueprint": "x.ixl", "rules": str(outside)})
-        assert j["error"]["message"] == "rules must be a JSON object"
+        assert j["error"]["message"] == "'rules' must be a dict"
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -746,3 +749,38 @@ def test_a_misspelt_region_or_field_in_any_rule_is_refused(tmp_path):
             api.amend(bp, rules)
     assert _sha(bp) == h
     api.amend(bp, {"key_fields": {rid: ["key"]}, "field_bindings": {rid: {jan: "A"}}, "table_bindings": {rid: "tb"}})
+
+
+def test_ui_refuses_a_malformed_request_with_400_and_plans_with_history(tmp_path, monkeypatch):
+    import urllib.error
+    import urllib.request
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(server._State, "workspace", None)
+    httpd = server.serve(port=0, open_browser=False, block=False)
+    ws, port = server._State.workspace, httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+    def post(path, body: bytes):
+        try:
+            r = urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=body,
+                                                              method="POST"))
+            return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read())
+    try:
+        for path, body in (("/api/learn", b"{not json"), ("/api/learn", b"[1]"), ("/api/learn", b"{}"),
+                           ("/api/plan", b'{"blueprint": "bp.ixl"}'), ("/api/plan", b'{"blueprint": "bp.ixl", "data": "x"}'),
+                           ("/api/recreate", b"{}")):
+            code, j = post(path, body)
+            assert code == 400 and j["error"]["error"] == "invalid_input", (path, body, code, j)
+        assert not (ws / "jobs").exists()                    # no job directory for a refused request
+        _tb_inputs(ws)
+        api.learn(ws / "ref.xlsx", out=ws / "bp.ixl")
+        code, j = post("/api/plan", json.dumps({"blueprint": "bp.ixl", "data": ["tb.csv"], "period": "2026",
+                                                "history": {"2025": ["tb.csv"]}}).encode())
+        assert code == 200 and "error" not in j
+        roles = [i["role"] for i in json.loads((ws / j["plan"]).read_text())["inputs"]]
+        assert any(r.startswith("history") for r in roles)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

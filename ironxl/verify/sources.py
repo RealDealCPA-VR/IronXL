@@ -8,6 +8,7 @@ instead of being silently agreed with.
 from __future__ import annotations
 
 import csv
+import datetime as dt
 import functools
 import io
 import json
@@ -39,8 +40,17 @@ _MONTHS = ("january", "february", "march", "april", "may", "june", "july", "augu
 
 
 class Records(list):
-    """[(line, record)] of one table; ``decimal_comma``: read from a ';'-delimited file."""
+    """[(line, record)] of one table; ``decimal_comma``: read from a ';'-delimited file; ``stated``: what the source
+    says of all its values outside the columns (file name, title lines, JSON metadata), for their scale and
+    currency."""
     decimal_comma = False
+    stated = ""
+
+
+def _records(recs, stated) -> Records:
+    out = Records(recs)
+    out.stated = " | ".join(str(x) for x in stated if str(x or "").strip())
+    return out
 
 
 def read_source(path: str | Path) -> dict[str, list[tuple[int, dict]]]:
@@ -58,18 +68,19 @@ def read_source(path: str | Path) -> dict[str, list[tuple[int, dict]]]:
         rows = list(csv.reader(io.StringIO(text), delimiter=delim))
         h = _csv_header(rows)
         header = _names(rows[h]) if rows else []
-        out = Records()
+        out = _records([(i, {c: (r[j] if j < len(r) and r[j].strip() != "" else None) for j, c in enumerate(header)})
+                        for i, r in enumerate(rows[h + 1:], start=h + 2) if any(c.strip() for c in r)],
+                       [p.stem] + [c for r in rows[:h] for c in r])
         out.decimal_comma = delim == ";"
-        for i, r in enumerate(rows[h + 1:], start=h + 2):
-            if not any(c.strip() for c in r):
-                continue
-            out.append((i, {h: (r[j] if j < len(r) and r[j].strip() != "" else None) for j, h in enumerate(header)}))
         return {p.stem: out}
     if ext == ".json":
         data = json.loads(raw.decode("utf-8-sig"))
         if isinstance(data, list):
-            return {p.stem: [(i, r if isinstance(r, dict) else {}) for i, r in enumerate(data, start=1)]}
-        return {name: [(i, r if isinstance(r, dict) else {}) for i, r in enumerate(recs, start=1)]
+            return {p.stem: _records([(i, r if isinstance(r, dict) else {}) for i, r in enumerate(data, start=1)],
+                                     [p.stem])}
+        meta = [p.stem] + [f"({v})" for k, v in data.items() if re.search(r"unit|scale|currenc|ccy", k, re.I) and
+                           isinstance(v, (str, int))]        # {"units": "thousands", "currency": "EUR"}
+        return {name: _records([(i, r if isinstance(r, dict) else {}) for i, r in enumerate(recs, start=1)], meta)
                 for name, recs in data["tables"].items()}
     if ext in (".xlsx", ".xlsm"):
         import openpyxl
@@ -83,11 +94,10 @@ def read_source(path: str | Path) -> dict[str, list[tuple[int, dict]]]:
                 continue
             start = _header_at(rows, start)
             header = _names(rows[start])
-            recs = []
-            for i, r in enumerate(rows[start + 1:], start=start + 2):
-                if any(v not in (None, "") for v in r):
-                    recs.append((i, {h: (r[j] if j < len(r) else None) for j, h in enumerate(header)}))
-            out[f"{p.stem}:{ws.title}"] = recs
+            out[f"{p.stem}:{ws.title}"] = _records(
+                [(i, {c: (r[j] if j < len(r) else None) for j, c in enumerate(header)})
+                 for i, r in enumerate(rows[start + 1:], start=start + 2) if any(v not in (None, "") for v in r)],
+                [p.stem] + [v for r in rows[:start] for v in r])
         wb.close()
         return out
     raise ValueError(f"unsupported source {p.name}")
@@ -122,25 +132,41 @@ def _names(header) -> list[str]:
     return [f"col{j + 1}" if v is None or str(v).strip() == "" else str(v).strip() for j, v in enumerate(header)]
 
 
+_PCT_WORD = re.compile(r"%|(?<![a-z])(?:per ?cent|pct)(?![a-z])", re.I)
+
+
 def points(f) -> bool:
     """A field of percentage points: headed '%' (or 'percent', 'pct') but not %-formatted ('Rate (%)' holding 7.5)."""
-    return f.unit != "percent" and bool(re.search(r"%|(?<![a-z])(?:per ?cent|pct)(?![a-z])", f.header or "", re.I))
+    return f.unit != "percent" and bool(_PCT_WORD.search(f.header or ""))
+
+
+def said_percent(header, values) -> bool:
+    """A source column headed '%' (or 'percent', 'pct') whose values carry no '%' of their own."""
+    return bool(_PCT_WORD.search(str(header or ""))) and not any("%" in str(v) for v in values if v is not None)
 
 
 def column_rules(region_cur: str | None, values, semicolon: bool = False, percent: bool = False,
-                 pts: bool = False) -> tuple:
+                 pts: bool = False, header=None) -> tuple:
     """(currency, mark, pts) for ``to_decimal`` over one source column. Currency: the region's, else the one marked
     on the column's values (None if unmarked); False (no value is readable) if the values mix currencies, mix '12%'
-    with bare numbers, give a ``percent`` field bare numbers above 1, or a field of percentage points (``pts``) only
-    bare fractions (0.075: 7.5 points, or 0.075?). Mark: ',' for a ';'-delimited file or a decimal comma ('1,5');
-    '.' if a value shows a decimal point ('950.5') or ',' thousands; else None."""
+    with bare numbers, are dates as often as not (fewer: the dates alone are invalid), give a ``percent`` field
+    bare numbers above 1 (unless the column ``header`` says '%': then all above 1 are percentage points, pts
+    'hundredths'; any at most 1, unreadable), or a field of
+    percentage points (``pts``) only bare fractions (0.075: 7.5 points, or 0.075?). Mark: 'eu' for a column of
+    decimal commas ('545.210,75'); ',' for a ';'-delimited file or a decimal comma ('1,5'); '.' if a value shows a
+    decimal point ('950.5') or ',' thousands; else None."""
     vals = [v.strip() if isinstance(v, str) else v for v in values if v not in (None, "")]
     strs = [v for v in vals if isinstance(v, str)]
     marked = {c for v in strs for c in _marks(v)}
     pct = [isinstance(v, str) and "%" in v for v in vals]
-    unclear = len(marked) > 1 or (any(pct) and not all(pct)) or \
-        (percent and not any(pct) and any(abs(to_decimal(v)[0] or 0) > 1 for v in vals)) or \
-        (pts and vals and not any(pct) and all(abs(to_decimal(v)[0] or 0) <= 1 for v in vals))
+    big = [abs(to_decimal(v)[0] or 0) > 1 for v in vals]
+    said = percent and said_percent(header, vals)
+    if said and vals and all(big):
+        pts = "hundredths"
+    dated = sum(map(is_date, vals))
+    unclear = len(marked) > 1 or (any(pct) and not all(pct)) or (dated and 2 * dated >= len(vals)) or \
+        (percent and not any(pct) and (not all(big) if said else any(big))) or \
+        (pts is True and vals and not any(pct) and all(abs(to_decimal(v)[0] or 0) <= 1 for v in vals))
     bodies = [_body(v) for v in strs if v.lower() not in _BLANKS]
     if bodies and all(_EU.fullmatch(b) for b in bodies) and any(_EU_SURE.fullmatch(b) for b in bodies):
         mark = "eu"
@@ -152,6 +178,15 @@ def column_rules(region_cur: str | None, values, semicolon: bool = False, percen
     return (False if unclear else region_cur or next(iter(marked), None)), mark, pts
 
 
+_DATE = re.compile(r"\d{4}-\d{1,2}-\d{1,2}(?:[ t][\d:.]+)?|\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}|\d{1,2}[ -][a-z]{3,9}[ -]\d{2,4}",
+                   re.I)
+
+
+def is_date(v) -> bool:
+    """A date written as one: a date object, '2026-01-31', '31/01/2026', '31-Jan-2026'."""
+    return isinstance(v, (dt.date, dt.datetime)) or isinstance(v, str) and bool(_DATE.fullmatch(v.strip()))
+
+
 def _body(s: str) -> str:
     """The digits of a text value: no currency, brackets, trailing minus or sign."""
     s = _MARK.sub("", s).strip()
@@ -159,12 +194,12 @@ def _body(s: str) -> str:
     return (s[:-1] if s.endswith("-") else s).strip().lstrip("+-").strip()
 
 
-def to_decimal(raw, currency=None, mark: str | None = ".", pts: bool = False) -> tuple[Decimal | None, bool]:
+def to_decimal(raw, currency=None, mark: str | None = ".", pts: bool | str = False) -> tuple[Decimal | None, bool]:
     """(value, ok). None/blank -> (None, True). Invalid -> (None, False): unparseable; ',' other than in
     thousands groups of three ('1,5', '1.234,56', '1 234'); '1.100' unless ``mark`` is '.'; '1,100' if it is ',';
     beyond Excel's range or (unless a float) its 15 significant digits; or marked with a currency other than
     ``currency`` (see ``column_rules``; False: no value of the column is valid). ``mark`` 'eu': a column of
-    decimal commas ('545.210,75'), where any other writing is invalid."""
+    decimal commas ('545.210,75'), where any other writing is invalid. ``pts`` 'hundredths': read 80 as 0.8."""
     if raw is None or isinstance(raw, float) and raw != raw:
         return None, True
     if isinstance(raw, bool) or currency is False and str(raw).strip().lower() not in _BLANKS:
@@ -199,6 +234,7 @@ def to_decimal(raw, currency=None, mark: str | None = ".", pts: bool = False) ->
             return None, False
         v = Decimal(s.replace(",", ""))
         v = (-v if neg else v) / (100 if pct and not pts else 1)      # '7.5%' is 7.5 percentage points
+    v = v / 100 if pts == "hundredths" else v        # a column headed '%' holding 80 for 80%
     if not v.is_finite() or abs(v) > EXCEL_MAX or not isinstance(raw, float) and len(v.normalize().as_tuple()
                                                                                     .digits) > 15:
         return None, False

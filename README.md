@@ -319,15 +319,15 @@ Details: [docs/security.md](docs/security.md)
 
 Synthetic ledger + linked statement (`python benchmarks/bench.py --cells 100000 1000000`). Ryzen 9 7900 (24 logical
 CPUs), Windows 11, Python 3.13.5. `recreate+verify` includes independent recomputation of every formula. Every run
-ended `verified` (structural, semantic and numerical). v0.12.0, without Excel:
+ended `verified` (structural, semantic and numerical). v0.13.0, without Excel:
 
 | Workbook cells | learn | plan | recreate+verify | total | peak memory (main + engine workers) |
 |---:|---:|---:|---:|---:|---:|
-| 100,006 | 4.0–4.1 s | 4.6–4.7 s | 14.9–15.3 s | 23.7–23.9 s | 388 + 564 MiB |
-| 1,000,006 | 49.7 s | 54.8 s | 151.3 s | 255.9 s | 3,264 + 653 MiB (3.83 GiB) |
+| 100,006 | 4.0–4.2 s | 4.6–4.8 s | 15.4 s | 24.0–24.4 s | 388 + 569 MiB |
+| 1,000,006 | 49.9 s | 56.5 s | 153.5 s | 259.9 s | 3,034 + 658 MiB (3.61 GiB) |
 
 With Microsoft Excel joining every verification (the default where it is installed): 100k recreate+verify
-17.0–17.4 s, total about 26 s; 1M recreate+verify 157.3 s, total 261.7 s, 3,265 + 653 MiB (3.83 GiB). Planning
+16.8–17.1 s, total about 26 s; 1M recreate+verify 156.7 s, total 261.8 s, 3,264 + 659 MiB (3.83 GiB). Planning
 ends with a dry run of the writer, so a plan the writer would refuse is blocked at plan time; that costs about 2 s
 at 100k and 25 s at 1M.
 
@@ -342,7 +342,7 @@ took 290.8 s and an identical rerun 255.9 s. Details in
 
 ## ✦ Status, honestly
 
-IronXL **v0.12.0** passes **779 tests** (unit, golden, end-to-end, adversarial, mutation, differential and Hypothesis
+IronXL **v0.13.0** passes **817 tests** (unit, golden, end-to-end, adversarial, mutation, differential and Hypothesis
 property tests) on Windows, macOS and Linux × Python 3.10–3.13, plus a CI job that recomputes outputs in
 **LibreOffice**, and the whole suite also passes on a Windows desktop with **Microsoft Excel** joining every
 verification. The design goal is that IronXL never produces a confidently wrong workbook: what it cannot establish

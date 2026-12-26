@@ -9,7 +9,7 @@ from pathlib import Path
 from ..adapters.package import sha256_bytes, sha256_file
 from ..errors import (IronXLError, OutputExistsError, PreconditionError, UnsupportedOperationError,
                       EXIT_REVIEW)
-from ..formulas.translate import Extension, rewrite_single_ref_row, translate_formula_copy
+from ..formulas.translate import Extension, _shift_index, rewrite_single_ref_row, translate_formula_copy
 from ..ir.bundle import Bundle, atomic_write
 from ..ir.schema import Plan
 from .ooxml import Patcher, q
@@ -76,11 +76,16 @@ def execute(plan: Plan, bundle: Bundle, output: str | Path, *, bundle_path: str 
 
 
 def apply_operations(p: Patcher, operations: list[dict]) -> None:
+    early = _early_fills(operations)
     for i, op in enumerate(operations):
         kind = op["op"]
+        if kind == "fill_formula" and "from_reference_row" in op:
+            continue                        # done with the insert that made its row
         if kind == "insert_rows":
             exts = [Extension(**e) for e in op.get("extensions", [])]
             p.insert_rows(op["sheet"], op["at"], op["count"], op.get("exemplar_row"), exts)
+            for fill in early.get(i, ()):
+                apply_operations(p, [fill])
         elif kind == "delete_rows":         # a run of deletions on one sheet is handed over whole, at its first
             if i and operations[i - 1]["op"] == "delete_rows" and operations[i - 1]["sheet"] == op["sheet"]:
                 continue
@@ -104,6 +109,42 @@ def apply_operations(p: Patcher, operations: list[dict]) -> None:
             p.set_formula(op["sheet"], op["row"], op["col"], text, style_from=(op["from_row"], op["col"]))
         else:
             raise UnsupportedOperationError(f"unknown plan operation {kind!r}")
+
+
+def _early_fills(operations: list[dict]) -> dict[int, list[dict]]:
+    """fill_formula ops naming their exemplar by its row in the reference (``from_reference_row``: a row the plan
+    may delete): each is done right after the insert that makes its row, while the exemplar still stands, as
+    Excel would copy it then; later row edits move the copy like any formula. {insert's index: fills, in the rows
+    of that moment}."""
+    edits = [(i, o) for i, o in enumerate(operations) if o["op"] in ("insert_rows", "delete_rows")]
+    out: dict[int, list[dict]] = {}
+    for op in operations:
+        if op["op"] != "fill_formula" or "from_reference_row" not in op:
+            continue
+        row, j = op["row"], len(edits)
+        while j:                            # back from the final rows to the insert that made this one
+            j -= 1
+            e = edits[j][1]
+            if e["sheet"] != op["sheet"]:
+                continue
+            if e["op"] == "insert_rows" and e["at"] <= row < e["at"] + e["count"]:
+                break
+            row += (-e["count"] if row >= e["at"] + e["count"] else 0) if e["op"] == "insert_rows" else \
+                (e["count"] if row >= e["at"] else 0)
+        else:
+            raise UnsupportedOperationError(f"{op['sheet']} row {op['row']} is not a row the plan inserts: it has "
+                                            "no moment to copy a formula from reference row "
+                                            f"{op['from_reference_row']}")
+        src = op["from_reference_row"]
+        for _, e in edits[:j + 1]:
+            if e["sheet"] == op["sheet"]:
+                src, gone = _shift_index(src, e["at"], e["count"] if e["op"] == "insert_rows" else -e["count"])
+                if gone:
+                    raise UnsupportedOperationError(f"exemplar {op['sheet']} row {op['from_reference_row']} is "
+                                                    f"deleted before row {op['row']} is inserted")
+        fill = {k: v for k, v in op.items() if k != "from_reference_row"}
+        out.setdefault(edits[j][0], []).append({**fill, "row": row, "from_row": src})
+    return out
 
 
 def preflight(reference: bytes, operations: list[dict]) -> list[str]:

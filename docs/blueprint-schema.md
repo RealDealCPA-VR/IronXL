@@ -46,7 +46,9 @@ written cells, row counts, missing cells), `row_maps`.
 
 Operations: `insert_rows` (bottom-up, reference coordinates, exemplar row, membership extensions), `delete_rows`,
 `set_value` (final coordinates; `number` as decimal string, `text`, `bool`, `blank`; reason; lineage),
-`fill_formula` (repeat exemplar pattern), `link_formula` (retarget a mirror link).
+`fill_formula` (repeat the pattern of the exemplar at final row `from_row`, or, when the plan deletes that row,
+of the row at reference row `from_reference_row`, copied when the new row is made), `link_formula` (retarget a
+mirror link).
 
 ## Report
 

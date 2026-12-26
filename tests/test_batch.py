@@ -77,3 +77,19 @@ def test_paths_confined_to_workspace(ws):
 def test_worker_processes(ws):
     s = run_batch(_manifest(ws, JOBS[:1] + [dict(JOBS[0], id="ready2")]), executor="process")
     assert s["counts"]["verified"] == 2
+
+
+LOST = {"id": "lost", "blueprint": "approved.ixl", "data": ["missing.csv"], "period": "2026"}
+
+
+def test_an_unreadable_input_rejects_only_its_job(ws):
+    s = run_batch(_manifest(ws, [JOBS[0], LOST]), executor="thread")
+    assert s["counts"] == {"verified": 1, "review": 0, "rejected": 1, "skipped": 0}
+    assert "missing.csv" in (ws / "out/rejected/lost/reason.txt").read_text()
+
+
+def test_batch_exit_code_is_4_for_a_failure_else_2_for_review(ws, capsys):
+    from ironxl.runtime import cli
+    # a job rejected only because it needs review is not a verification failure
+    assert cli.main(["batch", str(_manifest(ws, [JOBS[0], JOBS[2]])), "--concurrency", "1"]) == 2
+    assert cli.main(["batch", str(_manifest(ws, [JOBS[0], JOBS[2], LOST])), "--concurrency", "1"]) == 4

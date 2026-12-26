@@ -22,6 +22,20 @@ HTML = Path(__file__).with_name("index.html")
 MAX_UPLOAD = 128 * 1024 * 1024
 
 
+class _BadRequest(E.InvalidInputError):
+    """The request itself is malformed (not JSON, a field missing or of the wrong type): HTTP 400."""
+
+
+def _field(req: dict, key: str, kind: type = str, required: bool = True):
+    """``req[key]`` checked to be a ``kind`` (a list: of names); None when absent and not required."""
+    if key not in req and not required:
+        return None
+    v = req.get(key)
+    if not isinstance(v, kind) or kind is list and not all(isinstance(x, str) for x in v):
+        raise _BadRequest(f"'{key}' must be " + ("a list of names" if kind is list else f"a {kind.__name__}"))
+    return v
+
+
 class _State:
     workspace: Path | None = None       # created by serve(), removed when its server closes
 
@@ -138,8 +152,15 @@ class Handler(BaseHTTPRequestHandler):
                     dst = _unique(_State.workspace, name)
                     dst.write_bytes(body)
                 return self._send(200, {"name": dst.name})
-            req = json.loads(body or b"{}")
+            try:
+                req = json.loads(body or b"{}")
+            except ValueError as exc:
+                raise _BadRequest(f"request body is not JSON: {exc}") from None
+            if not isinstance(req, dict):
+                raise _BadRequest("request body must be a JSON object")
             return self._send(200, self._api(u.path, req))
+        except _BadRequest as exc:
+            return self._send(400, {"error": exc.to_dict()})
         except E.IronXLError as exc:
             return self._send(200, {"error": exc.to_dict()})
         except Exception as exc:  # surfaced to the UI, never a success state
@@ -150,7 +171,7 @@ class Handler(BaseHTTPRequestHandler):
         ws = _State.workspace
         if path == "/api/learn":
             with _LOCK:
-                out = _unique(ws, Path(req["reference"]).stem + ".ixl")
+                out = _unique(ws, Path(_field(req, "reference")).stem + ".ixl")
                 out.touch()
             try:
                 b = api.learn(W(req["reference"]), out=out, policy=req.get("policy", "strict"))
@@ -159,21 +180,23 @@ class Handler(BaseHTTPRequestHandler):
                 raise
             return {"blueprint": out.name, "inspect": api.inspect(b)}
         if path == "/api/plan":
+            hist = _field(req, "history", dict, required=False) or {}         # {"2025": ["tb_2025.csv"]}
+            bp, data = W(_field(req, "blueprint")), [W(d) for d in _field(req, "data", list)]
+            history = {y: [W(f) for f in _field(hist, y, list)] for y in hist} or None
             job = "job-" + uuid.uuid4().hex[:12]          # every plan is its own job directory
             jd = ws / "jobs" / job
             jd.mkdir(parents=True)
             out = jd / "plan.json"
-            p = api.plan(W(req["blueprint"]), [W(d) for d in req["data"]], period=req.get("period") or None, out=out)
+            p = api.plan(bp, data, period=req.get("period") or None, out=out, history=history)
             return {"job": job, "plan": _rel(out), "status": p.status, "plan_id": p.plan_id,
                     "ledger": to_jsonable(p.ledger), "operations": p.operations,
                     "exceptions": to_jsonable(p.exceptions), "incomplete": p.incomplete}
         if path == "/api/amend":
-            if not isinstance(req["rules"], dict):       # a string would be read as a path, unconfined
-                raise E.InvalidInputError("rules must be a JSON object")
-            b = api.amend(W(req["blueprint"]), req["rules"])
+            rules = _field(req, "rules", dict)      # a string would be read as a path, unconfined
+            b = api.amend(W(_field(req, "blueprint")), rules)
             return {"blueprint": req["blueprint"], "version": b.blueprint.version, "inspect": api.inspect(b)}
         if path == "/api/recreate":
-            plan_path = W(req["plan"])
+            plan_path = W(_field(req, "plan"))
             jd = plan_path.parent
             if jd.parent.name != "jobs":
                 raise E.InvalidInputError("plans are executed inside their own job directory")

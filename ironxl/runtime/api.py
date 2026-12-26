@@ -119,7 +119,7 @@ def _as_list(data) -> list:
     return list(data)
 
 
-def _load_history(history, limits, period=None) -> dict[str, list[Table]]:
+def _load_history(history, limits, period) -> dict[str, list[Table]]:
     out: dict[str, list[Table]] = {}
     current = re.fullmatch(r"(?:FY)?(\d{4})", str(period or "").strip(), re.I)
     for year, srcs in (history or {}).items():

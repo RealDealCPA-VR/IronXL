@@ -78,6 +78,13 @@ file, named the same apart from its years, months or quarters, is taken as the s
 of `zero` or `default` also covers a field the data does not report at all (a year-to-date file into a full-year
 workbook), provided no column of the data could be that field; the verifier re-reads the data to check that.
 
+When the period rolls, a typed number or date outside every region that sits under a relabelled period label (below
+it, right of it, or anywhere on a sheet whose title names the period) and that nothing writes would carry last
+period's value into this one: the plan goes to review. Supply the value, or approve it as carrying over with
+`role_overrides` `{"Sheet!B7": "assumption"}`, which the plan proposes. A schedule's numbering (1, 2, 3 … down a
+column) is exempt. Units and currency a source states outside its columns (a title line, its file name, JSON
+metadata such as `{"units": "thousands"}`) apply to every column that states none; a mismatch is review.
+
 ## CLI
 
 `python -m ironxl ...` runs the same command.
@@ -125,7 +132,10 @@ Results are routed to `out/verified/`, `out/review/` (drafts, only with `allow_p
 a re-run skips jobs whose key is unchanged and whose routed output still has the recorded hash. The journal
 (`out/.ironxl-batch/journal.jsonl`) is fsync'd after every job, so an interrupted batch resumes. With
 `"atomic": true` nothing is published unless every job verifies. All paths must stay inside the manifest's
-`workspace` (default: the manifest's directory).
+`workspace` (default: the manifest's directory). An input that cannot be read rejects only its own job.
+`ironxl batch` exits 4 if any job failed (verification failure, blocked plan, unreadable input, error), else 2 if
+any job needs review (a draft in `review/`, or rejected only because it needs review and does not allow partial
+results), else 0.
 
 ## MCP
 
@@ -143,4 +153,6 @@ Paths resolve inside `IRONXL_WORKSPACE`, including the blueprint and input paths
 `ironxl ui` opens `http://127.0.0.1:8765` with three screens: **Learn** (regions, fields, policies, capabilities),
 **Recreate** (data upload, dry-run plan, exception queue) and **Results** (status, checks, evidence download).
 No success state is ever shown for an unverified run. Every plan runs in its own `jobs/<id>/` directory; nothing
-is overwritten.
+is overwritten. `POST /api/plan` takes `blueprint`, `data` and optional `period` and `history`
+(`{"2025": ["tb_2025.csv"]}`, uploaded names). A malformed request (not JSON, a field missing or of the wrong
+type) gets HTTP 400 with an `invalid_input` error.

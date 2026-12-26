@@ -27,8 +27,9 @@ from difflib import SequenceMatcher
 from functools import lru_cache
 from pathlib import Path
 
-from ..adapters.data import Table
+from ..adapters.data import Table, _blank
 from ..infer.regions import YEAR_RE, name_years, years_in
+from ..infer.roles import unit_from_format
 from ..ir.schema import Binding, Blueprint, LedgerEntry, PlanException, Region, RegionRow
 from .normalize import (column_rules, currencies, fiscal_start, fold_years, header_similarity, is_numeric_column,
                         month_token, norm_header, norm_key, norm_text, parse_number)
@@ -173,9 +174,16 @@ def _scale(text: str | None) -> int:
     return 1
 
 
+_PCT_WORD = re.compile(r"%|(?<![a-z])(?:per ?cent|pct)(?![a-z])", re.I)      # 'Rate (%)', 'Margin percent'
+_NAMED = (("EUR", r"euros?"), ("GBP", r"sterling|pounds?"), ("JPY", r"yen"), ("USD", r"us dollars?"),
+          ("CHF", r"swiss francs?"))
+
+
 def _money(text) -> set[str]:
-    """Currencies a header names, also fused with a scale ('EURm', 'USDbn')."""
-    return currencies(re.sub(r"(?i)(?<![a-z])([a-z]{3})(?:mn|bn|m|k)(?![a-z])", r"\1", str(text or "")))
+    """Currencies a header names, also fused with a scale ('EURm', 'USDbn') or by name ('euros', 'sterling')."""
+    t = str(text or "")
+    return currencies(re.sub(r"(?i)(?<![a-z])([a-z]{3})(?:mn|bn|m|k)(?![a-z])", r"\1", t)) | {
+        code for code, name in _NAMED if re.search(rf"(?<![a-z])(?:{name})(?![a-z])", t.lower().replace("_", " "))}
 
 
 _GRAINS = (("month", r"jan(uary)?|feb(ruary)?|mar(ch)?|apr(il)?|may|june?|july?|aug(ust)?|sep(t|tember)?|"
@@ -198,9 +206,15 @@ def column_dtype(values: list) -> str:
     import datetime as dt
     if all(isinstance(v, (dt.date, dt.datetime)) for v in vals):
         return "date"
-    if is_numeric_column(vals):
+    dated = [isinstance(v, (dt.date, dt.datetime)) or bool(_DATE.fullmatch(str(v).strip())) for v in vals]
+    if is_numeric_column(vals) or sum(dated) < len(vals) / 2 and is_numeric_column(     # a parameter/value column:
+            [v for v, d in zip(vals, dated) if not d]):          # its date rows stay unreadable, each on its own
         return "number"
     return "text"
+
+
+_DATE = re.compile(r"(?:19|20)\d\d[-/.]\d{1,2}[-/.]\d{1,2}(?:[ t]\d\d:\d\d(?::\d\d)?)?|\d{1,2}[-/.]\d{1,2}[-/.](?:19|20)?\d\d",
+                   re.I)
 
 
 def _period_token(v) -> str | None:
@@ -233,18 +247,21 @@ def compatible(f, col: str, dtype: str, ctx: dict, period: str | None) -> tuple[
     """Only numeric input fields are bound (see ``_bind_fields``)."""
     if dtype == "empty":
         return False, "column is empty"
-    if dtype != "number":
+    if dtype not in ("number", "none"):         # none: the table has no records, only its headers
         return False, f"field is numeric, column is {dtype}"
-    cc, fc = _money(col), _money(f.header) or ({ctx["currency"]} if ctx.get("currency") else set())
+    said = ctx.get("stated", "")       # the table's file name, title lines, metadata: for columns that say nothing
+    cc, fc = _money(col) or _money(said), _money(f.header) or ({ctx["currency"]} if ctx.get("currency") else set())
     if cc and fc and cc != fc:
-        return False, f"currency {'/'.join(sorted(cc))} != {'/'.join(sorted(fc))}"
+        return False, f"currency {'/'.join(sorted(cc))} != {'/'.join(sorted(fc))}" + (
+            f" (the source says '{said}')" if not _money(col) else "")
     if _grain(f.header) and _grain(col) and _grain(f.header) != _grain(col):
         return False, f"column is {_grain(col)}ly, field is {_grain(f.header)}ly"
     if (pf := _period_token(f.header)) and (pc := _period_token(col)) and pf != pc:      # 'Jan' never feeds 'Apr'
         return False, f"column is {col}, field is {f.header}"
     scale = _scale(f.header) if _scale(f.header) != 1 else ctx.get("scale", 1)     # 'Revenue ($000)'
-    if _scale(col) != scale:
-        return False, f"scale x{_scale(col)} != x{scale}"
+    sc = _scale(col) if _scale(col) != 1 else _scale(said)
+    if sc != scale:
+        return False, f"scale x{sc} != x{scale}" + (f" (the source says '{said}')" if sc != _scale(col) else "")
     years = years_in(col)
     if years and period and period not in years:
         return False, f"column is labelled {'/'.join(years)}, not the target period {period}"
@@ -330,11 +347,14 @@ def bind(bp: Blueprint, tables: list[Table], period: str | None) -> tuple[list[B
                 sc = _key_overlap(t, col, keys, aliases, sk)
                 if sc > best:
                     bc, best = col, sc
+            empty = not t.rows and t.name not in stale and _headed_like(bp, reg, t)      # no records this period
+            if (forced and t.name == forced or empty) and bc is None and t.name not in stale:   # the key's header
+                kh = next((norm_header(f.header) for f in reg.fields if f.role == "key" and f.header), None)
+                bc = next((c for c in t.columns if kh and norm_header(c) == kh), None)
             if forced:
-                if t.name == forced and bc is None and t.name not in stale:     # no key known yet: the key's header
-                    kh = next((norm_header(f.header) for f in reg.fields if f.role == "key" and f.header), None)
-                    bc = next((c for c in t.columns if kh and norm_header(c) == kh), None)
                 best = 1.0 if t.name == forced and bc else 0.0
+            elif empty and bc:
+                best = 1.0
             best_col[(reg.id, t.name)] = (bc, best)
     scores = [[(best_col[(r.id, t.name)][1] if best_col[(r.id, t.name)][1] >= MIN_TABLE_OVERLAP
                 else float("-inf")) for t in tables] for r in regs]
@@ -384,8 +404,9 @@ def bind(bp: Blueprint, tables: list[Table], period: str | None) -> tuple[list[B
             continue
         used_t.add(t.name)
         b = Binding(reg.id, t.name, key_col, confidence=round(min(0.99, sc), 3), period=period,
-                    evidence=[f"key column '{key_col}' overlaps {sc:.0%} of region keys"
-                              if not forced_of[reg.id] else "approved table binding"])
+                    evidence=["approved table binding" if forced_of[reg.id] else
+                              f"no records, headed like {reg.sheet}" if not t.rows else
+                              f"key column '{key_col}' overlaps {sc:.0%} of region keys"])
         _bind_fields(bp, reg, t, b, period, excs)
         bindings.append(b)
     for reg in unbound:                 # a table headed exactly like the region, but with too few known keys
@@ -465,8 +486,8 @@ def _long_format(reg: Region, t: Table, key_col: str | None, sk) -> tuple[str, l
 def _bind_fields(bp: Blueprint, reg: Region, t: Table, b: Binding, period: str | None, excs) -> None:
     cal = calibration()
     rules = bp.rules.field_bindings.get(reg.id, {})
-    ctx = region_context(reg)
-    dtypes = {c: column_dtype([r.get(c) for r in t.rows]) for c in t.columns}
+    ctx = {**region_context(reg), "stated": t.stated}
+    dtypes = {c: column_dtype([r.get(c) for r in t.rows]) if t.rows else "none" for c in t.columns}   # none: 0 records
     taken: set[str] = {b.key_column}
     # group column: text column whose values overlap the region's categories
     if reg.group_field:
@@ -480,9 +501,13 @@ def _bind_fields(bp: Blueprint, reg: Region, t: Table, b: Binding, period: str |
             if vals:
                 cands.append((len(vals & groups) / len(vals), c))
         cands.sort(key=lambda x: (-x[0], x[1]))
+        gh = next((norm_header(f.header) for f in reg.fields if f.id == reg.group_field and f.header), None)
         if rules.get(reg.group_field):
             b.group_column = rules[reg.group_field]
             b.evidence.append(f"group '{reg.group_field}' <- '{b.group_column}' (approved binding)")
+        elif not t.rows and (hc := next((c for c in t.columns if c not in taken and norm_header(c) == gh), None)):
+            b.group_column = hc
+            b.evidence.append(f"group '{reg.group_field}' <- '{hc}' (header)")
         elif cands and cands[0][0] >= 0.5:
             if len(cands) > 1 and cands[1][0] >= cands[0][0] - cal["margin"]:
                 excs.append(PlanException(f"ambiguous-group-{reg.id}", "review", "ambiguous_binding",
@@ -504,8 +529,8 @@ def _bind_fields(bp: Blueprint, reg: Region, t: Table, b: Binding, period: str |
                                       "numeric inputs are filled from data, so it is not bound", region_id=reg.id))
     inputs = [f for f in inputs if f.dtype == "number"]
     ign = bp.rules.ignore_columns
-    free = [c for c in t.columns if c not in taken and dtypes[c] == "text" and c not in ign.get("*", []) + ign.get(
-        t.name.split("@FY")[0], [])]
+    free = [c for c in t.columns if c not in taken and dtypes[c] in ("text", "none") and c not in ign.get("*", [])
+            + ign.get(t.name.split("@FY")[0], [])]
     for f in reg.fields:            # a record's name beside its code key: filled on new records, compared on others
         if f.role == "label":
             cands = sorted(((header_similarity(f.header, c), c) for c in free), reverse=True)
@@ -608,7 +633,7 @@ def _bind_fields(bp: Blueprint, reg: Region, t: Table, b: Binding, period: str |
     # not reported: the data feeds other fields of the region and has no numeric column to spare (Jan..Mar of a
     # Jan..Dec workbook); never when it feeds none (a wrong file) or a column is left (another currency, a header)
     spare = [c for c in t.columns if dtypes[c] == "number" and c not in bound and c not in taken]
-    unreported = {fid for fid, cs in proposals.items() if cs == []} if bound - {None} and not spare else set()
+    unreported = {fid for fid, cs in proposals.items() if cs == []} if bound and not spare else set()
     sole = defaultdict(list)            # 'Amount' the only candidate of Jan..Dec: it can feed one of them at most
     for fid, cs in proposals.items():
         if cs is not None and len(cs) == 1:
@@ -732,10 +757,10 @@ def match_records(bp: Blueprint, tables: list[Table], bindings: list[Binding], p
         ctx = region_context(reg)
         fields = {f.id: f for f in reg.fields}
         pct = {f.id for f in reg.fields if f.unit == "percent"}
-        pts = {f.id for f in reg.fields if f.unit != "percent" and re.search(           # 'Rate (%)' holding 7.5
-            r"%|(?<![a-z])(?:per ?cent|pct)(?![a-z])", f.header or "", re.I)}
+        pts = {f.id for f in reg.fields if f.unit != "percent" and _PCT_WORD.search(f.header or "")}  # 'Rate (%)'
+        hun = {fid for fid, col in b.field_map.items() if fid in pct and _PCT_WORD.search(col)}   # 'Margin (%)': 80
         want = {fid: column_rules(ctx["currency"], [r.get(col) for r in t.rows], t.decimal_comma, fid in pct,
-                                  fid in pts) for fid, col in b.field_map.items()}   # field -> (currency|False, mark)
+                                  fid in pts, fid in hun) for fid, col in b.field_map.items()}   # (currency|False, mark)
         ident = b.identity or ["key"]
         extra_vals = {}
         if model is not None:
@@ -756,7 +781,7 @@ def match_records(bp: Blueprint, tables: list[Table], bindings: list[Binding], p
                 dup_rows.setdefault(k, [by_key.pop(k)] if k in by_key else []).append(rr)
             else:
                 by_key[k] = rr
-        tell = _telling_fields(reg, ident, model, wk) if dup_rows else None
+        tell = _telling_fields(reg, ident, model, wk, extra_vals) if dup_rows else None
         for k, rows in dup_rows.items():
             rm.unaddressable += rows
             excs.append(PlanException(f"dup-target-{reg.id}-{k}", "review", "ambiguous_target",
@@ -775,6 +800,21 @@ def match_records(bp: Blueprint, tables: list[Table], bindings: list[Binding], p
                                                                 for g in bp.regions)
         key_pos = ident.index("key") if "key" in ident else None
         no_col = [fid for fid in ident if not b.key_columns.get(fid)]       # reported once (identity-...)
+        by_row = {}         # (field, line) -> (currency|False, mark) where the field's cells differ in format by row
+        for fid, col in b.field_map.items() if model is not None else ():
+            fmt = {rr.row: unit_from_format(ci.number_format) == "percent" for rr in reg.rows
+                   if (ci := model.get(reg.sheet, rr.row, fields[fid].col)) is not None}
+            if len(set(fmt.values())) < 2:
+                continue        # a Parameter/Value table: '7.25%' feeds the %-formatted row, '250000' a number row
+            cls = {}
+            for row, line in zip(t.rows, t.lines):
+                parts = [sk(row.get(b.key_columns.get(g))) if b.key_columns.get(g) else None for g in ident]
+                rr = None if None in parts else by_key.get(" | ".join(parts))
+                if rr is not None and rr.row in fmt:
+                    cls.setdefault(fmt[rr.row], []).append((line, row.get(col)))
+            for c, items in cls.items():
+                rule = column_rules(ctx["currency"], [v for _l, v in items], t.decimal_comma, c, fid in pts)
+                by_row.update({(fid, line): rule for line, _v in items})
         keyless = []
         for row, line in zip(t.rows, t.lines):
             raw_key = row.get(b.key_column)
@@ -782,9 +822,10 @@ def match_records(bp: Blueprint, tables: list[Table], bindings: list[Binding], p
             ident_key = None if any(p is None for p in parts) else " | ".join(parts)
             m = RecordMatch(t.name, line, raw_key, ident_key)
             for fid, col in b.field_map.items():
-                cur_want, mark = want[fid]
+                cur_want, mark = by_row.get((fid, line), want[fid])
                 v, st, cur = parse_number(row.get(col), mark)
                 v = v.scaleb(2) if fid in pts and v is not None and "%" in str(row.get(col)) else v    # 7.5% -> 7.5
+                v = v.scaleb(-2) if fid in hun and v is not None and "%" not in str(row.get(col)) else v   # 80 -> 0.8
                 if st != "null" and (cur_want is False or (cur and cur != cur_want)):   # not the region's currency
                     v, st = None, "invalid"
                 m.values[fid], m.value_status[fid] = v, st
@@ -853,11 +894,11 @@ def match_records(bp: Blueprint, tables: list[Table], bindings: list[Binding], p
                             "rule": "region_policies.reclassify", "region": reg.id,
                             "reclassify": {str(raw_key): m.group}}))
             for fid, text in m.labels.items() if m.status == "mapped" and model is not None else ():
-                ci = model.get(reg.sheet, m.target.row, fields[fid].col)
-                if norm_text(text or "") != norm_text("" if ci is None else ci.value or ""):
-                    excs.append(PlanException(f"renamed-{reg.id}-{m.key}-{fid}", "review", "renamed",
-                                              f"'{m.raw_key}' is named '{text}' in the data but '{ci and ci.value}' in "
-                                              f"{reg.sheet}; confirm the name", [f"{t.name}:{m.line}"],
+                ci = model.get(reg.sheet, m.target.row, fields[fid].col)      # a bound label is data, like an input
+                if fid != reg.group_field and norm_text(text or "") != norm_text("" if ci is None else ci.value or ""):
+                    excs.append(PlanException(f"relabelled-{reg.id}-{m.key}-{fid}", "info", "relabelled",
+                                              f"'{m.raw_key}': {fields[fid].header or fid} is '{text}' in the data, "
+                                              f"'{ci and ci.value}' in {reg.sheet}", [f"{t.name}:{m.line}"],
                                               region_id=reg.id))
         for m, e in keyless:            # ',153098' under the accounts: an unlabelled total line
             if _blank(m.raw_key) and _sums_the_rest(m, rm.matches):
@@ -901,10 +942,6 @@ def match_records(bp: Blueprint, tables: list[Table], bindings: list[Binding], p
                                           f"every value of '{col}' has the opposite sign to '{f.header or fid}' in "
                                           f"the reference workbook ({len(flips)} rows); confirm the source's sign "
                                           "convention", region_id=reg.id))
-        if len(same) > 2 and all(same) and b.period not in (None, bp.period.reference):     # a new period
-            excs.append(PlanException(f"unchanged-{reg.id}", "review", "unchanged",
-                                      f"every value from '{t.name}' for {reg.sheet} equals the reference workbook's "
-                                      f"({len(same)} values): is this last period's data again?", region_id=reg.id))
         matched_rows = {m.target.row for m in rm.matches if m.target is not None}    # a held record is not absent
         unmatched_keys = {wk(r.key): r for r in reg.rows if r.row not in matched_rows}
         if len(ident) > 1:              # 'acme | inv-201' resembles 'acme | inv-101' only as a whole identity
@@ -915,6 +952,7 @@ def match_records(bp: Blueprint, tables: list[Table], bindings: list[Binding], p
         new_keys = set()
         dated = any("@" in (wk(r.key) or "") for r in reg.rows)     # keys like 'Q1 2025'
         totals = _category_totals(rm.matches)
+        claims: dict[str, list[PlanException]] = {}         # old key -> the renames proposed onto it
         for m in rm.matches:
             if m.status != "unmatched":
                 continue
@@ -940,7 +978,7 @@ def match_records(bp: Blueprint, tables: list[Table], bindings: list[Binding], p
             fuzzy = sorted(((SequenceMatcher(None, _unaccent(plain), _unaccent(k)).ratio(), k) for k in unmatched_keys
                             if k and not _distinct_codes(plain, k)), reverse=True)
             fuzzy = [(round(s, 3), unmatched_keys[k].key) for s, k in fuzzy if s >= FUZZY_PROPOSAL]
-            token = _token_overlap(plain, unmatched_keys)
+            token = _token_overlap(plain, {k: r for k, r in unmatched_keys.items() if not _distinct_codes(plain, k)})
             # an alias renames the key: never 'Acme' -> 'Acme' (the record differs in another identity field)
             fuzzy = [x for x in fuzzy if sk(x[1]) != sk(m.raw_key)]
             token = token if token is None or sk(token) != sk(m.raw_key) else None
@@ -952,6 +990,7 @@ def match_records(bp: Blueprint, tables: list[Table], bindings: list[Binding], p
                                           f"'{m.raw_key}' is not a known key of {reg.sheet}; it resembles '{cand}'. "
                                           f"Approve an alias to map it.", [f"{t.name}:{m.line}"], region_id=reg.id,
                                           proposal={"rule": "aliases", "scope": reg.id, "alias": {str(m.raw_key): cand}}))
+                claims.setdefault(cand, []).append(excs[-1])
                 continue
             if m.key in new_keys:
                 m.status, m.note = "conflict", "duplicate new key in source"
@@ -965,7 +1004,8 @@ def match_records(bp: Blueprint, tables: list[Table], bindings: list[Binding], p
             authorized = reg.expansion == "authorized" or (policy == "lenient" and reg.expansion == "proposed")
             if reg.group_field and (m.group is None or wk(m.group) not in group_by_norm):
                 if group_readers is None:
-                    group_readers = _column_readers(model, reg, reg.group_field)
+                    gf = next((x for x in reg.fields if x.id == reg.group_field), None)
+                    group_readers = _column_readers(model, reg, gf and gf.col)
                 # a new category goes after the last record, unless categories are laid out in blocks or read by
                 # name elsewhere (a per-category summary would not list it)
                 why = ("it has no category" if wk(m.group) is None else
@@ -999,7 +1039,17 @@ def match_records(bp: Blueprint, tables: list[Table], bindings: list[Binding], p
                                           [f"{t.name}:{m.line}"],
                                           region_id=reg.id, proposal={"rule": "field_bindings"}))
             new_keys.add(m.key)
+        for cand, es in claims.items() if any(len(es) > 1 for es in claims.values()) else ():
+            for e in es if len(es) > 1 else ():          # one old key is renamed to one new key, never to several
+                e.proposal = None
+                e.message = e.message.replace("Approve an alias to map it.", f"So do {len(es) - 1} other new keys; "
+                                              "none is proposed as its alias")
         rm.absent = [r for r in reg.rows if r.row not in matched_rows and r not in rm.unaddressable]
+        if len(same) > 2 and all(same) and b.period not in (None, bp.period.reference) and not rm.absent and all(
+                m.target is not None or m.status == "ignored" for m in rm.matches):    # same records, same values
+            excs.append(PlanException(f"unchanged-{reg.id}", "review", "unchanged",
+                                      f"every value from '{t.name}' for {reg.sheet} equals the reference workbook's "
+                                      f"({len(same)} values): is this last period's data again?", region_id=reg.id))
     # ledger
     for rm in out:
         for m in rm.matches:
@@ -1020,10 +1070,6 @@ _TOTAL = re.compile(r"(?<![a-z])(?:sub ?)?total(?![a-z])", re.I)         # 'Tota
 _CRITERIA = re.compile(r"\b(?:[VHX]?LOOKUP|X?MATCH|(?:SUM|COUNT|AVERAGE|MAX|MIN)IFS?)\s*\(", re.I)
 
 
-def _blank(v) -> bool:
-    return v is None or str(v).strip() == ""
-
-
 def _sums_the_rest(m: RecordMatch, matches: list[RecordMatch]) -> bool:
     """Every value of ``m`` (one at least, not all zero) equals the sum of the other records' values."""
     vals = {fid: v for fid, v in m.values.items() if v is not None}
@@ -1031,9 +1077,10 @@ def _sums_the_rest(m: RecordMatch, matches: list[RecordMatch]) -> bool:
         v == sum((x.values.get(fid) or 0 for x in matches if x is not m), Decimal(0)) for fid, v in vals.items())
 
 
-def _telling_fields(reg: Region, ident: list[str], model, wk) -> list[str] | None:
+def _telling_fields(reg: Region, ident: list[str], model, wk, extra_vals: dict) -> list[str] | None:
     """A key_fields rule under which the region's rows have distinct identities: the current identity plus the first
-    label field (a record's name or number, 'Invoice') whose reference values tell the rows apart."""
+    label field (a record's name or number, 'Invoice') whose reference values tell the rows apart. ``extra_vals``:
+    the reference values of the identity's own fields other than the key and the category."""
     if model is None:
         return None
     for f in reg.fields:
@@ -1041,24 +1088,26 @@ def _telling_fields(reg: Region, ident: list[str], model, wk) -> list[str] | Non
             continue
         vals = {(rr.row, f.id): (ci.value if (ci := model.get(reg.sheet, rr.row, f.col)) is not None else None)
                 for rr in reg.rows}
-        ids = [_row_identity(reg, rr, ident + [f.id], vals, wk) for rr in reg.rows]
+        ids = [_row_identity(reg, rr, ident + [f.id], {**extra_vals, **vals}, wk) for rr in reg.rows]
         if None not in ids and len(set(ids)) == len(ids):
             return ident + [f.id]
     return None
 
 
-def _column_readers(model, reg: Region, fid: str) -> list[str]:
-    """Cells outside the region that look its rows up by the values of field ``fid`` (SUMIFS, lookups, MATCH)."""
+def _column_readers(model, reg: Region, col: int | None, pattern: re.Pattern = _CRITERIA,
+                    skip=frozenset()) -> list[str]:
+    """Cells outside the region whose formula matches ``pattern`` (by default SUMIFS, lookups, MATCH) and reads
+    column ``col`` of its rows: they look its records up by that column's values. Cells on a (sheet, row) in
+    ``skip`` are left out."""
     from ..formulas.references import cell_name
     from ..formulas.translate import references_in
-    f = next((x for x in reg.fields if x.id == fid), None)
     out = []
-    for fs, fr, fc, ci in (model.formula_cells() if model is not None and f is not None else ()):
+    for fs, fr, fc, ci in (model.formula_cells() if model is not None and col else ()):
         text = ci.formula or ""
-        if (fs == reg.sheet and reg.first_row <= fr <= reg.last_row) or not _CRITERIA.search(text):
+        if (fs, fr) in skip or (fs == reg.sheet and reg.first_row <= fr <= reg.last_row) or not pattern.search(text):
             continue
-        if any(ref.resolved_sheet(fs) == reg.sheet and (ref.start.col or 1) <= f.col <= ((ref.end or ref.start).col
-                                                                                           or 16384)
+        if any(ref.resolved_sheet(fs) == reg.sheet and (ref.start.col or 1) <= col <= ((ref.end or ref.start).col
+                                                                                         or 16384)
                and (ref.start.row or 1) <= reg.last_row and ((ref.end or ref.start).row or 1 << 20) >= reg.first_row
                for ref in references_in(text)):
             out.append(f"{fs}!{cell_name(fr, fc)}")
@@ -1102,7 +1151,11 @@ def _fold(header: str, year) -> str:
 
 
 def _distinct_codes(a: str, b: str) -> bool:
-    """'INV-2001' / 'INV-1001', 'SKU-F' / 'SKU-E': codes differing only in digits or a one-letter segment."""
+    """'INV-2001' / 'INV-1001', 'INV26-0001' / 'INV25-0001', 'SKU-F' / 'SKU-E': codes differing in any digit, or
+    only in a one-letter segment, are different records."""
+    da, db = re.findall(r"\d", a), re.findall(r"\d", b)
+    if da and db and da != db:
+        return True
     sa, sb = re.split(r"[\W_]+", a), re.split(r"[\W_]+", b)
     diff = [(x, y) for x, y in zip(sa, sb) if x != y]
     return len(sa) == len(sb) and bool(diff) and all(x.isdigit() and y.isdigit() or len(x) == len(y) == 1

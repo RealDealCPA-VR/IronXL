@@ -38,8 +38,8 @@ _OP_FIELDS: dict[str, dict[str, tuple]] = {
                     "authorized_cells": (list,), "authorization": (dict,)},
     "set_value": {"sheet": _STR, "row": _INT, "col": _INT, "cell": _STR, "value": _OPT_STR, "type": _STR,
                   "reason": _STR, "lineage": (list,), "provenance": (dict,)},
-    "fill_formula": {"sheet": _STR, "row": _INT, "col": _INT, "from_row": _INT, "reason": _STR,
-                     "expected": _OPT_STR},
+    "fill_formula": {"sheet": _STR, "row": _INT, "col": _INT, "from_row": _INT, "from_reference_row": _INT,
+                     "reason": _STR, "expected": _OPT_STR},
     "link_formula": {"sheet": _STR, "row": _INT, "col": _INT, "from_row": _INT, "target_row": _INT,
                      "reason": _STR, "expected": _OPT_STR, "target_key": _OPT_STR},
 }
@@ -47,7 +47,7 @@ _OP_REQUIRED = {
     "insert_rows": {"sheet", "at", "count"},
     "delete_rows": {"sheet", "at", "count", "authorized_cells"},
     "set_value": {"sheet", "row", "col", "value", "type"},
-    "fill_formula": {"sheet", "row", "col", "from_row"},
+    "fill_formula": {"sheet", "row", "col"},
     "link_formula": {"sheet", "row", "col", "from_row", "target_row"},
 }
 VALUE_TYPES = {"number", "text", "blank", "bool"}
@@ -124,7 +124,9 @@ def _validate_op(op) -> list[str]:
     for k in _OP_REQUIRED[kind]:
         if k not in op:
             out.append(f"{kind}: missing {k!r}")
-    for k in ("row", "col", "at", "count", "from_row", "target_row"):
+    if kind == "fill_formula" and ("from_row" in op) == ("from_reference_row" in op):
+        out.append("fill_formula: needs exactly one of 'from_row' and 'from_reference_row'")
+    for k in ("row", "col", "at", "count", "from_row", "from_reference_row", "target_row"):
         if isinstance(op.get(k), int) and not isinstance(op.get(k), bool) and op[k] < 1:
             out.append(f"{kind}.{k} must be >= 1")
     if kind == "set_value" and op.get("type") not in VALUE_TYPES:
