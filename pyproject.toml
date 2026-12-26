@@ -41,6 +41,10 @@ excel = ["pywin32>=306; sys_platform == 'win32'"]
 ironxl = "ironxl.runtime.cli:main"
 ironxl-mcp = "ironxl.runtime.mcp_server:main"
 
+[tool.ruff.lint]
+# the rules are named, not left to the installed ruff's defaults (which grow between versions)
+select = ["E4", "E7", "E9", "F"]
+
 [tool.setuptools.packages.find]
 include = ["ironxl*"]
 
