@@ -78,6 +78,7 @@ class SheetData:
     max_col: int = 0
     is_chartsheet: bool = False
     autofilter: bool = False      # sheet or table autofilter present (hidden rows may be filtered rows)
+    dynamic: set = field(default_factory=set)   # (row, col) of dynamic-array anchors (Excel's spilling formulas)
 
 
 class WorkbookModel:
@@ -141,6 +142,29 @@ class WorkbookModel:
                 if ci.kind == "f":
                     yield sd.name, r, c, ci
 
+    def array_anchors(self) -> dict:
+        """(sheet, row, col) of every array formula -> ((r1, c1, r2, c2) of its result range, dynamic).
+
+        A dynamic array (Excel 365's spilling formula) sizes its range from its result; a legacy (Ctrl+Shift+
+        Enter) array formula has a fixed range. Every other cell of the range holds a stored result only."""
+        out = {}
+        for sd in self.sheets:
+            for (r, c), ci in sd.cells.items():
+                if ci.kind == "f" and ci.formula_type == "array":
+                    out[(sd.name, r, c)] = (array_bounds(ci.array_ref, r, c), (r, c) in sd.dynamic)
+        return out
+
+
+def array_bounds(ref: str | None, row: int, col: int) -> tuple[int, int, int, int]:
+    """(r1, c1, r2, c2) of an array formula's ``ref`` (the anchor alone when it has none)."""
+    from ..formulas.references import split_cell
+    if not ref:
+        return row, col, row, col
+    a, _, b = ref.replace("$", "").partition(":")
+    r1, c1 = split_cell(a)
+    r2, c2 = split_cell(b) if b else (r1, c1)
+    return r1, c1, r2, c2
+
 
 def to_serial(v, date1904: bool) -> float:
     base = dt.datetime(1904, 1, 1) if date1904 else dt.datetime(1899, 12, 30)
@@ -200,10 +224,13 @@ class _CachedValueParser(WorkSheetParser):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.cached: dict[tuple[int, int], tuple[object, str]] = {}
+        self.dynamic: set[tuple[int, int]] = set()
 
     def parse_cell(self, element):
         cell = super().parse_cell(element)
         if cell["data_type"] == "f":
+            if element.get("cm") is not None:          # cell metadata on a formula: Excel's dynamic array
+                self.dynamic.add((cell["row"], cell["column"]))
             col = self.col_counter
             self.data_only = True
             try:
@@ -222,6 +249,7 @@ class _CachedValueWorksheetReader(WorksheetReader):
                                          ws.parent._date_formats, ws.parent._timedelta_formats, rich_text)
         self.tables = []
         ws._ironxl_cached = self.parser.cached
+        ws._ironxl_dynamic = self.parser.dynamic
 
 
 class _ModelReader(_xl_excel.ExcelReader):
@@ -286,6 +314,7 @@ def _load_model(pkg: SafePackage) -> WorkbookModel:
             sheets.append(sd)
             continue
         cached_values = getattr(ws, "_ironxl_cached", {})
+        dynamic = getattr(ws, "_ironxl_dynamic", set())
         sd.protected = bool(ws.protection.sheet)
         sd.merged = [str(r) for r in ws.merged_cells.ranges]
         cells = sd.cells
@@ -296,6 +325,8 @@ def _load_model(pkg: SafePackage) -> WorkbookModel:
             ci = CellInfo(r, c, "blank")
             if isinstance(v, ArrayFormula):
                 ci.kind, ci.formula, ci.formula_type, ci.array_ref = "f", (v.text or "").lstrip("="), "array", v.ref
+                if (r, c) in dynamic:
+                    sd.dynamic.add((r, c))
             elif isinstance(v, DataTableFormula):
                 ci.kind, ci.formula, ci.formula_type = "f", "", "dataTable"
             elif dtype == "f" and isinstance(v, str):
@@ -375,6 +406,7 @@ def _dispose(wb) -> None:
             cells.clear()
         if hasattr(ws, "_ironxl_cached"):
             ws._ironxl_cached = {}
+            ws._ironxl_dynamic = set()
 
 
 def _add_referenced_blanks(model: WorkbookModel) -> None:

@@ -105,8 +105,10 @@ def _name_targets(model, name: str, sheet: str, depth: int = 0) -> list[tuple[st
     return out
 
 
-def build_jobs(model, keys, chunk: int | None = None):
-    """Yield (job, supplied) per chunk, plus a dict of formulas this mode does not cover (with the reason)."""
+def build_jobs(model, keys, chunk: int | None = None, arrays: bool = False):
+    """Yield (job, supplied) per chunk, plus a dict of formulas this mode does not cover (with the reason).
+
+    With ``arrays`` the keys are array formula anchors, and each job returns their whole result."""
     chunk = chunk or CHUNK
     idx = _Index(model)
     uncovered: dict[tuple, str] = {}
@@ -123,8 +125,11 @@ def build_jobs(model, keys, chunk: int | None = None):
         s, r, c = key
         ci = model.get(s, r, c)
         f = ci.formula or ""
-        if ci.formula_type != "normal":
+        if ci.formula_type != ("array" if arrays else "normal"):
             uncovered[key] = f"{ci.formula_type} formula"
+            continue
+        if arrays and "ANCHORARRAY" in f.upper():
+            uncovered[key] = "reads another formula's spilled range (#)"
             continue
         if _DYNAMIC.search(f):
             uncovered[key] = "reference known only at run time"
@@ -171,6 +176,9 @@ def build_jobs(model, keys, chunk: int | None = None):
         if len(cur) >= chunk:
             flush()
     flush()
+    if arrays:
+        for j in jobs:
+            j["array"] = True
     return jobs, uncovered, idx
 
 
@@ -259,6 +267,17 @@ def eval_job(job: dict) -> list[tuple]:
             if cell.func is None:          # not a formula to the engine
                 raise ValueError("engine did not compile a formula")
             res = cell.func(*[arg(k, bounds) for k in cell.inputs])
+            if job.get("array"):          # the whole result, at the size the engine gave it
+                a = np.asarray(replace_empty(res), object)
+                if a.ndim == 0:
+                    a = a.reshape(1, 1)
+                elif a.ndim == 1:
+                    a = a.reshape(1, -1)
+                if a.ndim != 2:
+                    raise ValueError(f"array result of {a.ndim} dimensions")
+                v = ("#ARRAY", a.shape[0], a.shape[1], [[_norm(x) for x in line] for line in a.tolist()])
+                out.append((s, r, c, v, bounds, None))
+                continue
             v = format_output(cell.range.ranges[0], replace_empty(res)).value[0][0]
             out.append((s, r, c, _norm(v), bounds, None))
         except Exception as exc:          # the engine refused this formula: not covered
@@ -470,6 +489,28 @@ def run_local(model, keys, lock, stats: dict | None = None) -> tuple[dict, dict,
     if stats is not None and "workers" in stats:
         stats["worker_peak_mb"] = round(sum(stats.pop("workers").peaks.values()), 1)
     return values, uncovered, time.time() - t0, mode
+
+
+def run_arrays(model, keys, lock) -> tuple[dict, dict, float]:
+    """Recompute array formulas from their precedents' stored values, each at the size of its own result.
+
+    Returns ({anchor: (rows, cols, values)}, uncovered reasons, seconds). Evaluated in-process."""
+    t0 = time.time()
+    jobs, uncovered, idx = build_jobs(model, list(keys), arrays=True)
+    out: dict = {}
+    with lock:
+        for job in jobs:
+            memo: dict = {}
+            for s, r, c, v, bounds, err in eval_job(job):
+                if err:
+                    uncovered[(s, r, c)] = err
+                    continue
+                gap = _complete(idx, job, bounds, memo)
+                if gap:
+                    uncovered[(s, r, c)] = gap
+                    continue
+                out[(s, r, c)] = v[1:]
+    return out, uncovered, time.time() - t0
 
 
 if __name__ == "__main__":

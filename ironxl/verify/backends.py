@@ -49,6 +49,9 @@ class BackendResult:
     worker_peak_mb: float = 0.0                     # summed peak memory of engine worker processes
     uncovered: dict = field(default_factory=dict)   # (sheet, row, col) -> why the engine did not cover it
     open_failed: bool = False                       # Excel itself refused to open the file
+    # array formula anchor (sheet, row, col) -> (kind, rows, cols, values as rows of cells): the whole result
+    # of the formula, with the size the engine itself gave it ("spill" / "array" / "single" as Excel reports)
+    arrays: dict = field(default_factory=dict)
 
 
 # Above this many formulas the formulas engine is run in local-consistency mode (engine_local.py): a
@@ -141,13 +144,18 @@ def run_excel(path: str | Path, model, timeout: float | None = None) -> BackendR
     if why:
         return BackendResult("excel", True, failed=why)
     cells: dict[str, list] = {}
-    for s, r, c, _ci in model.formula_cells():
+    arrays: dict[str, list] = {}
+    for s, r, c, ci in model.formula_cells():
         cells.setdefault(s, []).append([r, c])
-    return excel_compute(path, cells, timeout)
+        if ci.formula_type == "array":
+            arrays.setdefault(s, []).append([r, c])
+    return excel_compute(path, cells, timeout, arrays=arrays)
 
 
-def excel_compute(path: str | Path, cells: dict[str, list], timeout: float | None = None) -> BackendResult:
-    """Recalculate a private copy of ``path`` in a new hidden Excel and return the requested cells' values.
+def excel_compute(path: str | Path, cells: dict[str, list], timeout: float | None = None,
+                  arrays: dict[str, list] | None = None) -> BackendResult:
+    """Recalculate a private copy of ``path`` in a new hidden Excel and return the requested cells' values,
+    and for the requested array formula anchors (``arrays``) their whole result and the range it occupies.
 
     The caller has already refused workbooks that could reach the network or run code (``excel_refusal``)."""
     import json
@@ -162,7 +170,7 @@ def excel_compute(path: str | Path, cells: dict[str, list], timeout: float | Non
         src = Path(tmp) / ("w" + Path(path).suffix.lower())     # a private copy; the output is never opened
         shutil.copyfile(path, src)
         pid_file = Path(tmp) / "excel.pid"
-        req = json.dumps({"path": str(src), "cells": cells, "pid_file": str(pid_file)})
+        req = json.dumps({"path": str(src), "cells": cells, "pid_file": str(pid_file), "arrays": arrays or {}})
         proc = subprocess.Popen([sys.executable, *EXCEL_WORKER], stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=root)
         try:
@@ -194,8 +202,23 @@ def excel_compute(path: str | Path, cells: dict[str, list], timeout: float | Non
                     res.uncovered[(sheet, r, c)] = f"Excel returned an unsupported value type {v}"
             else:
                 res.values[(sheet, r, c)] = v
+    for sheet, items in (reply.get("arrays") or {}).items():
+        for r, c, kind, rows, cols, block in items:
+            if kind in ("foreign", "too_large"):
+                res.uncovered[(sheet, r, c)] = (f"array result of {rows} x {cols} cells is too large to read back"
+                                                if kind == "too_large" else "not the anchor of its array range")
+                continue
+            vals = [[(v["error"] if "error" in v else _UNSUPPORTED) if isinstance(v, dict) else v for v in line]
+                    for line in block]
+            if any(v is _UNSUPPORTED for line in vals for v in line):
+                res.uncovered[(sheet, r, c)] = "Excel returned an unsupported value type in the array result"
+                continue
+            res.arrays[(sheet, r, c)] = (kind, rows, cols, vals)
     res.seconds = time.time() - t0
     return res
+
+
+_UNSUPPORTED = object()
 
 
 def _end_excel(pid_file: Path, grace: float = 30.0) -> None:
@@ -399,6 +422,32 @@ def run_formulas_local(model, keys, cyclic=frozenset()) -> BackendResult:
     return res
 
 
+def run_formulas_arrays(model, anchors, cyclic=frozenset()) -> BackendResult:
+    """Each array formula's whole result as the ``formulas`` engine computes it from its precedents' stored
+    values, at the size of the engine's own result (its whole-workbook mode fits results into the stored range,
+    so it cannot tell whether a spill has the right size)."""
+    res = BackendResult("formulas", True, mode="array formulas: local consistency")
+    try:
+        with _FORMULAS_LOCK:
+            os.environ.setdefault("TQDM_DISABLE", "1")
+            import formulas  # noqa: F401
+    except Exception as exc:
+        return BackendResult("formulas", False, failed=f"not installed: {exc}")
+    from . import engine_local
+    todo = [k for k in anchors if k not in cyclic]
+    try:
+        arrays, uncovered, res.seconds = engine_local.run_arrays(model, todo, _FORMULAS_LOCK)
+    except Exception as exc:
+        res.failed = f"{type(exc).__name__}: {exc}"
+        return res
+    for k in anchors:
+        if k in cyclic:
+            uncovered[k] = "on a circular reference"
+    res.arrays = {k: ("computed", rows, cols, vals) for k, (rows, cols, vals) in arrays.items()}
+    res.uncovered = uncovered
+    return res
+
+
 def run(name: str, path: str | Path, sheet_names: list[str], model=None, cyclic=frozenset()) -> BackendResult:
     if name == "formulas":
         if model is not None:
@@ -417,4 +466,4 @@ def run(name: str, path: str | Path, sheet_names: list[str], model=None, cyclic=
     return BackendResult(name, False, failed="unknown backend")
 
 
-__all__ = ["available", "run", "BackendResult", "is_error", "ERRORS", "soffice_path", "excel_path", "excel_enabled", "excel_compute"]
+__all__ = ["available", "run", "run_formulas_arrays", "BackendResult", "is_error", "ERRORS", "soffice_path", "excel_path", "excel_enabled", "excel_compute"]

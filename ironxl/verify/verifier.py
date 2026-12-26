@@ -258,6 +258,10 @@ def verify(output_path: str | Path, plan: Plan, bundle: Bundle, *, run_id: str |
     # 4. cell parity: untouched cells identical, formulas translated independently and compared exactly ----
     cell_fail, style_fail, unsupported, formulas_changed = [], [], [], 0
     mapped_out: set[tuple[str, int, int]] = set()
+    # stored results of array formulas (every cell of an array's range but its formula's own): they are checked
+    # with their formula by the numerical checks, not as constants
+    ref_anchors, out_anchors = ref_model.array_anchors(), out_model.array_anchors()
+    ref_members, out_members = _array_members(ref_anchors), _array_members(out_anchors)
     for sd in ref_model.sheets:
         osd = out_model.by_name.get(sd.name)
         if osd is None:
@@ -271,10 +275,31 @@ def verify(output_path: str | Path, plan: Plan, bundle: Bundle, *, run_id: str |
             mapped_out.add(key)
             oc = osd.cells.get((fr, c))
             loc = f"{sd.name}!{cell_name(fr, c)}"
-            if oc is not None and ci.style_key != oc.style_key:
+            if oc is not None and ci.style_key != oc.style_key and \
+                    not (ci.style_key == "" and key in out_members):   # a cell a spill grew into, not stored before
                 style_fail.append(f"{loc}: style changed")
             if key in planned:
                 continue
+            if (sd.name, r, c) in ref_members:
+                if key not in out_members and oc is not None and oc.kind != "blank":
+                    cell_fail.append(f"{loc}: stale array result {oc.value!r} left outside its formula's range")
+                continue
+            if key in out_members:
+                if ci.kind != "blank":
+                    cell_fail.append(f"{loc}: {ci.value if ci.kind != 'f' else ci.formula!r} overwritten by the "
+                                     f"result of the array formula at {_loc(out_members[key])}")
+                continue
+            if (sd.name, r, c) in ref_anchors and ci.kind == "f":
+                (r1, c1, r2, c2), dyn = ref_anchors[(sd.name, r, c)]
+                oa = out_anchors.get(key)
+                if oa is None or oa[1] != dyn:
+                    cell_fail.append(f"{loc}: {'dynamic ' if dyn else ''}array formula is no longer one")
+                    continue
+                (o1, d1, o2, d2), _ = oa
+                if not dyn and (o2 - o1, d2 - d1) != (r2 - r1, c2 - c1):
+                    cell_fail.append(f"{loc}: array formula range resized from {ci.array_ref} to "
+                                     f"{osd.cells[(fr, c)].array_ref}")
+                    continue
             if ci.kind == "f":
                 if oc is None or oc.kind != "f":
                     cell_fail.append(f"{loc}: formula {ci.formula!r} overwritten by {None if oc is None else oc.value!r}")
@@ -296,7 +321,7 @@ def verify(output_path: str | Path, plan: Plan, bundle: Bundle, *, run_id: str |
                     cell_fail.append(f"{loc}: {None if oc is None else oc.value!r} != reference {ci.value!r}")
         for (r, c), oc in osd.cells.items():
             key = (sd.name, r, c)
-            if key in mapped_out or key in planned:
+            if key in mapped_out or key in planned or key in out_members:
                 continue
             if oc.kind != "blank":
                 cell_fail.append(f"{sd.name}!{cell_name(r, c)}: unplanned content {oc.value or oc.formula!r}")
@@ -599,34 +624,44 @@ def _numerical(rep, out_path, out_model, ref_model, fmap, backends, incomplete, 
     elif xl is not None and not xl.failed:
         rep.checks.append(Check("excel_opens", "Opens in Microsoft Excel", "pass",
                                 f"opened read-only and recalculated by {xl.mode}"))
+    anchors = out_model.array_anchors()
+    members = _array_members(anchors)
     # results that depend on when or where the workbook is calculated: the stored value is a snapshot
     unrepeatable = {k for k, info in graph.formulas.items() if UNREPEATABLE_FUNCS.intersection(info.functions)}
     if unrepeatable:
-        unrepeatable |= graph.downstream(unrepeatable)
-    mismatch, uncovered, new_err, excel_only, arrays = [], set(), [], [], []
+        unrepeatable = _downstream(graph, unrepeatable, anchors) | unrepeatable
+    mismatch, uncovered, new_err, excel_only, not_evidence = [], set(), [], [], []
     agreed: dict = {}
     ref_errs = _ref_errors(ref_model, fmap)
+    xl_good = next((res for res in good if res.name == "excel"), None)
+    arr = _arrays(rep, out_model, formula_cells, anchors, members, graph, chosen, good, xl_good, unrepeatable,
+                  mismatch, uncovered, excel_only, not_evidence)
     for (s, r, c), ci in formula_cells.items():
         loc = f"{s}!{cell_name(r, c)}"
         if (s, r, c) in unrepeatable:
             continue
-        if ci.formula_type == "array" and ci.array_ref and ":" in ci.array_ref and \
-                ci.array_ref.split(":")[0] != ci.array_ref.split(":")[1]:
-            uncovered.add(loc)             # only the first cell of an array result is recomputed: the rest of
-            arrays.append(loc)             # its range (and the range's size) is not checked
         vals = [(res.name, res.values[(s, r, c)]) for res in good if (s, r, c) in res.values]
-        if not vals:
-            uncovered.add(loc)
-            continue
-        for name, v in vals:
-            if ci.cached is None:
+        if (s, r, c) in anchors:
+            if (s, r, c) in arr["agreed"]:
+                agreed[(s, r, c)] = arr["agreed"][(s, r, c)]
+            vals = [(n, v) for n, v in vals if n == "excel"]      # for the error check below only
+        else:
+            if xl_good is not None and (s, r, c) in xl_good.values:
+                vals, dropped = _drop_unsupported(vals, xl_good.values[(s, r, c)])
+                not_evidence.extend(f"{loc}: {d}" for d in dropped)
+            if not vals:
                 uncovered.add(loc)
-            elif not _same(v, ci.cached):
-                mismatch.append(f"{loc}: cached {ci.cached!r} but {name} computes {v!r}")
-        if (s, r, c) in outside and all(name == "excel" for name, _v in vals):
-            uncovered.add(loc)             # Excel may have supplied this result: it cannot also certify it
-            excel_only.append(loc)
-        agreed[(s, r, c)] = vals[0][1]
+                continue
+        if (s, r, c) not in anchors:
+            for name, v in vals:
+                if ci.cached is None:
+                    uncovered.add(loc)
+                elif not _same(v, ci.cached):
+                    mismatch.append(f"{loc}: cached {ci.cached!r} but {name} computes {v!r}")
+            if (s, r, c) in outside and all(name == "excel" for name, _v in vals):
+                uncovered.add(loc)             # Excel may have supplied this result: it cannot also certify it
+                excel_only.append(loc)
+            agreed[(s, r, c)] = vals[0][1]
         errs = [str(v).upper() for _n, v in vals if isinstance(v, str) and B.is_error(v)]
         if errs and ref_errs.get((s, r, c)) != errs[0]:
             new_err.append(f"{loc}: evaluates to {errs[0]} (not an error in the reference)")
@@ -642,9 +677,16 @@ def _numerical(rep, out_path, out_model, ref_model, fmap, backends, incomplete, 
         if excel_only:
             detail += (f" ({len(excel_only)} computed only by Excel, which may also have supplied the stored "
                        "result: a second engine must agree)")
-    if arrays:
-        detail += (f"; {len(arrays)} array formulas fill more than one cell: only their first cell is "
-                   "recomputed, so they are not certified")
+    if anchors and good:
+        detail += (f"; {len(anchors)} array formulas ({arr['cells']} result cells): {arr['checked']} checked whole "
+                   f"(size and every cell) by a second engine")
+        if arr["excel_only"]:
+            detail += f", {arr['excel_only']} computed only by Excel (no second engine computes them: review)"
+        if arr["open"]:
+            detail += f", {arr['open']} not checked"
+    if not_evidence:
+        detail += (f"; {len(not_evidence)} results where the formulas engine returns an error and Excel a "
+                   "result were not taken as evidence (functions it does not support)")
     if unrepeatable:
         detail += (f"; {len(unrepeatable)} depend on TODAY/NOW/RAND/CELL/INFO: their result is set when the "
                    "workbook is calculated, so it is not compared (the formulas themselves are checked exactly)")
@@ -664,8 +706,194 @@ def _numerical(rep, out_path, out_model, ref_model, fmap, backends, incomplete, 
                 "status": {"pass": "verified", "warn": "partial", "fail": "failed"}[status],
                 "evaluated": len(formula_cells) - len(uncovered) - len(unrepeatable),
                 "unverifiable": len(uncovered), "unrepeatable": len(unrepeatable), "excel_only": len(excel_only),
+                "arrays": {"formulas": len(anchors), "result_cells": arr["cells"], "checked": arr["checked"],
+                           "excel_only": arr["excel_only"], "not_checked": arr["open"]},
+                "not_evidence": not_evidence[:50],
                 "mismatches": len(mismatch), "full_calc_on_load": True}
     return agreed
+
+
+def _loc(key) -> str:
+    return f"{key[0]}!{cell_name(key[1], key[2])}"
+
+
+def _array_members(anchors: dict) -> dict:
+    """Every stored-result cell of every array formula (its range but the formula's own cell) -> the formula."""
+    out = {}
+    for (s, r, c), ((r1, c1, r2, c2), _dyn) in anchors.items():
+        for rr in range(r1, r2 + 1):
+            for cc in range(c1, c2 + 1):
+                if (rr, cc) != (r, c):
+                    out[(s, rr, cc)] = (s, r, c)
+    return out
+
+
+def _downstream(graph, seeds: set, anchors: dict) -> set:
+    """graph.downstream, also following array formulas to whatever reads their stored results."""
+    out = graph.downstream(seeds)
+    seen: set = set()
+    while True:
+        fresh = set()
+        for a in ((out | seeds) & anchors.keys()) - seen:
+            seen.add(a)
+            (r1, c1, r2, c2), _dyn = anchors[a]
+            fresh |= {(a[0], r, c) for r in range(r1, r2 + 1) for c in range(c1, c2 + 1)} - {a}
+        if not fresh:
+            return out
+        out |= graph.downstream(fresh)
+
+
+def _self_reading(graph, anchors: dict) -> set:
+    """Array formulas on a cycle once their stored results count as their own (one that reads, directly or
+    through other formulas, a cell of its own range): local consistency proves nothing there."""
+    members = _array_members(anchors)
+    region = _downstream(graph, set(anchors), anchors) | set(anchors)
+
+    def succ(k):
+        out = [d for d in graph.dependents_of_cell(k) if d in region]
+        if k in anchors:
+            for m, a in members.items():
+                if a == k:
+                    out.extend(d for d in graph.dependents_of_cell(m) if d in region)
+        return out
+    index, low, on, stack, cyclic, counter = {}, {}, set(), [], set(), 0
+    for root in region:
+        if root in index:
+            continue
+        work = [(root, iter(succ(root)))]
+        index[root] = low[root] = counter
+        counter += 1
+        stack.append(root)
+        on.add(root)
+        while work:
+            node, it = work[-1]
+            nxt = next(it, None)
+            if nxt is not None:
+                if nxt not in index:
+                    index[nxt] = low[nxt] = counter
+                    counter += 1
+                    stack.append(nxt)
+                    on.add(nxt)
+                    work.append((nxt, iter(succ(nxt))))
+                elif nxt in on:
+                    low[node] = min(low[node], index[nxt])
+                continue
+            work.pop()
+            if work:
+                low[work[-1][0]] = min(low[work[-1][0]], low[node])
+            if low[node] == index[node]:
+                comp = []
+                while True:
+                    w = stack.pop()
+                    on.discard(w)
+                    comp.append(w)
+                    if w == node:
+                        break
+                if len(comp) > 1 or node in succ(node):
+                    cyclic |= set(comp) & anchors.keys()
+    return cyclic
+
+
+def _drop_unsupported(vals: list, excel_value) -> tuple[list, list]:
+    """An error from the formulas engine where Excel computes something else is the engine's limitation (a
+    function it does not support), not evidence either way: Excel is the reference implementation."""
+    keep, dropped = [], []
+    for name, v in vals:
+        if name == "formulas" and B.is_error(v) and not _same(v, excel_value):
+            dropped.append(f"formulas returns {v} where Excel computes {excel_value!r}")
+        else:
+            keep.append((name, v))
+    return keep, dropped
+
+
+def _fit(rows: int, cols: int, vals: list, h: int, w: int) -> list:
+    """A result placed in a legacy array formula's fixed range, as Excel does: a single row or column is
+    repeated across the range, anything beyond the result is #N/A."""
+    out = []
+    for i in range(h):
+        line = []
+        for j in range(w):
+            ii = 0 if rows == 1 else i
+            jj = 0 if cols == 1 else j
+            line.append(vals[ii][jj] if ii < rows and jj < cols else "#N/A")
+        out.append(line)
+    return out
+
+
+def _arrays(rep, out_model, formula_cells, anchors, members, graph, chosen, good, xl, unrepeatable,
+            mismatch, uncovered, excel_only, not_evidence) -> dict:
+    """Array formulas: the whole stored result (the range's size and every cell in it) against each engine.
+
+    Excel supplied these results (the writer's engine computes none), so Excel alone never certifies one: the
+    formulas engine must compute the same result itself, from the formula's precedents, at the size of its
+    own result (a dynamic array) or placed in the formula's fixed range (a legacy array formula)."""
+    out = {"agreed": {}, "cells": 0, "checked": 0, "excel_only": 0, "open": 0}
+    if not anchors:
+        return out
+    fa = None
+    if "formulas" in chosen and any(res.name == "formulas" for res in good):
+        cyclic = _self_reading(graph, anchors)
+        fa = B.run_formulas_arrays(out_model, list(anchors), cyclic)
+        if fa.failed or not fa.available:
+            fa = None
+    for key, ((r1, c1, r2, c2), dyn) in anchors.items():
+        s, r, c = key
+        loc = _loc(key)
+        h, w = r2 - r1 + 1, c2 - c1 + 1
+        out["cells"] += h * w
+        if key in unrepeatable:
+            continue
+        ci = formula_cells[key]
+        if ci.cached is None:              # left for Excel to compute when the file is opened
+            uncovered.add(loc)
+            out["open"] += 1
+            continue
+        stored = [[ci.cached if (i, j) == (0, 0) else out_model.cell(s, r1 + i, c1 + j).value for j in range(w)]
+                  for i in range(h)]
+        results = []
+        if xl is not None and key in xl.arrays:
+            results.append(("excel", xl.arrays[key]))
+        if fa is not None and key in fa.arrays:
+            results.append(("formulas", fa.arrays[key]))
+        xl_res = next((res for name, res in results if name == "excel"), None)
+        evidence, bad = [], []
+        for name, (_kind, rows, cols, vals) in results:
+            if not dyn:
+                vals, rows, cols = _fit(rows, cols, vals, h, w), h, w
+            diffs = []
+            if (rows, cols) != (h, w):
+                diffs.append(f"{loc}: stored result fills {cell_name(r1, c1)}:{cell_name(r2, c2)} ({h} x {w}) but "
+                             f"{name} spills {rows} x {cols} ({cell_name(r, c)}:{cell_name(r + rows - 1, c + cols - 1)})")
+            for i in range(min(rows, h)):
+                for j in range(min(cols, w)):
+                    if not _same(vals[i][j], stored[i][j]):
+                        diffs.append(f"{s}!{cell_name(r1 + i, c1 + j)}: stored {stored[i][j]!r} but {name} computes "
+                                     f"{vals[i][j]!r} (array formula at {loc})")
+            if name == "formulas" and diffs and xl_res is not None and \
+                    any(B.is_error(v) for line in vals for v in line):
+                not_evidence.append(f"{loc}: formulas returns an error in the array result where Excel computes "
+                                    "another (a function it does not support)")
+                continue
+            if diffs:
+                bad.extend(diffs)
+            else:
+                evidence.append(name)
+        mismatch.extend(bad[:20])
+        if bad:
+            continue
+        if any(n != "excel" for n in evidence):
+            out["checked"] += 1
+            out["agreed"][key] = ci.cached
+        else:
+            uncovered.add(loc)
+            if evidence:
+                excel_only.append(loc)
+                out["excel_only"] += 1
+            else:
+                out["open"] += 1
+                why = (fa.uncovered.get(key) if fa is not None else None) or "no engine computed its whole result"
+                rep.calc.setdefault("array_not_covered", {})[loc] = why
+    return out
 
 
 def _excel_refuses(raw: bytes) -> bool:

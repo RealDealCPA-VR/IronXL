@@ -251,8 +251,14 @@ With Excel present:
 
 Without Excel, nothing changes except that such results are left for review. Either way, formulas built on
 TODAY/NOW/RAND/CELL/INFO are not compared with their stored result (two correct calculations on different days
-differ); the formulas themselves are checked exactly. Array formulas that fill several cells, including spills
-such as SORT or FILTER, are never certified, because only their first cell is recomputed.
+differ); the formulas themselves are checked exactly.
+
+**Spills and array formulas.** When the data feeding a spill (FILTER, UNIQUE, SORT, …) or a legacy array formula
+changes, Excel supplies the whole result: every cell, and for a spill its new size. A spill that shrinks leaves
+its old cells empty, one that grows never lands on other content, and anything that reads the spilled cells is
+recomputed. The `formulas` engine must then compute the same whole result itself, at the size of its own result,
+or the array goes to review: FILTER, UNIQUE, SORTBY, TRANSPOSE, TAKE/DROP and array arithmetic can be certified;
+SEQUENCE and some SORT forms cannot. Without Excel, the stale results are removed and the array goes to review.
 Details: [docs/security.md](docs/security.md).
 
 Exit codes: **0** verified · **2** review · **3** unsupported or unsafe · **4** verification failure · **5** I/O or invalid input.
@@ -321,18 +327,20 @@ ended `verified` (structural, semantic and numerical). Two consecutive runs:
 | 1,000,006 | 45.8–45.9 s | 29.9–30.6 s | 127.7–136.0 s | 203.4–212.5 s | 2,930 + 638 MiB (3.48 GiB) |
 
 With Microsoft Excel joining every verification (the default where it is installed): 100k recreate+verify
-15.8–18.9 s, total 22.4–27.0 s; 1M recreate+verify 135.1 s, total 216.4 s, 3,169 MiB main. Excel itself
-recalculates and returns all 200,003 results in 4–6 s, peaking at 289 MiB.
+15.5–22.6 s over six v0.9.0 runs (two above 20 s; v0.8.0 measured 18.9–22.0 s in runs alternating with them the
+same day, so this is the machine, not the spill work), total 21.7–31.3 s; 1M recreate+verify 171.1 s, total
+276.5 s, 3,172 + 638 MiB. Excel itself recalculates and returns all 200,003 results in 4–6 s, peaking at 289 MiB.
 
-All PRD performance targets are met on this machine: 100k-cell compile ≤30 s, 100k recreate+verify ≤20 s, and a
-million cells in under 5 minutes and 4 GB, engine workers included. Details in
+The PRD performance targets are met on this machine without Excel: 100k-cell compile ≤30 s, 100k recreate+verify
+≤20 s, and a million cells in under 5 minutes and 4 GB, engine workers included. With Excel joining, the 100k
+recreate+verify target is met in most runs but not reliably (above). Details in
 [docs/quality-gates.md](docs/quality-gates.md#benchmarks).
 
 <img src="docs/assets/divider.svg" width="100%" alt="">
 
 ## ✦ Status, honestly
 
-IronXL **v0.8.0** passes **239 tests** (unit, golden, end-to-end, adversarial, mutation, differential and Hypothesis
+IronXL **v0.9.0** passes **259 tests** (unit, golden, end-to-end, adversarial, mutation, differential and Hypothesis
 property tests) on Windows, macOS and Linux × Python 3.10–3.13, plus a CI job that recomputes outputs in
 **LibreOffice**, and the whole suite also passes on a Windows desktop with **Microsoft Excel** joining every
 verification. The design goal is that IronXL never produces a confidently wrong workbook: what it cannot establish
@@ -343,8 +351,8 @@ independently, it sends to review.
   reading of the source files. 16 kinds of seeded corruption are each caught.
 - **Measured:** mapping precision is 100% on 800 synthetic cases (0 wrong bindings; 18% of held-out cases go to review).
 - **Not done:** Microsoft Excel is tested on a Windows desktop only (CI runners have no Office; Mac Excel untested).
-  Spilled and multi-cell array results are not recomputed beyond their first cell (they go to review). Column
-  insertion and partial-row shifts fail closed.
+  Spills only Excel computes (SEQUENCE, some SORT forms) go to review, and rows are not inserted or deleted on a
+  sheet holding a spill. Column insertion and partial-row shifts fail closed.
   Crosstab, transposed and multi-row-header regions are not detected. There is no client blueprint library or
   semantic assist.
 

@@ -1,4 +1,4 @@
-# Quality gates: honest status (v0.8.0)
+# Quality gates: honest status (v0.9.0)
 
 The PRD's thresholds are *release acceptance targets*. This page reports what is measured today, on which fixtures,
 and what is not yet measured. Nothing here is a claim beyond the evidence listed. Per-capability evidence is in
@@ -14,7 +14,7 @@ and what is not yet measured. Nothing here is a claim beyond the evidence listed
 | Formulas | reference equivalence; zero new `#REF!`; independent recomputation | **Met on project fixtures** for the supported function set; others are *unverifiable* → review | `test_formulas.py`, `test_formula_functions.py` (hand-computed ground truth + differential vs `formulas`) |
 | Fidelity | unchanged styles; new rows match their exemplar; objects point where they should | **Met on project fixtures** | verifier `style_parity`, `objects`; mutations `style_changed`, `chart_series_ref`, `defined_name_ref`, `cf_sqref`, `dv_sqref` |
 | Integrity | certified Excel-compatible backend; verifier catches seeded corruption | **Met with `formulas`, LibreOffice and Microsoft Excel.** 16 seeded corruptions plus tampered caches are each caught by the named check. LibreOffice headless recomputes the outputs in CI (`native calculation · LibreOffice` job). Microsoft Excel 16 (Windows desktop, used automatically where installed) certifies correct outputs, catches a tampered cache and fails outputs it refuses to open; the whole suite passes with Excel joining every verification. Results Excel supplies are certified only when a second engine agrees. Excel runs locally only: CI runners have no Office | `test_verifier_mutations.py`, `.github/workflows/ci.yml` |
-| Performance | 100k cells compile ≤30 s; recreate+verify ≤20 s; 1M cells ≤5 min, <4 GB | **Met on the benchmark workbook, with and without Excel.** 100k: compile 3.6 s, recreate+verify 12.8–13.2 s (15.8–18.9 s with Excel). 1M: 203–213 s end to end (216 s with Excel), peak 2,930 MiB main + 638 MiB engine workers (3.48 GiB; 3,169 + 638 MiB with Excel, whose own peak is 289 MiB). Every run verified on all three axes | `benchmarks/bench.py`, table below |
+| Performance | 100k cells compile ≤30 s; recreate+verify ≤20 s; 1M cells ≤5 min, <4 GB | **Met on the benchmark workbook without Excel; with Excel the 100k recreate+verify target is met in most runs, not reliably** (15.5–22.6 s over six v0.9.0 runs, two above 20 s; v0.8.0 18.9–22.0 s alternating with them). 100k: compile 3.6 s, recreate+verify 12.8–13.2 s (15.8–18.9 s with Excel when v0.8.0 was measured). 1M: 203–213 s end to end (216 s with Excel), peak 2,930 MiB main + 638 MiB engine workers (3.48 GiB; 3,169 + 638 MiB with Excel, whose own peak is 289 MiB). Every run verified on all three axes | `benchmarks/bench.py`, table below |
 | Reliability/security | no source mutation, no macro/network execution, unsafe input rejected, deterministic replay, no unverified publication, green on Win/macOS/Linux | **Met on project fixtures.** CI: Windows, macOS, Linux × Python 3.10–3.13, plus the LibreOffice job | `test_security.py`, `test_p0_safety.py`, `test_interfaces.py`, `test_batch.py`, `test_export.py` |
 
 ## Benchmarks
@@ -38,6 +38,16 @@ With Microsoft Excel joining every verification (v0.8.0, the default where Excel
 | 20,000 | 100,006 | 3.86 / 5.41 s | 2.74 / 2.71 s | 15.80 / 18.90 s | 13.31 / 11.74 s | 22.4 / 27.0 s | 371 + 539 MiB | verified |
 | 200,000 | 1,000,006 | 52.10 s | 29.19 s | 135.07 s | 83.64 s | 216.4 s | 3,169 + 638 MiB | verified |
 
+v0.9.0 (spills), with Excel, a busier day on the same machine:
+
+| Accounts | Workbook cells | learn | plan | recreate+verify | re-verify | total | peak memory (main + workers) | result |
+|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 20,000 | 100,006 | 3.62–5.26 s | 2.57–3.65 s | 15.51–22.58 s (6 runs) | 10.87–19.07 s | 21.7–31.3 s | 371 + 541 MiB | verified |
+| 200,000 | 1,000,006 | 64.39 s | 41.01 s | 171.08 s | 103.35 s | 276.5 s | 3,172 + 638 MiB | verified |
+
+Alternating 100k runs of v0.8.0 and v0.9.0 the same day: recreate+verify 21.99 / 19.06 / 18.92 s (v0.8.0) against
+17.19 / 17.27 / 22.08 s (v0.9.0): no measurable cost from the spill work; the spread is the machine.
+
 Against the PRD targets: **100k-cell compile ≤30 s: met (3.6 s). 100k recreate+verify ≤20 s: met (13 s).
 1M cells ≤5 min: met (203–213 s). <4 GB: met (3,568 MiB = 3.48 GiB = 3.74 GB, workers included).** Identical runs on
 this machine have differed by up to about 30% (antivirus scanning of multi-hundred-MB files, boost clocks); the
@@ -49,7 +59,8 @@ What got it there (0.5.0 → 0.6.0 at 1M cells: learn+plan+recreate 704 s → 20
   precedents' cached values, in worker processes) instead of building one graph of the whole workbook. Sound by
   induction over the acyclic graph; the engine's own parse decides what a formula reads, and a formula is certified
   only if every non-empty cell in those ranges was supplied. Not covered → review: cycles, INDIRECT/OFFSET/CELL/INFO,
-  arrays, data tables, external and 3-D references, precedents without a cached value.
+  data tables, external and 3-D references, precedents without a cached value. Array formulas are always checked
+  this way (in every workbook size), whole: each one's result at the size the engine gives it (0.9.0).
 - One openpyxl parse per workbook instead of two; style attributes cached per style and shared between cells.
 - Blueprint I/O streamed and byte-identical (semantic hashes and plan seals unchanged); history kept compressed
   until a rollback reads it; records with slots and shared strings.

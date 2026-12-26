@@ -33,8 +33,10 @@ MATRIX: dict[str, tuple[str, str, bool]] = {
     "tables": (CAP_EDITABLE, "table ranges translated; structured references are name-based", False),
     "table_parts": (CAP_EDITABLE, "see tables", False),
     "shared_formulas": (CAP_EDITABLE, "de-shared into equivalent individual formulas before edits", False),
-    "array_formulas": (CAP_EDITABLE, "ranges translated; edits splitting an array are blocked", False),
-    "dynamic_array_formulas": (CAP_PRESERVE, "spill behaviour needs a certified backend to remap", True),
+    "array_formulas": (CAP_EDITABLE, "ranges translated; edits splitting an array are blocked; results recalculated "
+                       "by Excel and checked whole by a second engine", False),
+    "dynamic_array_formulas": (CAP_PRESERVE, "spills recalculated by Excel (every cell and the spill size) and "
+                               "checked by a second engine; rows are not inserted or deleted on their sheet", True),
     "data_table_formulas": (CAP_PRESERVE, "what-if data tables cannot be remapped safely", True),
     "comments": (CAP_EDITABLE, "note anchors shifted in comments and VML parts", False),
     "vml_drawings": (CAP_EDITABLE, "note shape anchors shifted", False),

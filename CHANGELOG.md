@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.9.0 — 2026-12-25
+
+Spills and array formulas are recalculated and checked whole (0.8.0 sent every multi-cell array to review).
+
+- **Excel supplies the whole array result.** When the data feeding a spill (FILTER, UNIQUE, SORT, …) or a legacy
+  array formula changes, Excel computes it on a private draft and IronXL stores every cell of the result, resizing
+  a spill to the size Excel gave it. A spill that shrinks leaves its old cells empty; a spill is never written over
+  other content (Excel reports #SPILL! there, and verification fails). Formulas that read the spilled cells are
+  recomputed, including ones reading cells a spill only reaches after it grew.
+- **A second engine checks it.** The `formulas` engine recomputes each array formula from its precedents, at the
+  size of its own result, and every cell and the spill size must match. Excel alone never certifies an array
+  result (it supplied it): spills `formulas` cannot compute (SEQUENCE, SORT with an omitted argument) go to review.
+  Array formulas that read their own result are never certified this way.
+- **New verifier rules:** a stored result left outside its formula's range fails (`cell_parity`), as does a spill
+  laid over other content; a legacy array formula's range may not change size; a spill of the wrong size or with
+  a wrong cell fails (`calculation`). Where the `formulas` engine returns an error and Excel a result (a function
+  it does not support), that is no longer a mismatch: it is not evidence either way.
+- **Without Excel**, the stale results of a recalculated array are removed (never left in place) and the array,
+  and what reads it, go to review.
+- **Fixed (also affected 0.8.0's fill):** errors Excel cannot store as plain codes (#SPILL!, #CALC!, #FIELD!, …)
+  were written as such, producing a file Excel refuses to open. They are now left for Excel to compute on open.
+- Cells a spill grows into keep the grid's format (row or column style).
+
 ## 0.8.0 — 2026-12-25
 
 Excel is the primary target. Found by running workbooks saved by Excel itself through IronXL:

@@ -105,28 +105,59 @@ def execute(plan: Plan, bundle: Bundle, output: str | Path, *, bundle_path: str 
                           plan.status != "ready", p.log.to_dict())
 
 
+_FILL_ROUNDS = 3
+
+
 def _fill_from_excel(p: Patcher) -> dict:
-    """Have Excel compute the results the built-in engine could not, on a private draft, and store them."""
+    """Have Excel compute the results the built-in engine could not, on a private draft, and store them.
+
+    Array formulas get their whole result and, for a dynamic array, the size Excel gave it. When a spill grew
+    or shrank, what reads the cells it now reaches (or no longer reaches) is recomputed; anything the
+    built-in engine cannot compute then goes back to Excel (a few rounds at most). Whatever is still not
+    computed is left without a stored result (review), never with a stale one."""
     import tempfile
     from ..adapters.package import SafePackage
     from ..inventory.cells import load_model
     from ..verify import backends as B
-    keys = sorted(set(p.uncomputed))
-    with tempfile.TemporaryDirectory(prefix="ironxl-fill-") as tmp:
-        draft = Path(tmp) / "draft.xlsx"
-        data = p.save_bytes()
-        draft.write_bytes(data)
-        why = B.excel_refusal(draft, load_model(SafePackage(data, name="draft.xlsx")))
-        if why:
-            return {"requested": len(keys), "filled": 0, "refused": why}
-        cells: dict[str, list] = {}
-        for s, r, c in keys:
-            cells.setdefault(s, []).append([r, c])
-        res = B.excel_compute(draft, cells)
-    if res.failed:
-        return {"requested": len(keys), "filled": 0, "failed": res.failed}
-    filled = p.fill_caches({k: res.values[k] for k in keys if k in res.values})
-    return {"requested": len(keys), "filled": filled, "engine": res.mode}
+    report: dict = {"requested": 0, "filled": 0, "arrays_filled": 0, "rounds": 0}
+    done: set = set()
+    while p.uncomputed and report["rounds"] < _FILL_ROUNDS:
+        report["rounds"] += 1
+        keys = sorted(set(p.uncomputed))
+        anchors = p.array_anchors()
+        with tempfile.TemporaryDirectory(prefix="ironxl-fill-") as tmp:
+            draft = Path(tmp) / "draft.xlsx"
+            data = p.save_bytes()
+            draft.write_bytes(data)
+            why = B.excel_refusal(draft, load_model(SafePackage(data, name="draft.xlsx")))
+            if why:
+                report.update(requested=report["requested"] + len(keys), refused=why)
+                break
+            cells: dict[str, list] = {}
+            arrays: dict[str, list] = {}
+            for s, r, c in keys:
+                cells.setdefault(s, []).append([r, c])
+                if (s, r, c) in anchors:
+                    arrays.setdefault(s, []).append([r, c])
+            res = B.excel_compute(draft, cells, arrays=arrays) if arrays else B.excel_compute(draft, cells)
+        report["requested"] += len(keys)
+        if res.failed:
+            report["failed"] = res.failed
+            break
+        report["engine"] = res.mode
+        report["filled"] += p.fill_caches({k: res.values[k] for k in keys
+                                           if k in res.values and k not in anchors})
+        n, changed = p.fill_spills({k: res.arrays[k] for k in keys if k in anchors and k in res.arrays})
+        report["arrays_filled"] += n
+        report["filled"] += n
+        done |= set(keys)                  # Excel recalculated the whole workbook: these results are final
+        p.uncomputed = []
+        if changed:
+            p.refresh_after_spills(changed, done)
+    left = sorted(set(p.uncomputed))
+    if left:
+        report["not_filled"] = len(left)
+    return report
 
 
 def _formula_at(p: Patcher, sheet: str, row: int, col: int) -> str | None:

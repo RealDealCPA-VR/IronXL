@@ -1,5 +1,5 @@
-"""Workbooks as Excel writes them: TODAY/NOW/RAND, LET/LAMBDA, array results, results only Excel can compute,
-and files Excel will not open.
+"""Workbooks as Excel writes them: TODAY/NOW/RAND, LET/LAMBDA, results only Excel can compute, and files Excel
+will not open (array results: test_spills.py).
 
 Everything here runs on every platform with a stand-in for Excel; the tests marked ``real_excel`` repeat the
 important cases against Microsoft Excel itself (Windows with Excel, IRONXL_EXCEL=1).
@@ -16,7 +16,6 @@ from pathlib import Path
 
 import openpyxl
 import pytest
-from openpyxl.worksheet.formula import ArrayFormula
 
 import generator as G
 import ironxl
@@ -54,14 +53,12 @@ def _with_caches(path: Path, part: str, caches: dict[str, str]) -> None:
     path.write_bytes(out.getvalue())
 
 
-def _reference(tmp_path: Path, calc: dict[str, str], caches: dict[str, str], array: tuple | None = None) -> Path:
+def _reference(tmp_path: Path, calc: dict[str, str], caches: dict[str, str]) -> Path:
     ref = G.flat_table(tmp_path / "flat.xlsx", n=5)
     wb = openpyxl.load_workbook(ref)
     ws = wb.create_sheet("Calc")
     for addr, f in calc.items():
         ws[addr] = f
-    if array:
-        ws[array[0]] = ArrayFormula(array[1], array[2])
     wb.save(ref)
     _with_caches(ref, "xl/worksheets/sheet2.xml", caches)
     return ref
@@ -136,17 +133,6 @@ def _copy_with(src, dst, part, old, new):
                 assert text.count(old) == 1, (old, text[:2000])
                 data = text.replace(old, new).encode()
             zout.writestr(info, data)
-
-
-# --- array results ---------------------------------------------------------------------------------------
-
-def test_array_result_over_several_cells_is_never_certified(tmp_path):
-    ref = _reference(tmp_path, {"A1": "=SUM(Data!D2:D6)"}, {"A1": str(OLD_TOTAL), "C1": "18"},
-                     array=("C1", "C1:C2", "=Data!B6:B7"))
-    _p, res = _run(tmp_path, ref, backends=["formulas"])
-    c = _checks(res.report)
-    assert res.report.status != "verified"
-    assert "array formulas fill more than one cell" in c["calculation"].detail and "Calc!C1" in c["calculation"].items
 
 
 # --- Excel supplies results the writer cannot compute ---------------------------------------------------

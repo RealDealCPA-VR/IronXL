@@ -227,6 +227,13 @@ class Patcher:
             s = self._style_of(root, *style_from)
             if s:
                 cel.set("s", s)
+        old = cel.find(q("f"))
+        if old is not None and old.get("t") == "array":
+            r1, c1, r2, c2 = _ref_bounds(old.get("ref"), r, c)
+            if cel.get("cm") is None and (r1, c1) != (r2, c2):
+                raise UnsupportedOperationError(f"{sheet}!{cell_name(r, c)}: replacing part of the array formula "
+                                                f"{old.get('ref')} (Excel refuses to change part of an array)")
+            self._clear_range(sheet, r1, c1, r2, c2, keep=(r, c))      # its spilled results go with it
         self._clear_content(cel)
         f = etree.SubElement(cel, q("f"))
         f.text = formula
@@ -671,21 +678,73 @@ class Patcher:
         whenever anything changed so Excel recalculates on open. With ``unrepeatable`` the results of
         TODAY/NOW/RAND/CELL/INFO formulas (and what depends on them) are refreshed too: their stored values
         are then removed here and supplied by Excel (``fill_caches``).
+
+        An array formula that must be recalculated takes its whole result with it: the stored results in the
+        rest of its range are removed too (never left stale), and so is every cache computed from them. The
+        built-in engine computes no array results; Excel supplies them (``fill_spills``).
         """
-        src = PatchedSource(self)
-        graph = DependencyGraph()
-        for (sheet, r, c), cel in src.formula_elements():
-            graph.add(analyse_formula((sheet, r, c), src.formula_text(cel), src.defined_name))
+        src, graph = self._calc_state()
         seeds = set(self.log.changed_cells) | set(self._formula_cells_changed) | (extra_dirty or set())
         if unrepeatable:
             seeds |= {k for k, info in graph.formulas.items() if UNREPEATABLE_FUNCS.intersection(info.functions)}
         dirty = {k for k in seeds if k in graph.formulas} | graph.downstream(seeds)
         if self.log.rows_inserted or self.log.rows_deleted:
             dirty |= set(self._formula_cells_changed)
-        ev = Evaluator(src)
         stats = {"evaluated": 0, "unverifiable": 0, "dirty": len(dirty), "kept_original_cache": 0,
-                 "unverifiable_cells": []}
-        self.uncomputed = []         # (sheet, row, col) whose result the built-in engine cannot compute
+                 "unverifiable_cells": [], "spill_cells_cleared": 0}
+        self.uncomputed = self._recompute(src, graph, dirty, stats)
+        stats["dirty"] = stats.pop("_dirty", len(dirty))
+        stats["kept_original_cache"] = len(graph.formulas) - stats["dirty"]
+        if self.log.parts_modified:
+            self._set_full_calc()
+        self.log.calc = stats
+        return stats
+
+    def _calc_state(self):
+        src = PatchedSource(self)
+        graph = DependencyGraph()
+        for (sheet, r, c), cel in src.formula_elements():
+            graph.add(analyse_formula((sheet, r, c), src.graph_text(cel), src.defined_name))
+        return src, graph
+
+    def array_anchors(self, src=None) -> dict:
+        """(sheet, row, col) of every array formula -> ((r1, c1, r2, c2) of its range, dynamic)."""
+        src = src or PatchedSource(self)
+        out = {}
+        for key, cel in src.formula_elements():
+            f = cel.find(q("f"))
+            if f.get("t") == "array":
+                out[key] = (_ref_bounds(f.get("ref"), key[1], key[2]), cel.get("cm") is not None)
+        return out
+
+    def _recompute(self, src, graph, dirty: set, stats: dict) -> list:
+        """Recompute ``dirty`` formulas (plus everything that reads the results of a dirty array formula);
+        returns those the built-in engine could not compute."""
+        anchors = self.array_anchors(src)
+        pending: set = set()                 # stored results of dirty array formulas: removed, not read
+        seen: set = set()
+        while True:
+            fresh = set()
+            for a in (dirty & anchors.keys()) - seen:
+                seen.add(a)
+                (r1, c1, r2, c2), _dyn = anchors[a]
+                fresh |= {(a[0], r, c) for r in range(r1, r2 + 1) for c in range(c1, c2 + 1)} - {a}
+            fresh -= pending
+            if not fresh:
+                break
+            pending |= fresh
+            dirty |= graph.downstream(fresh)
+        for sheet, r, c in sorted(pending):
+            if (sheet, r, c) in self.log.changed_cells:      # planned content: left for Excel to judge
+                continue
+            cel = src.element(sheet, r, c)
+            if cel is not None and cel.find(q("f")) is None and self._clear_result(cel):
+                stats["spill_cells_cleared"] = stats.get("spill_cells_cleared", 0) + 1
+                self.touch(self.sheets[sheet]["part"])
+        src.pending = pending
+        stats["_dirty"] = stats.get("_dirty", 0) + len(dirty)
+        ev = Evaluator(src)
+        uncomputed = []                      # (sheet, row, col) whose result the built-in engine cannot compute
         for key in sorted(dirty):
             sheet, r, c = key
             cel = src.element(sheet, r, c)
@@ -694,23 +753,46 @@ class Patcher:
             try:
                 val = ev.value(sheet, r, c)
                 _write_cache(cel, val)
-                stats["evaluated"] += 1
+                stats["evaluated"] = stats.get("evaluated", 0) + 1
             except (Unverifiable, CircularReference) as exc:
                 v = cel.find(q("v"))
                 if v is not None:
                     cel.remove(v)
                 if cel.get("t") in ("str", "b", "e", "n"):
                     del cel.attrib["t"]
-                stats["unverifiable"] += 1
-                stats["unverifiable_cells"].append({"cell": f"{sheet}!{cell_name(r, c)}", "reason": str(exc)})
+                stats["unverifiable"] = stats.get("unverifiable", 0) + 1
+                stats.setdefault("unverifiable_cells", []).append({"cell": f"{sheet}!{cell_name(r, c)}",
+                                                                    "reason": str(exc)})
                 if isinstance(exc, Unverifiable):     # a circular reference has no single result to supply
-                    self.uncomputed.append(key)
+                    uncomputed.append(key)
             self.touch(self.sheets[sheet]["part"])
-        stats["kept_original_cache"] = len(graph.formulas) - len(dirty)
-        if self.log.parts_modified:
-            self._set_full_calc()
-        self.log.calc = stats
-        return stats
+        return uncomputed
+
+    @staticmethod
+    def _clear_result(cel) -> bool:
+        """Remove a stored (spilled) result from a value cell, keeping its style. True if there was one."""
+        had = False
+        for child in list(cel):
+            if etree.QName(child).localname in ("v", "is"):
+                cel.remove(child)
+                had = True
+        if "t" in cel.attrib:
+            del cel.attrib["t"]
+        return had
+
+    def _clear_range(self, sheet: str, r1: int, c1: int, r2: int, c2: int, keep=None) -> None:
+        root = self.sheet_root(sheet)
+        for r in range(r1, r2 + 1):
+            row = self._row(root, r, create=False)
+            if row is None:
+                continue
+            for c in range(c1, c2 + 1):
+                if (r, c) == keep:
+                    continue
+                cel = self._cell(row, r, c, create=False)
+                if cel is not None and cel.find(q("f")) is None and self._clear_result(cel):
+                    self.log.changed_cells.add((sheet, r, c))
+        self.touch(self.sheets[sheet]["part"])
 
     def fill_caches(self, values: dict) -> int:
         """Store externally computed results (``{(sheet, row, col): value}``; errors as '#N/A'-style text)
@@ -721,12 +803,85 @@ class Patcher:
             cel = src.element(sheet, r, c)
             if cel is None or cel.find(q("f")) is None:
                 continue
-            if isinstance(val, str) and val.startswith("#") and val.upper() in _ERROR_CODES:
-                val = ExcelError(val.upper())
+            val = _external(val)
             _write_cache(cel, val)
             self.touch(self.sheets[sheet]["part"])
-            n += 1
+            n += _storable(val)
         return n
+
+    def fill_spills(self, results: dict) -> tuple[int, set]:
+        """Store the whole result of array formulas as Excel computed it.
+
+        ``results``: {anchor: (kind, rows, cols, values)} from ``excel_compute``. A dynamic array's range is
+        resized to its result (cells it no longer reaches are left empty); a legacy array formula keeps its
+        fixed range. A result that would land on any content other than the formula's own stored results is
+        not written (Excel itself reports #SPILL! there). Returns (formulas filled, cells whose stored value
+        changed or may have changed)."""
+        src = PatchedSource(self)
+        anchors = self.array_anchors(src)
+        n, changed, sheets = 0, set(), set()
+        for key, (kind, rows, cols, vals) in results.items():
+            if key not in anchors or rows < 1 or cols < 1:
+                continue
+            sheet, r, c = key
+            (r1, c1, r2, c2), dynamic = anchors[key]
+            if not dynamic and (rows, cols) != (r2 - r1 + 1, c2 - c1 + 1):
+                continue                     # a legacy array's range is fixed: a different size is not its own
+            old = {(rr, cc) for rr in range(r1, r2 + 1) for cc in range(c1, c2 + 1)}
+            new = {(r + i, c + j) for i in range(rows) for j in range(cols)}
+            blocked = False
+            for rr, cc in new - old:
+                cel = src.element(sheet, rr, cc)
+                if cel is not None and (cel.find(q("f")) is not None or cel.find(q("v")) is not None
+                                        or cel.find(q("is")) is not None):
+                    blocked = True
+                    break
+            if blocked:
+                continue
+            root = self.sheet_root(sheet)
+            anchor = src.element(sheet, r, c)
+            _write_cache(anchor, _external(vals[0][0]))
+            f = anchor.find(q("f"))
+            f.set("ref", cell_name(r, c) if rows == cols == 1 else
+                  f"{cell_name(r, c)}:{cell_name(r + rows - 1, c + cols - 1)}")
+            for i in range(rows):
+                for j in range(cols):
+                    if i == j == 0:
+                        continue
+                    row = self._row(root, r + i)
+                    cel = self._cell(row, r + i, c + j, create=False)
+                    if cel is None:                # a cell the spill now reaches: it keeps the grid's format
+                        st = self._style_of(root, r + i, c + j) or _col_style(root, c + j)
+                        cel = self._cell(row, r + i, c + j)
+                        if st:
+                            cel.set("s", st)
+                    if cel.find(q("f")) is not None:
+                        continue
+                    _write_result(cel, _external(vals[i][j]))
+            for rr, cc in old - new:
+                row = self._row(root, rr, create=False)
+                cel = self._cell(row, rr, cc, create=False) if row is not None else None
+                if cel is not None and cel.find(q("f")) is None:
+                    self._clear_result(cel)
+            changed |= {(sheet, rr, cc) for rr, cc in (old | new) - {(r, c)}}
+            sheets.add(sheet)
+            self.touch(self.sheets[sheet]["part"])
+            n += 1
+        for sheet in sheets:
+            self._update_dimension(self.sheet_root(sheet))
+        self._invalidate_rows()
+        return n, changed
+
+    def refresh_after_spills(self, changed: set, done: set) -> dict:
+        """Recompute what reads cells whose stored value a filled array result changed (a spill that grew
+        reaches cells the first pass read as empty); ``done`` holds results Excel already supplied. Sets
+        ``uncomputed`` to what the built-in engine could not compute."""
+        src, graph = self._calc_state()
+        dirty = graph.downstream(changed) - done
+        stats = self.log.calc
+        self.uncomputed = self._recompute(src, graph, dirty, stats) if dirty else []
+        stats.pop("_dirty", None)
+        return stats
 
     def _set_full_calc(self) -> None:
         wb = self.tree(self.wb_part)
@@ -783,7 +938,71 @@ _ERROR_CODES = {"#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/
                 "#CONNECT!", "#BLOCKED!", "#UNKNOWN!", "#FIELD!", "#CALC!"}
 
 
+def _ref_bounds(ref: str | None, row: int, col: int) -> tuple[int, int, int, int]:
+    if not ref:
+        return row, col, row, col
+    a, _, b = ref.replace("$", "").partition(":")
+    r1, c1 = split_cell(a)
+    r2, c2 = split_cell(b) if b else (r1, c1)
+    return r1, c1, r2, c2
+
+
+def _col_style(root, col: int) -> str | None:
+    cols = root.find(q("cols"))
+    for el in (cols if cols is not None else []):
+        if int(el.get("min", 0)) <= col <= int(el.get("max", 0)):
+            return el.get("style")
+    return None
+
+
+def _external(val):
+    """A value from an external engine: error codes arrive as '#N/A'-style text."""
+    if isinstance(val, str) and val.startswith("#") and val.upper() in _ERROR_CODES:
+        return ExcelError(val.upper())
+    return val
+
+
+def _write_result(cel, val) -> None:
+    """A spilled result in a value cell (no formula): text inline, never interpreted as a formula."""
+    for child in list(cel):
+        if etree.QName(child).localname in ("v", "is"):
+            cel.remove(child)
+    if "t" in cel.attrib:
+        del cel.attrib["t"]
+    if val is None or not _storable(val):
+        return
+    if isinstance(val, bool):
+        cel.set("t", "b")
+        etree.SubElement(cel, q("v")).text = "1" if val else "0"
+    elif isinstance(val, ExcelError):
+        cel.set("t", "e")
+        etree.SubElement(cel, q("v")).text = val.code
+    elif isinstance(val, str):
+        cel.set("t", "inlineStr")
+        t = etree.SubElement(etree.SubElement(cel, q("is")), q("t"))
+        t.text = _xml_safe(val)
+        if t.text != t.text.strip() or "\n" in t.text:
+            t.set(XML_SPACE, "preserve")
+    else:
+        etree.SubElement(cel, q("v")).text = _num_text(val)
+
+
+# error values a cell can store as such; newer ones (#SPILL!, #CALC!, #FIELD!, ...) Excel stores as #VALUE! with
+# rich-value metadata, and a file holding them as plain codes is one Excel refuses to open
+_STORABLE_ERRORS = {"#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A", "#GETTING_DATA"}
+
+
+def _storable(val) -> bool:
+    return not (isinstance(val, ExcelError) and val.code.upper() not in _STORABLE_ERRORS)
+
+
 def _write_cache(cel, val) -> None:
+    if not _storable(val):               # no stored result: Excel computes it when the file is opened
+        for child in cel.findall(q("v")):
+            cel.remove(child)
+        if "t" in cel.attrib:
+            del cel.attrib["t"]
+        return
     v = cel.find(q("v"))
     if v is None:
         v = etree.SubElement(cel, q("v"))
@@ -810,6 +1029,7 @@ class PatchedSource:
 
     def __init__(self, p: Patcher):
         self.p = p
+        self.pending: set = set()
         self._index: dict[str, dict[tuple[int, int], etree._Element]] = {}
         self._bounds: dict[str, tuple[int, int]] = {}
         wb = p.tree(p.wb_part)
@@ -856,7 +1076,17 @@ class PatchedSource:
             return "__IRONXL_ARRAY__()"
         return f.text or ""
 
+    @staticmethod
+    def graph_text(cel) -> str:
+        """Formula text for dependency analysis: array formulas read their real precedents."""
+        f = cel.find(q("f"))
+        if f.get("t") == "dataTable":
+            return "__IRONXL_ARRAY__()"
+        return f.text or ""
+
     def cell(self, sheet, r, c) -> Cell:
+        if (sheet, r, c) in self.pending:
+            raise Unverifiable(f"{sheet}!{cell_name(r, c)} holds the result of an array formula being recalculated")
         cel = self.element(sheet, r, c)
         if cel is None:
             return Cell(None, None)

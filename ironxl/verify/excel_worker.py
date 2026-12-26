@@ -3,9 +3,15 @@
 Run by ``backends.run_excel`` as ``python -m ironxl.verify.excel_worker``; never imported by the parent for
 automation. Reads one JSON request on stdin, writes one JSON reply on stdout:
 
-    request: {"path": <private copy of the workbook>, "cells": {sheet: [[row, col], ...]}, "pid_file": <path>}
-    reply:   {"values": {sheet: [[row, col, value], ...]}, "excel_version": "...", "opened_as": "..."}
+    request: {"path": <private copy of the workbook>, "cells": {sheet: [[row, col], ...]}, "pid_file": <path>,
+              "arrays": {sheet: [[row, col], ...]}}                    (array formula anchors; optional)
+    reply:   {"values": {sheet: [[row, col, value], ...]}, "excel_version": "...", "opened_as": "...",
+              "arrays": {sheet: [[row, col, kind, rows, cols, [[value, ...], ...]], ...]}}
              or {"error": "..."}
+
+For an array anchor, ``kind`` is "spill" (a dynamic array and the range it spilled to), "array" (a legacy
+array formula and its fixed range) or "single" (a dynamic array whose result is one value, or whose spill is
+blocked: its value is then #SPILL!).
 
 Excel is started as a separate, hidden instance (never the user's running Excel), with macros forced off,
 events and alerts off, and links never updated. The workbook is opened read-only, fully recalculated
@@ -25,6 +31,7 @@ _XL_ERRORS = {2000: "#NULL!", 2007: "#DIV/0!", 2015: "#VALUE!", 2023: "#REF!", 2
 
 _MSO_AUTOMATION_SECURITY_FORCE_DISABLE = 3
 _BLOCK_CELLS = 250_000          # cells per bulk read
+_MAX_ARRAY_CELLS = 2_000_000    # result cells read back per array formula (a larger one is reported, not read)
 
 
 def _value(v):
@@ -63,6 +70,28 @@ def _read(ws, keys: list[list[int]]) -> list[list]:
                 out.append([r, c, _value(line[c - c1])])
         i = j
     return out
+
+
+def _array(ws, r: int, c: int) -> list:
+    """[row, col, kind, rows, cols, values] for the array formula anchored at (r, c)."""
+    cell = ws.Cells(r, c)
+    kind, rng = "single", cell
+    try:
+        if cell.HasSpill:                       # Excel 365: the range a dynamic array spilled to
+            kind, rng = "spill", cell.SpillingToRange
+    except Exception:                           # older Excel has no dynamic arrays
+        pass
+    if kind == "single" and cell.HasArray:
+        kind, rng = "array", cell.CurrentArray
+    if rng.Row != r or rng.Column != c:         # not this formula's own range
+        return [r, c, "foreign", 0, 0, []]
+    rows, cols = int(rng.Rows.Count), int(rng.Columns.Count)
+    if rows * cols > _MAX_ARRAY_CELLS:
+        return [r, c, "too_large", rows, cols, []]
+    block = rng.Value2
+    if not isinstance(block, tuple):
+        block = ((block,),)
+    return [r, c, kind, rows, cols, [[_value(v) for v in line] for line in block]]
 
 
 def _peak_mb(pid) -> float:
@@ -121,7 +150,12 @@ def main() -> int:
             if ws is None:
                 continue
             values[sheet] = _read(ws, keys)
-        reply = {"values": values, "excel_version": str(xl.Version), "opened_as": opened_as,
+        arrays = {}
+        for sheet, keys in (req.get("arrays") or {}).items():
+            ws = names.get(sheet)
+            if ws is not None:
+                arrays[sheet] = [_array(ws, r, c) for r, c in keys]
+        reply = {"values": values, "arrays": arrays, "excel_version": str(xl.Version), "opened_as": opened_as,
                  "excel_peak_mb": _peak_mb(pid)}
     except Exception as exc:          # nothing is verified by a run that did not complete
         reply = {"error": f"{type(exc).__name__}: {exc}"[:500]}
