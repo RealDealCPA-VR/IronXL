@@ -4,7 +4,6 @@ import threading
 import urllib.parse
 import urllib.request
 
-import generator as G
 import pytest
 
 from ironxl.runtime import cli, mcp_server
@@ -46,7 +45,7 @@ def test_cli_verification_failure_exit_code(tmp_path, amended, data2026):
     p = ironxl.plan(amended, [data2026["tb_full"], data2026["monthly"]], period="2026", out=tmp_path / "p.json")
     res = ironxl.recreate(p, tmp_path / "ok.xlsx")
     # verifying an output against the wrong plan must fail (exit 4)
-    p_other = ironxl.plan(amended, [data2026["tb"], data2026["monthly"]], period="2026", out=tmp_path / "other.json")
+    ironxl.plan(amended, [data2026["tb"], data2026["monthly"]], period="2026", out=tmp_path / "other.json")
     assert run("verify", res.output_path, "--plan", tmp_path / "other.json") == 4
 
 

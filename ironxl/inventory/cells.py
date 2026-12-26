@@ -17,11 +17,11 @@ import openpyxl.reader.excel as _xl_excel
 from openpyxl.worksheet._reader import WorksheetReader, WorkSheetParser
 from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
 
-from ..adapters.package import SafePackage
+from ..adapters.package import SafePackage, declares_dtd
 from ..runtime.resources import building
 from ..errors import InvalidInputError, UnsafeInputError
 from ..formulas.evaluator import Cell, ExcelError
-from ..formulas.references import cell_name, parse_ref
+from ..formulas.references import parse_ref
 
 
 STYLE_ATTRS = ("number_format", "style_key", "bold", "italic", "font_size", "indent", "fill", "border_top",
@@ -89,7 +89,6 @@ class WorkbookModel:
         self.by_name = {s.name: s for s in sheets}
         self.names = names           # (lower name, scope sheet or None) -> text
         self.date1904 = date1904
-        self.use_cached_for_inputs = True
 
     # CellSource -------------------------------------------------------------------------------
     def cell(self, sheet: str, row: int, col: int) -> Cell:
@@ -179,26 +178,14 @@ def scan_xml_safety(pkg: SafePackage) -> None:
     for name in pkg.order:
         low = name.lower()
         if low.endswith((".xml", ".rels", ".vml")):
-            data = pkg.read(name)
-            head = data[:65536].lower()
-            if b"<!doctype" in head or b"<!entity" in head:
+            if declares_dtd(pkg.read(name)):
                 raise UnsafeInputError(f"part {name} declares a DTD/entities; refusing to load",
                                        details={"part": name})
 
 
-def _style_key(c, cache: dict | None = None) -> str:
-    """Content hash of a cell's effective style. Cells sharing an identical style array share the computed
-    key (the content, not the index, is hashed, so keys compare across workbooks)."""
-    if cache is not None:
-        try:
-            sid = tuple(c._style)
-        except Exception:
-            sid = None
-        if sid is not None:
-            k = cache.get(sid)
-            if k is None:
-                k = cache[sid] = _style_key(c)
-            return k
+def _style_key(c) -> str:
+    """Content hash of a cell's effective style (the content, not the index, is hashed, so keys compare across
+    workbooks)."""
     try:
         parts = (repr(c.font), repr(c.fill), repr(c.border), c.number_format, repr(c.alignment),
                  repr(c.protection))
@@ -423,10 +410,6 @@ def _add_referenced_blanks(model: WorkbookModel) -> None:
             key = (ref.start.row, ref.start.col)
             if key not in sd.cells:
                 sd.cells[key] = CellInfo(key[0], key[1], "blank")
-
-
-def describe_cell(sheet: str, ci: CellInfo) -> str:
-    return f"{sheet}!{cell_name(ci.row, ci.col)}"
 
 
 __all__ = ["CellInfo", "SheetData", "WorkbookModel", "load_model", "to_serial", "parse_ref"]

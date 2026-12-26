@@ -145,7 +145,8 @@ def test_a_host_that_freezes_or_disables_gc_is_left_alone():
     try:
         before = gc.get_freeze_count()
         R.bulk(R.retain)()
-        assert gc.get_freeze_count() == before  # neither extended nor unfrozen
+        after = gc.get_freeze_count()     # frozen objects freed meanwhile may lower it, never raise it
+        assert 0 < after <= before        # neither extended nor unfrozen
     finally:
         gc.unfreeze()
     gc.disable()

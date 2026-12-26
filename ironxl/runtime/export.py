@@ -4,9 +4,12 @@ A normal ``.ixl`` bundle is data-bearing: it embeds the byte-exact reference wor
 records cell values. ``export_sanitized`` produces a template bundle that carries structure, formulas,
 styles and positional objects but no client data:
 
-level ``values``  every numeric constant becomes 0, every cached formula result is removed (the workbook is
-                  flagged to recalculate on open), chart caches are zeroed, comments and document properties
-                  are redacted and external hyperlink targets replaced. Labels (account names, headers) stay
+level ``values``  every numeric constant becomes 0: in cells, and as literals in formulas and defined names
+                  (small whole numbers, structural arguments such as ROUND digits, are kept); date constants
+                  are blanked, every cached formula result is removed (the workbook is flagged to recalculate
+                  on open), chart caches are zeroed, comments, page headers and footers, validation messages
+                  and document properties are redacted, the thumbnail is dropped and external hyperlink
+                  targets replaced. Labels (account names, headers) stay
                   so the template can still be matched against another client's data.
 level ``labels``  additionally replaces every text label, formula string literal, list-validation item and
                   chart category with a keyed pseudonym (random per export, not reversible). Period tokens
@@ -20,6 +23,7 @@ links, VBA, embedded objects, query connections, custom XML) are refused rather 
 """
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import hmac
 import io
@@ -70,16 +74,53 @@ class _Pseudo:
         return self.map[s]
 
 
-def _formula_strings(text: str, pseudo: _Pseudo) -> str:
-    """Replace string literals in a formula, leaving every other character untouched."""
-    out, pos = [], 0
-    for m in re.finditer(r'"((?:[^"]|"")*)"', text):
-        lit = m.group(1).replace('""', '"')
-        out.append(text[pos:m.start()])
-        out.append('"' + pseudo(lit).replace('"', '""') + '"')
-        pos = m.end()
-    out.append(text[pos:])
-    return "".join(out)
+# a numeric literal that is a small whole number is a structural argument (ROUND digits, a column index, a
+# month): kept, so the template still computes. Every other numeric literal is a value.
+def _is_value(f: float) -> bool:
+    return not (f.is_integer() and abs(f) < 100)
+
+
+_ARRAY_ITEM = re.compile(r'"(?:[^"]|"")*"|[^,;{}"]+')
+
+
+def _literals(text: str) -> list[str]:
+    """The numeric literals of a formula, array constants included (formula text the tokenizer cannot read
+    yields none)."""
+    try:
+        toks = T.tokenize(text)
+    except T.TokenizeError:
+        return []
+    out = [t.text for t in toks if t.kind == T.NUMBER]
+    for t in toks:
+        if t.kind == T.ARRAY:
+            out += [m.group(0) for m in _ARRAY_ITEM.finditer(t.text) if _as_float(m.group(0)) is not None]
+    return out
+
+
+def _scrub(text: str, labels: bool, pseudo: _Pseudo) -> str:
+    """Formula text with its numeric literals zeroed and, at level ``labels``, its string literals replaced."""
+    def num(s):
+        f = _as_float(s)
+        return "0" if f is not None and _is_value(f) else s
+
+    def lit(s):
+        return '"' + pseudo(s[1:-1].replace('""', '"')).replace('"', '""') + '"' if labels else s
+    try:
+        toks = T.tokenize(text)
+    except T.TokenizeError as exc:
+        raise ExportRefused(f"cannot read formula {text[:40]!r}, export refused") from exc
+    for t in toks:
+        if t.kind == T.NUMBER:
+            t.text = num(t.text)
+        elif t.kind == T.TEXT:
+            t.text = lit(t.text)
+        elif t.kind == T.ARRAY:
+            t.text = _ARRAY_ITEM.sub(lambda m: lit(m.group(0)) if m.group(0).startswith('"') else num(m.group(0)),
+                                     t.text)
+    return T.render(toks)
+
+
+_HEADER_FOOTER = ("oddHeader", "oddFooter", "evenHeader", "evenFooter", "firstHeader", "firstFooter")
 
 
 def sanitize_package(raw: bytes, level: str) -> tuple[bytes, _Pseudo]:
@@ -93,8 +134,10 @@ def sanitize_package(raw: bytes, level: str) -> tuple[bytes, _Pseudo]:
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zout:
         for info in zin.infolist():
-            data = zin.read(info.filename)
             n = info.filename
+            if n.startswith("docProps/thumbnail"):       # a picture of the sheet: dropped with its relationship
+                continue
+            data = zin.read(n)
             if n.endswith((".xml", ".rels", ".vml")):
                 try:
                     root = etree.fromstring(data, parser=etree.XMLParser(resolve_entities=False, no_network=True,
@@ -126,12 +169,16 @@ def _sanitize_part(n: str, root, labels: bool, pseudo: _Pseudo) -> bool:
             if f is not None:
                 if v is not None:
                     c.remove(v)
-                if t in ("str", "b", "e", "n"):
+                if t in ("str", "b", "e", "n", "d"):
                     del c.attrib["t"]
-                if labels and f.text:
-                    f.text = _formula_strings(f.text, pseudo)
+                if f.text:
+                    f.text = _scrub(f.text, labels, pseudo)
             elif t in (None, "n") and v is not None:
                 v.text = "0"
+            elif t == "d":                               # an ISO date constant: blanked
+                if v is not None:
+                    c.remove(v)
+                del c.attrib["t"]
             elif t == "inlineStr" and labels:
                 is_ = c.find(_q(M, "is"))
                 text = "".join(x.text or "" for x in is_.iter(_q(M, "t"))) if is_ is not None else ""
@@ -147,20 +194,28 @@ def _sanitize_part(n: str, root, labels: bool, pseudo: _Pseudo) -> bool:
                     if el is not None and el.text and el.text.startswith('"'):
                         items = el.text.strip('"').split(",")
                         el.text = '"' + ",".join(pseudo(i) for i in items) + '"'
-            for cf in root.iter(_q(M, "formula")):
-                if cf.text:
-                    cf.text = _formula_strings(cf.text, pseudo)
+        for cf in root.iter(_q(M, "formula")):
+            if cf.text:
+                cf.text = _scrub(cf.text, labels, pseudo)
+        for tag in _HEADER_FOOTER:                       # free text, like comments: redacted at both levels
+            for el in root.iter(_q(M, tag)):
+                el.text = ""
+        for dv in root.iter(_q(M, "dataValidation")):
+            for attr in ("promptTitle", "prompt", "errorTitle", "error"):
+                if dv.get(attr) is not None:
+                    dv.set(attr, "")
         for hl in root.iter(_q(M, "hyperlink")):
             for attr in ("display", "tooltip"):
                 if hl.get(attr) is not None:
                     hl.set(attr, "[redacted]")
         return True
-    if n.startswith("xl/tables/") and labels:
-        for col in root.iter(_q(M, "tableColumn")):
-            col.set("name", pseudo(col.get("name") or ""))
+    if n.startswith("xl/tables/"):
+        if labels:
+            for col in root.iter(_q(M, "tableColumn")):
+                col.set("name", pseudo(col.get("name") or ""))
         for el in root.iter(_q(M, "calculatedColumnFormula")):
             if el.text:
-                el.text = _formula_strings(el.text, pseudo)
+                el.text = _scrub(el.text, labels, pseudo)
         return True
     if n.startswith("xl/charts/chart"):
         for cache in root.iter(_q(C, "numCache")):
@@ -191,12 +246,27 @@ def _sanitize_part(n: str, root, labels: bool, pseudo: _Pseudo) -> bool:
         return True
     if n.endswith(".rels"):
         hit = False
-        for rel in root:
-            if rel.get("TargetMode") == "External":
+        for rel in list(root):
+            if (rel.get("Type") or "").endswith("/thumbnail"):
+                root.remove(rel)
+                hit = True
+            elif rel.get("TargetMode") == "External":
                 rel.set("Target", "https://redacted.invalid/")
                 hit = True
         return hit
-    if n == "docProps/core.xml" or n == "docProps/app.xml" or n == "docProps/custom.xml":
+    if n == "[Content_Types].xml":
+        for el in list(root):
+            if (el.get("PartName") or "").startswith("/docProps/thumbnail"):
+                root.remove(el)
+        return True
+    if n == "docProps/custom.xml":                   # every custom property value, whatever its type
+        for el in root.iter("{http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes}*"):
+            if len(el) == 0:
+                local = el.tag.rsplit("}", 1)[-1]
+                el.text = {"bool": "false", "filetime": "1900-01-01T00:00:00Z", "date": "1900-01-01T00:00:00Z",
+                           "lpstr": "", "lpwstr": "", "bstr": "", "clsid": el.text}.get(local, "0")
+        return True
+    if n == "docProps/core.xml" or n == "docProps/app.xml":
         for el in root.iter():
             if not isinstance(el.tag, str) or el.text is None or len(el):
                 continue
@@ -207,6 +277,11 @@ def _sanitize_part(n: str, root, labels: bool, pseudo: _Pseudo) -> bool:
                     el.text = ""
         return True
     if n == "xl/workbook.xml":
+        for dn in root.iter(_q(M, "definedName")):
+            if dn.text:                                  # Rate = 0.0725, {0.0725} or 48000+2500 are values
+                dn.text = _scrub(dn.text, labels, pseudo)
+            if dn.get("comment") is not None:
+                dn.set("comment", "")
         calc = root.find(_q(M, "calcPr"))
         if calc is None:
             calc = etree.SubElement(root, _q(M, "calcPr"))
@@ -221,12 +296,23 @@ def _confidential(raw: bytes, level: str) -> tuple[set[float], set[str], list[st
     nums, texts = set(), set()
     structural = {s.name for s in model.sheets} | {k for (k, _s) in model.names} | \
         {t["name"] for s in model.sheets for t in s.tables}
+    formulas = list(model.names.values()) + [ci.formula for sd in model.sheets for ci in sd.cells.values()
+                                             if ci.kind == "f" and ci.formula]
+    nums |= {f for text in formulas for f in map(_as_float, _literals(text)) if _is_value(f)}
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:                  # header and footer text
+        for part in z.namelist():
+            if part.startswith("xl/worksheets/sheet") and part.endswith(".xml"):
+                root = etree.fromstring(z.read(part), etree.XMLParser(resolve_entities=False, no_network=True))
+                texts |= {el.text for tag in _HEADER_FOOTER for el in root.iter(_q(M, tag))
+                          if el.text and len(el.text.strip()) >= 4}
     for sd in model.sheets:
         for ci in sd.cells.values():
             v = ci.cached if ci.kind == "f" else ci.value
             if isinstance(v, bool):
                 continue
-            if isinstance(v, (int, float)) and abs(float(v)) not in (0.0, 1.0):
+            if isinstance(v, dt.date):                   # ISO dates (t="d") are written as text
+                texts.add(v.isoformat()[:10])
+            elif isinstance(v, (int, float)) and abs(float(v)) not in (0.0, 1.0):
                 nums.add(float(v))
             elif level == "labels" and isinstance(v, str) and len(v.strip()) >= 4 \
                     and not PERIOD_TOKEN.match(v) and v not in structural:
@@ -236,7 +322,8 @@ def _confidential(raw: bytes, level: str) -> tuple[set[float], set[str], list[st
 
 # numbers are looked for only where values live (cell values, strings, formulas, chart caches): counts,
 # widths, style ids and drawing anchors are structural and would otherwise collide with small values
-_VALUE_TAGS = {"v", "t", "f", "formula", "formula1", "formula2", "calculatedColumnFormula", "text"}
+_FORMULA_TAGS = {"f", "formula", "formula1", "formula2", "calculatedColumnFormula", "definedName"}
+_VALUE_TAGS = {"v", "t", "text"} | _FORMULA_TAGS
 
 
 _STRUCT: list[str] = []
@@ -292,6 +379,9 @@ def _scan_xml(where, data, nums, texts):
             f = _as_float(el.text)
             if f is not None and f in nums:
                 hits.append(f"{where}: number {el.text.strip()}")
+            elif local in _FORMULA_TAGS:                 # literals inside formula text
+                hits += [f"{where}: number {x}" for x in _literals(el.text) if _as_float(x) in nums
+                         and _is_value(_as_float(x))]
         for s in [el.text] + list(el.attrib.values()):
             if not s:
                 continue
@@ -347,7 +437,7 @@ def _remap_rules(old_bp, new_bp, rules: Rules, pseudo) -> Rules:
     p = pseudo or (lambda x: x)
     return replace(
         rules,
-        aliases={rid(k): {p(a): p(b) for a, b in v.items()} for k, v in rules.aliases.items()} if not pseudo else {},
+        aliases={rid(k): v for k, v in rules.aliases.items()} if not pseudo else {},
         field_bindings={rid(k): v for k, v in rules.field_bindings.items()},
         table_bindings={rid(k): v for k, v in rules.table_bindings.items()},
         region_policies={rid(k): v for k, v in rules.region_policies.items()},
@@ -368,7 +458,7 @@ def export_sanitized(blueprint_path: str | Path, out: str | Path, *, level: str 
     with tempfile.TemporaryDirectory(prefix="ironxl-export-") as tmp:
         tp = Path(tmp) / "template.xlsx"
         tp.write_bytes(clean)
-        bp, raw = compile_blueprint(tp, policy=src.blueprint.policy if hasattr(src.blueprint, "policy") else "strict")
+        bp, raw = compile_blueprint(tp, policy=src.blueprint.policy)
     from .api import _merge_rules, validate_rules
     rules = _remap_rules(src.blueprint, bp, rules, pseudo if level == "labels" else None)
     try:

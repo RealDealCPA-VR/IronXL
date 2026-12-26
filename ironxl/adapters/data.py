@@ -28,6 +28,7 @@ class Table:
     sha256: str = ""
     format: str = ""
     malformed: dict[int, str] = field(default_factory=dict)   # line -> problem (record kept but quarantined)
+    decimal_comma: bool = False     # ';'-delimited: the source likely writes decimals with ','
 
     def manifest(self) -> dict:
         return {"name": self.name, "source": self.source, "format": self.format, "sha256": self.sha256,
@@ -104,8 +105,27 @@ def load_path(path, *, limits: Limits) -> list[Table]:
     raise InvalidInputError(f"{p.name}: unsupported data format {ext!r}")
 
 
+def _blank(v) -> bool:
+    return v is None or str(v).strip() == ""
+
+
+def _columns(p: Path, header: list, rows: list) -> list[str]:
+    """Column names: unnamed columns become ``colN``; trailing unnamed columns empty in every row (Excel's
+    ``a,b,,``) are dropped; duplicate names are refused (a value could otherwise be read from the wrong one)."""
+    n = len(header)
+    while n and _blank(header[n - 1]) and all(len(r) < n or _blank(r[n - 1]) for r in rows):
+        n -= 1
+    cols = [f"col{j + 1}" if _blank(h) else str(h).strip() for j, h in enumerate(header[:n])]
+    if len(set(cols)) != len(cols):
+        raise InvalidInputError(f"{p.name}: duplicate column names {cols}")
+    return cols
+
+
 def _csv(p: Path, raw: bytes, digest: str, delim: str | None) -> Table:
-    text = raw.decode("utf-8-sig", errors="strict") if raw else ""
+    try:
+        text = raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise InvalidInputError(f"{p.name}: not UTF-8 or UTF-16 text ({exc}); re-save it as UTF-8") from exc
     if delim is None:
         try:
             delim = csv.Sniffer().sniff(text[:4096], delimiters=",;\t|").delimiter
@@ -115,10 +135,9 @@ def _csv(p: Path, raw: bytes, digest: str, delim: str | None) -> Table:
     rows = list(reader)
     if not rows:
         raise InvalidInputError(f"{p.name}: empty data file")
-    header = [h.strip() for h in rows[0]]
-    if len(set(header)) != len(header):
-        raise InvalidInputError(f"{p.name}: duplicate column names {header}")
-    t = Table(p.stem, str(p), header, sha256=digest, format="csv" if delim != "\t" else "tsv")
+    header = _columns(p, rows[0], rows[1:])
+    t = Table(p.stem, str(p), header, sha256=digest, format="csv" if delim != "\t" else "tsv",
+              decimal_comma=delim == ";")
     for i, r in enumerate(rows[1:], start=2):
         if not any(cell.strip() for cell in r):
             continue
@@ -154,6 +173,16 @@ def _json(p: Path, raw: bytes, digest: str) -> list[Table]:
     raise InvalidInputError(f"{p.name}: JSON must be a list of records or {{'tables': {{name: [records]}}}}")
 
 
+def _header_row(rows, start: int) -> int:
+    """Titles above the header (lone texts in column A, then a row of two or more names) are not the header."""
+    def lone(r):
+        return isinstance(r[0], str) and not any(v not in (None, "") for v in r[1:])
+    nxt = next((i for i in range(start, len(rows)) if any(v not in (None, "") for v in rows[i]) and not lone(rows[i])),
+               None)
+    names = [v for v in rows[nxt] if v not in (None, "")] if nxt is not None and lone(rows[start]) else []
+    return nxt if len(names) > 1 and all(isinstance(v, str) for v in names) else start
+
+
 def _xlsx(p: Path, raw: bytes, digest: str, limits: Limits) -> list[Table]:
     from ..adapters.package import SafePackage
     from ..inventory.cells import scan_xml_safety
@@ -163,11 +192,13 @@ def _xlsx(p: Path, raw: bytes, digest: str, limits: Limits) -> list[Table]:
     wb = openpyxl.load_workbook(io.BytesIO(raw), data_only=True, read_only=True)
     out = []
     for ws in wb.worksheets:
+        ws.reset_dimensions()       # a stale <dimension> would otherwise silently drop rows
         rows = list(ws.iter_rows(values_only=True))
         start = next((i for i, r in enumerate(rows) if any(v not in (None, "") for v in r)), None)
         if start is None:
             continue
-        header = [str(v).strip() if v is not None else f"col{j + 1}" for j, v in enumerate(rows[start])]
+        start = _header_row(rows, start)
+        header = _columns(p, rows[start], rows[start + 1:])
         t = Table(f"{p.stem}:{ws.title}", str(p), header, sha256=digest, format="xlsx")
         for i, r in enumerate(rows[start + 1:], start=start + 2):
             if not any(v not in (None, "") for v in r):

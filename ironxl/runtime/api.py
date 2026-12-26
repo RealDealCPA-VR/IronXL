@@ -31,7 +31,7 @@ from .trace import emit
 
 ALLOWED = {"expansion": {"none", "proposed", "authorized"}, "absence": {"flag", "zero", "remove", "carryforward"},
            "historical": {"rollforward", "retain", "clear"}, "null_policy": {"flag", "zero", "default"},
-           "duplicates": {"conflict", "sum"}}
+           "duplicates": {"conflict", "sum"}, "source": {"none"}}
 
 
 # --- learn ---------------------------------------------------------------------------------------
@@ -40,6 +40,7 @@ def learn(reference: str | Path, *, examples: list[str] | None = None, policy: s
           rules: dict | Rules | None = None, out: str | Path | None = None, limits: Limits | None = None) -> Bundle:
     if policy not in ("strict", "lenient"):
         raise InvalidInputError("policy must be 'strict' or 'lenient'")
+    _not_an_input(out, [reference, *(examples or []), rules])
     r = _rules(rules) if rules is not None else None
     bp, raw = compile_blueprint(reference, policy=policy, examples=examples, rules=r, limits=limits)
     bundle = Bundle(bp, raw, Path(reference).name)
@@ -50,6 +51,16 @@ def learn(reference: str | Path, *, examples: list[str] | None = None, policy: s
         bundle.path = str(out)  # type: ignore[attr-defined]
     emit("learn", {"blueprint_id": bp.blueprint_id, "regions": len(bp.regions), "cells": len(bp.cells)})
     return bundle
+
+
+def _not_an_input(out, inputs) -> None:
+    """Refuse an output path that names one of the call's own input files (it would be replaced)."""
+    if not out:
+        return
+    target = Path(out).resolve()
+    for i in inputs:
+        if isinstance(i, (str, Path)) and Path(i).resolve() == target:
+            raise OutputExistsError(f"refusing to write over the input {str(i)!r}")
 
 
 def _bundle(obj) -> tuple[Bundle, str]:
@@ -126,6 +137,8 @@ def plan(blueprint, data, *, period: str | int | None = None, policy: str | None
          history: dict | None = None) -> Plan:
     """``history`` supplies data for earlier periods, e.g. ``{"2026": ["tb_2026.csv"]}``. Comparative columns
     are filled only from data for the period they are labelled with."""
+    _not_an_input(out, [blueprint, *_as_list(data),
+                        *(f for srcs in (history or {}).values() for f in _as_list(srcs))])
     b, path = _bundle(blueprint)
     tables = load_tables([str(d) if isinstance(d, Path) else d for d in _as_list(data)], limits=limits)
     hist = _load_history(history, limits)
@@ -144,7 +157,14 @@ def load_plan(path: str | Path) -> Plan:
     return load_plan_json(path)
 
 
+def new_file(path: str | Path) -> None:
+    """The CLI and MCP never replace an existing file a caller names as an output."""
+    if Path(path).exists():
+        raise OutputExistsError(f"{path} already exists; choose a new name")
+
+
 def _contained(path: str | Path, workspace: str | Path | None, what: str) -> Path:
+    """``path`` resolved inside ``workspace`` (relative paths against it); refused when it lies outside."""
     p = Path(path)
     if workspace is None:
         return p
@@ -164,16 +184,26 @@ def _plan_and_bundle(p, workspace=None) -> tuple[Plan, Bundle, str]:
         raise InvalidInputError("expected a Plan or a path to a plan JSON file")
     b = getattr(p, "_bundle", None)
     path = p.blueprint_path
+    # paths inside the plan are opened as written (relative to the current directory) by every later step,
+    # so that is the file that must lie inside the workspace
     if path:
-        _contained(path, workspace, "blueprint referenced by the plan")
+        _contained(Path(path).absolute(), workspace, "blueprint referenced by the plan")
     for inp in p.inputs:
         if inp.get("source") and inp["source"] != "<python>":
-            _contained(inp["source"], workspace, "data source referenced by the plan")
+            _contained(Path(inp["source"]).absolute(), workspace, "data source referenced by the plan")
     if b is None:
         if not path:
             raise InvalidInputError("plan does not reference a saved blueprint bundle")
         b = load_bundle(path)
     return p, b, path
+
+
+def _plan_files(plan_obj, p: Plan, b: Bundle, workspace) -> list:
+    """Every file a plan run reads: the plan, its bundle and its data sources."""
+    files = [p.blueprint_path, getattr(b, "path", None)] + [i.get("source") for i in p.inputs]
+    if isinstance(plan_obj, (str, Path)):
+        files.append(_contained(plan_obj, workspace, "plan"))
+    return [f for f in files if f and f != "<python>"]
 
 
 def _reload_inputs(p: Plan, limits=None) -> tuple[list[Table], dict[str, list[Table]]]:
@@ -208,7 +238,9 @@ def _revalidate(p: Plan, b: Bundle, path: str, *, limits=None) -> None:
             raise PreconditionError(f"input {inp.get('source')} changed since the plan was made")
     params = p.params or {}
     again = build_plan(b, list(tables), bundle_path=path, period=params.get("period"), policy=params.get("policy"),
-                       options=params.get("options") or {}, history=hist or {})
+                       options=params.get("options") or {}, history=hist or {},
+                       refusals=[e.message.removeprefix("the writer refuses: ") for e in p.exceptions
+                                 if e.kind == "writer_refusal"])
     if again.content_sha256 != p.content_sha256:
         raise PlanIntegrityError("the plan does not match what the planner derives now from the same blueprint, "
                                  "inputs and policies; re-run `ironxl plan`",
@@ -233,11 +265,14 @@ def recreate(plan_obj, output: str | Path, *, allow_partial: bool = False, overw
     (and is never certified). A failed result is moved to ``.ironxl-quarantine/`` and raises."""
     p, b, path = _plan_and_bundle(plan_obj, workspace)
     out = _contained(output, workspace, "output")
+    report_path = _contained(report_out, workspace, "report") if report_out else Path(str(out) + ".report.json")
+    if not overwrite:                   # with overwrite, this run's report replaces the earlier run's
+        new_file(report_path)
     if out.exists() and not overwrite:
         raise OutputExistsError(f"{out} already exists (pass overwrite to replace it)")
-    ref = getattr(b, "path", None)
-    if ref and out.resolve() == Path(ref).resolve():
-        raise OutputExistsError("refusing to write over the blueprint bundle")
+    inputs = _plan_files(plan_obj, p, b, workspace)
+    _not_an_input(out, inputs)
+    _not_an_input(report_path, inputs + [out])
     _revalidate(p, b, path)
     run_id = "run-" + uuid.uuid4().hex[:12]
     staging = out.parent / f".{out.name}.{run_id}.staging.xlsx"
@@ -252,7 +287,6 @@ def recreate(plan_obj, output: str | Path, *, allow_partial: bool = False, overw
         staging.unlink(missing_ok=True)
         raise
     rep.output_path = str(out)
-    report_path = Path(report_out) if report_out else Path(str(out) + ".report.json")
     if rep.status == "verified" or (rep.status == "review_required" and allow_partial):
         os.replace(staging, out)
         res.output_path = str(out)
@@ -285,13 +319,21 @@ def verify(result, *, blueprint=None, plan=None, report_out: str | Path | None =
         out, p, b, run_id = str(_contained(result, workspace, "output")), plan, None, None
     if p is None:
         raise InvalidInputError("verify needs the plan that produced the output")
-    p, pb, _ = _plan_and_bundle(p, workspace)
+    plan_obj = p
+    p, pb, path = _plan_and_bundle(p, workspace)
+    if getattr(p, "_tables", None) is None:     # the seal is an unkeyed hash: re-derive the plan, as recreate does
+        _revalidate(p, pb, path)
+    report_path = _contained(report_out, workspace, "report") if report_out else None
+    if report_path:
+        new_file(report_path)
+    _not_an_input(report_path, _plan_files(plan_obj, p, pb, workspace) + [out] +
+                  ([blueprint] if isinstance(blueprint, (str, Path)) else []))
     if blueprint is not None:
         b, _ = _bundle(blueprint)
     b = b or pb
     rep = _verify(out, p, b, run_id=run_id, backends=backends, in_memory=_in_memory(p))
-    if report_out:
-        atomic_write(Path(report_out), pretty_json(rep).encode("utf-8"))
+    if report_path:
+        atomic_write(report_path, pretty_json(rep).encode("utf-8"))
     emit("verify", {"run_id": rep.run_id, "status": rep.status,
                     "checks": {c.id: c.status for c in rep.checks}})
     return rep
@@ -315,30 +357,44 @@ def _rules(r) -> Rules:
 def validate_rules(bp: Blueprint, rules: Rules) -> None:
     ids = {r.id: r for r in bp.regions}
     problems = []
+
+    def bad(where, kind, v):
+        if not (isinstance(v, str) and v in ALLOWED[kind]):
+            problems.append(f"{where}: {v!r} not in {sorted(ALLOWED[kind])}")
+
     for scope in rules.aliases:
         if scope != "*" and scope not in ids:
             problems.append(f"aliases: unknown region {scope}")
     for rid, pol in rules.region_policies.items():
-        if rid not in ids:
-            problems.append(f"region_policies: unknown region {rid}")
+        if rid not in ids or not isinstance(pol, dict):
+            problems.append(f"region_policies: unknown region {rid}" if rid not in ids else
+                            f"region_policies.{rid}: expected an object")
             continue
         for k, v in pol.items():
-            if k in ALLOWED and v not in ALLOWED[k]:
-                problems.append(f"region_policies.{rid}.{k}: {v!r} not in {sorted(ALLOWED[k])}")
-            if k == "fields":
+            if k in ALLOWED:
+                bad(f"region_policies.{rid}.{k}", k, v)
+            elif k == "reclassify":
+                if not (isinstance(v, dict) and all(isinstance(g, str) and g.strip() for g in v.values())):
+                    problems.append(f"region_policies.{rid}.reclassify: expected {{record key: new category}}")
+            elif k == "sections":
+                if not (isinstance(v, dict) and all(isinstance(g, str) and g in ids for g in v.values())):
+                    problems.append(f"region_policies.{rid}.sections: expected {{record key: section region id}}")
+            elif k == "fields" and isinstance(v, dict):
                 fids = {f.id for f in ids[rid].fields}
-                for fid in v:
-                    if fid not in fids:
-                        problems.append(f"region_policies.{rid}.fields: unknown field {fid}")
-    for rid, fm in rules.field_bindings.items():
+                for fid, fp in v.items():
+                    if fid not in fids or not isinstance(fp, dict):
+                        problems.append(f"region_policies.{rid}.fields: unknown field or not an object: {fid}")
+                    elif "null_policy" in fp:
+                        bad(f"region_policies.{rid}.fields.{fid}.null_policy", "null_policy", fp["null_policy"])
+            else:
+                problems.append(f"region_policies.{rid}: unknown policy {k!r}")
+    for rid in rules.field_bindings:
         if rid not in ids:
             problems.append(f"field_bindings: unknown region {rid}")
     for key, pol in rules.historical.items():
-        rid = key.split(":", 1)[0]
-        if rid not in ids:
+        if key.split(":", 1)[0] not in ids:
             problems.append(f"historical: unknown region in {key}")
-        if pol.get("policy") not in ALLOWED["historical"]:
-            problems.append(f"historical.{key}: policy must be one of {sorted(ALLOWED['historical'])}")
+        bad(f"historical.{key}.policy", "historical", pol.get("policy") if isinstance(pol, dict) else None)
     if problems:
         raise InvalidInputError("invalid rules: " + "; ".join(problems), details={"problems": problems})
 
@@ -367,6 +423,9 @@ def _merge_rules(base: Rules, new: Rules) -> Rules:
             out.invariants = [i for i in out.invariants if i.id != inv.id]
         out.invariants.append(inv)
     out.ignore_keys = sorted(set(out.ignore_keys) | set(new.ignore_keys))
+    for table, cols in new.ignore_columns.items():
+        out.ignore_columns[table] = sorted(set(out.ignore_columns.get(table, [])) | set(cols))
+    out.key_fields.update(new.key_fields)
     return out
 
 

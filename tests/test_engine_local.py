@@ -247,7 +247,7 @@ def test_a_worker_that_dies_leaves_its_cells_uncovered(tmp_path, monkeypatch):
     assert all(_same(par.values[k], seq.values[k]) for k in par.values)
 
 # --- through the verifier -------------------------------------------------------------------------------
-def test_local_mode_certifies_correct_output(produced, forced_local):
+def test_local_mode_certifies_correct_output(produced, forced_local):  # noqa: F811 (fixture)
     d, plan_path, out = produced
     shutil.copyfile(out, d / "copy_local.xlsx")
     rep = ironxl.verify(d / "copy_local.xlsx", plan=plan_path, backends=["formulas"])
@@ -261,7 +261,7 @@ def test_local_mode_certifies_correct_output(produced, forced_local):
     ("total", "<f>SUM(B6:B7)</f><v>1141500</v>", "<f>SUM(B6:B7)</f><v>1141501</v>"),
     ("link", "<f>TB!C7</f><v>63000</v>", "<f>TB!C7</f><v>63001</v>"),
 ])
-def test_local_mode_catches_tampered_caches(produced, forced_local, name, old, new):
+def test_local_mode_catches_tampered_caches(produced, forced_local, name, old, new):  # noqa: F811 (fixture)
     d, plan_path, out = produced
     dst = d / f"mut_local_{name}.xlsx"
     _mutate(out, dst, SHEET["IS"], old, new)

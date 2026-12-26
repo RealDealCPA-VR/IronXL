@@ -8,7 +8,6 @@ regions a correct compiler must infer. Other builders cover the mandatory fixtur
 from __future__ import annotations
 
 import csv
-import io
 import json
 import zipfile
 from pathlib import Path

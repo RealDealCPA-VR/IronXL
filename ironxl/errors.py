@@ -38,7 +38,7 @@ class InvalidInputError(IronXLError):
 class UnsafeInputError(IronXLError):
     """Malformed or adversarial input (zip bomb, traversal, XML entities...)."""
     code = "unsafe_input"
-    exit_code = EXIT_INVALID
+    exit_code = EXIT_UNSAFE
 
 
 class UnsupportedFormatError(IronXLError):

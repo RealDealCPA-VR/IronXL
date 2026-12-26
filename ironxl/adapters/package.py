@@ -51,15 +51,30 @@ def sha256_file(path: str | Path) -> str:
 
 
 def parse_xml(data: bytes, *, part: str = "?") -> etree._Element:
-    """Parse untrusted XML. DTDs / entity declarations are rejected outright."""
-    head = data[:4096].lower()
-    if b"<!doctype" in head or b"<!entity" in data[:65536].lower():
+    """Parse untrusted XML (entities are never resolved). DTDs / entity declarations are rejected outright."""
+    try:
+        root = etree.fromstring(data, parser=_PARSER)
+    except etree.XMLSyntaxError as exc:
+        if declares_dtd(data):            # an entity bomb or a broken DTD is unsafe, not merely malformed
+            raise UnsafeInputError(f"XML part {part} declares a DTD/entities; refusing to parse",
+                                   details={"part": part}) from exc
+        raise InvalidInputError(f"malformed XML in part {part}: {exc}", details={"part": part}) from exc
+    if root.getroottree().docinfo.doctype:
         raise UnsafeInputError(f"XML part {part} declares a DTD/entities; refusing to parse",
                                details={"part": part})
+    return root
+
+
+def declares_dtd(data: bytes) -> bool:
+    """True if an XML document has a DOCTYPE (where entities are declared), whatever its encoding or what precedes
+    it. Read only up to the root element, entities unresolved."""
     try:
-        return etree.fromstring(data, parser=_PARSER)
-    except etree.XMLSyntaxError as exc:
-        raise InvalidInputError(f"malformed XML in part {part}: {exc}", details={"part": part}) from exc
+        for _ev, el in etree.iterparse(io.BytesIO(data), events=("start",), resolve_entities=False,
+                                       no_network=True, load_dtd=False, huge_tree=False):
+            return bool(el.getroottree().docinfo.doctype)
+    except etree.XMLSyntaxError:          # no root element: nothing parses it; keep the textual check
+        return b"<!doctype" in data.lower() or b"<!entity" in data.lower()
+    return False
 
 
 def serialize_xml(root: etree._Element) -> bytes:
@@ -286,6 +301,3 @@ class SafePackage:
                         "state": sh.get("state", "visible"), "rid": rid,
                         "part": rel["part"] if rel else None, "kind": kind})
         return out
-
-    def close(self) -> None:
-        self._zf.close()

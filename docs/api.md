@@ -40,7 +40,7 @@ run_batch("batch.json")                      # see "Batch" below
 ironxl.diff("reference.xlsx", "recreated.xlsx")
 ```
 
-Typed errors (`ironxl.errors`): `InvalidInputError` (5), `UnsafeInputError` (5), `UnsupportedFormatError` (3),
+Typed errors (`ironxl.errors`): `InvalidInputError` (5), `UnsafeInputError` (3), `UnsupportedFormatError` (3),
 `UnsupportedOperationError` (3), `PreconditionError` (3), `PlanIntegrityError` (3: modified, malformed, forged or
 out-of-workspace plan), `ReviewRequiredError` (2), `VerificationError` (4).
 
@@ -53,6 +53,9 @@ out-of-workspace plan), `ReviewRequiredError` (2), `VerificationError` (4).
   "table_bindings":  {"<region-id>": "tb_2026"},
   "region_policies": {"<region-id>": {"expansion": "authorized", "absence": "flag|zero|remove|carryforward",
                                        "duplicates": "conflict|sum",
+                                       "source": "none",
+                                       "reclassify": {"<record key>": "<new group>"},
+                                       "sections": {"<record key>": "<section region-id>"},
                                        "fields": {"balance": {"null_policy": "flag|zero|default", "default": 0}}}},
   "historical":      {"<region-id>:<field-id>": {"policy": "rollforward|retain|clear"}},
   "role_overrides":  {"Sheet!B7": "assumption"},
@@ -63,7 +66,11 @@ out-of-workspace plan), `ReviewRequiredError` (2), `VerificationError` (4).
 }
 ```
 
-Rules are validated (unknown regions/fields/policy values are rejected), merged, versioned and recorded in history.
+Rules are validated (unknown regions, fields, policies and policy values are rejected), merged, versioned and
+recorded in history. `"source": "none"` approves a fixed table (rates, tiers) that no data feeds: its values must
+stay unchanged. `reclassify` approves records moving to another group (a department transfer); it applies only to a group the
+region already has, in a region not laid out in group blocks. `sections` says which linked section (for example
+Revenue or Expenses) a new record goes into when several could take it.
 
 ## CLI
 

@@ -1,5 +1,109 @@
 # Changelog
 
+## 0.10.0 — 2026-12-26
+
+A full code review in ten independent rounds, each finding reproduced before it was fixed and covered by a test
+that fails without the fix. Expected values for the formula engine were checked against Microsoft Excel itself.
+
+**Verification can no longer be fooled by:**
+- **Package and objects:** an edit anywhere in the package. Comparison is now default-deny: every part must equal
+  the reference except the edits the plan predicts, translated in place. This covers:
+  - content types, relationships, workbook settings (date1904, calcPr, views), sheet views, page setup, columns
+    and row attributes;
+  - extension rules, chart series order (chartsheets and chartEx too), table settings, rich text and notes.
+  Workbooks whose rows or cells are stored out of order, twice, or beyond the stored used range fail.
+- **Values:** a cached FALSE where a number belongs, constants changed within a rounding tolerance, planned text
+  stored as a number, or a styled blank cell deleted.
+- **Plans and links:**
+  - a plan that was edited and re-sealed: verify now re-derives it, as recreate does;
+  - an external link or macro part stored under another name: it is detected by relationship and content type,
+    and the engines never follow it.
+
+**Never a confidently wrong value:**
+- **Source parsing:**
+  - '1,5', '1.234,56', a dot-thousands '1.100' in a decimal-comma or undecided column, a currency other than the
+    region's, a column mixing currencies or '%' with bare numbers, and numbers beyond Excel's range are unreadable
+    (review), never misread;
+  - stale XLSX dimensions no longer drop source rows;
+  - duplicate XLSX headers are refused.
+- **Periods:**
+  - month, quarter and week keys keep their year, two-digit years included;
+  - data from another year is quarantined, never written under the new label;
+  - fiscal axes are recognised only when they wrap from December to January;
+  - the reference year comes from titles and headers, not from notes.
+- **Formula engine:** dozens of Excel semantics fixed or refused instead of guessed:
+  - blank comparisons, criteria (`<>`, wildcards, booleans), errors inside conditional sums, and range shapes
+    beyond the used area;
+  - 15-digit text and rounding, empty arguments, implicit intersection, and INDEX/XLOOKUP returning references;
+  - relative and unknown names, and characters outside the basic plane;
+  - approximate VLOOKUP/HLOOKUP/MATCH on cleanly sorted tables, and IPMT/PPMT, both checked against Excel;
+    unsorted or mixed lookup vectors are refused.
+  - ranges that end in the sheet's last row or column, which the `formulas` engine misreads, are reported as
+    not covered instead of failing.
+  Crashes on overflow, complex results and malformed input are gone.
+- **Dependency graph:** INDIRECT, OFFSET, table names and computed ranges now count as reading everything, so
+  their caches are recomputed instead of kept stale.
+
+**Verification that does not trust the plan:** the verifier now checks, from the blueprint, the approved rules and the
+re-read sources alone, that:
+- every row of a records region keeps its formula pattern (a running total that skips or reads a new row fails);
+- a range, name, chart series, validation or format that read all rows of a region, a section or one group's block
+  reads exactly those rows in the output;
+- a new statement line sits in a section that its group filter, an approved `sections` rule or the only candidate
+  section allows, and no record is linked twice;
+- a comparative column comes from data supplied for that period, and current-period labels and titles name the new
+  period;
+- categories change only by an approved reclassification, to a category the region has;
+- cached results agree to one part in 10^12 (was 10^9, which allowed whole units on ledgers in the billions).
+
+**Records that change between periods:**
+- **Leavers, joiners and transfers:** a new row takes its formulas from the nearest row that survives, and the
+  verifier independently requires every new row to carry them. A record that moves to another group is held, never
+  deleted; `region_policies.<region>.reclassify` approves the move.
+- **Keys:** names that differ only by accents go to review with an alias proposal; keys that normalise alike
+  (AA+, AA, AA-) fall back to their exact text; FY25, split years (FY2025/26), year-stamped file names and
+  quarter/week labels fold to one period.
+- **Bindings:** approved bindings are checked for scale, unit, currency and period like automatic ones, and the
+  verifier checks scale independently. Fixed tables (rates, tiers) can be approved with
+  `region_policies.<region>.source = "none"`; their values must then stay unchanged.
+- **Subtotals and accounting:** reclassified, renamed, subtotal, malformed and historical-conflict records go to
+  review; every record and field is accounted for on both sides.
+- **No failure at recreate:** planning ends with a dry run of the writer on the planned operations, so a plan the
+  writer would refuse is blocked at plan time, not at recreate.
+
+**Writer:**
+- **Row insert/delete:** these are remapped as Excel does or refused:
+  - hyperlink targets, table formulas and sorts, CF and validation formulas;
+  - drawing anchors (including AlternateContent and move-but-don't-size objects), VML notes and merges.
+  Threaded comments, pivot tables, partial array formulas, and deleting a table's header or all its data rows
+  are refused.
+- **Shared formulas:** they are expanded before a cell in their group is edited or recalculated.
+- **Many edits at once:** a run of row deletions is applied in one pass, and a formula moved by several edits keeps
+  an up-to-date cached value.
+- **Formulas inside a growing region:** a running balance (`SUM($B$4:B6)`) stays on its own row, a range ending at
+  the region's absolute last row grows, array formula ranges never grow, and anything else is refused.
+- **Caches after row edits:** results that depend on position (`SUM(A:A)`, `INDEX`, `ROW()`) are recomputed or
+  cleared, never left stale.
+- **Escapes and numbers:** text Excel would decode as an escape (`_x0041_`) and non-finite numbers are refused.
+- **calcChain and used range:** calcChain is dropped whenever anything changes, and the used range is updated.
+
+**Safety:**
+- **Engines and paths:**
+  - the local engine no longer rounds formula results it is fed;
+  - hidden defined names no longer break the `formulas` engine;
+  - learn, plan, recreate and verify refuse to write over any of their inputs;
+  - workspace confinement now checks the path that is actually loaded.
+- **Sanitized export:** it removes numbers inside formulas and names, headers and footers, ISO dates, numeric custom
+  properties and the thumbnail. Small whole numbers in formulas (below 100) are kept as structure.
+- **UI, MCP and timeouts:**
+  - the UI rejects a missing or negative Content-Length;
+  - the MCP server survives malformed requests;
+  - engine workers time out, and Excel's private copy and LibreOffice's processes are always cleaned up.
+
+**Less code where it could go:** dead functions, duplicate helpers and unused parameters were removed, and ruff now
+runs in CI. The package grew by about 2,200 lines net (+3,988 / −1,798), almost all of it in checks that refuse or
+verify; the tests grew by about 3,900 lines (678 tests, from 259).
+
 ## 0.9.0 — 2026-12-25
 
 Spills and array formulas are recalculated and checked whole (0.8.0 sent every multi-cell array to review).

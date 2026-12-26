@@ -1,6 +1,5 @@
 """PRD section 10 acceptance scenario, no-op round trip, and reuse with a new dataset."""
 import hashlib
-import json
 import zipfile
 
 import generator as G
@@ -102,8 +101,8 @@ def test_plan_is_deterministic(tmp_path, amended, data2026):
 
 
 def test_recreate_refuses_to_overwrite_and_rechecks_hashes(tmp_path, amended, data2026):
-    p = ironxl.plan(amended, [data2026["tb_full"], data2026["monthly"]], period="2026",
-                    out=tmp_path / "plan.json")
+    ironxl.plan(amended, [data2026["tb_full"], data2026["monthly"]], period="2026",
+                out=tmp_path / "plan.json")
     out = tmp_path / "o.xlsx"
     ironxl.recreate(tmp_path / "plan.json", out)
     with pytest.raises(ironxl.IronXLError):

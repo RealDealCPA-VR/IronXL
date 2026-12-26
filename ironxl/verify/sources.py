@@ -8,21 +8,37 @@ instead of being silently agreed with.
 from __future__ import annotations
 
 import csv
+import functools
 import hashlib
 import io
 import json
 import re
-import unicodedata
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from pathlib import Path
 
-_CURRENCY_CHARS = "$€£¥"
+_SYMBOLS = {"us$": "USD", "$": "USD", "a$": "AUD", "c$": "CAD", "nz$": "NZD", "hk$": "HKD", "s$": "SGD", "r$": "BRL",
+            "mx$": "MXN", "€": "EUR", "£": "GBP", "¥": "JPY"}
+_CODES = ("usd", "eur", "gbp", "jpy", "cad", "aud", "chf", "inr", "mxn")
+# a currency written on a value or header: symbols anywhere ('<letters>$' is never a bare, USD '$': 'A$' is AUD,
+# an unknown 'Z$' stays 'Z$'), codes only standing alone ('_' separates)
+_MARK = re.compile(r"(?<![a-z])(?:" + "|".join(_CODES) + r")(?![a-z])|(?<![a-z])(?:[a-z]{1,3}\$|[$€£¥])", re.I)
+_PERIOD = re.compile(r"(?:(?:fy|cy|q[1-4]|h[12]|w(?:ee)?k? ?\d{1,2}) ?)+(?:19|20)\d\d|(?:19|20)\d\d (?:q[1-4]|h[12])"
+                     r"|(?:(?:q[1-4]|h[12]) ?)?(?:fy|cy) ?\d\d")
+_GROUPS = re.compile(r"[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?")              # the only accepted use of ','
+_DOTS = re.compile(r"[+-]?\d{1,3}(?:\.\d{3})+")      # '1.100': ambiguous unless the column shows '.' is decimal
+_COMMAS = re.compile(r"[+-]?\d{1,3}(?:,\d{3})+")     # '1,100': ambiguous where ',' is the decimal mark
+EXCEL_MAX = Decimal("9.99999999999999E+307")
 _MONTHS = ("january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
            "november", "december")
 
 
 def file_sha256(path: str | Path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+class Records(list):
+    """[(line, record)] of one table; ``decimal_comma``: read from a ';'-delimited file."""
+    decimal_comma = False
 
 
 def read_source(path: str | Path) -> dict[str, list[tuple[int, dict]]]:
@@ -32,16 +48,15 @@ def read_source(path: str | Path) -> dict[str, list[tuple[int, dict]]]:
     raw = p.read_bytes()
     ext = p.suffix.lower()
     if ext in (".csv", ".tsv", ".txt"):
-        text = raw.decode("utf-8-sig")
-        first = text.splitlines()[0] if text else ""
-        if ext == ".tsv":
-            delim = "\t"
-        else:
-            counts = {d: first.count(d) for d in (",", ";", "\t", "|")}
-            delim = max(counts, key=lambda d: (counts[d], d == ","))
+        text = raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig")
+        try:
+            delim = "\t" if ext == ".tsv" else csv.Sniffer().sniff(text[:4096], delimiters=",;\t|").delimiter
+        except csv.Error:
+            delim = ","
         rows = list(csv.reader(io.StringIO(text), delimiter=delim))
-        header = [h.strip() for h in rows[0]] if rows else []
-        out = []
+        header = _names(rows[0]) if rows else []
+        out = Records()
+        out.decimal_comma = delim == ";"
         for i, r in enumerate(rows[1:], start=2):
             if not any(c.strip() for c in r):
                 continue
@@ -58,11 +73,13 @@ def read_source(path: str | Path) -> dict[str, list[tuple[int, dict]]]:
         wb = openpyxl.load_workbook(io.BytesIO(raw), data_only=True, read_only=True)
         out = {}
         for ws in wb.worksheets:
+            ws.reset_dimensions()
             rows = list(ws.iter_rows(values_only=True))
             start = next((i for i, r in enumerate(rows) if any(v not in (None, "") for v in r)), None)
             if start is None:
                 continue
-            header = [str(v).strip() if v is not None else f"col{j + 1}" for j, v in enumerate(rows[start])]
+            start = _header_at(rows, start)
+            header = _names(rows[start])
             recs = []
             for i, r in enumerate(rows[start + 1:], start=start + 2):
                 if any(v not in (None, "") for v in r):
@@ -73,65 +90,165 @@ def read_source(path: str | Path) -> dict[str, list[tuple[int, dict]]]:
     raise ValueError(f"unsupported source {p.name}")
 
 
-def to_decimal(raw) -> tuple[Decimal | None, bool]:
-    """(value, ok). None/blank -> (None, True); unparseable -> (None, False)."""
-    if raw is None:
-        return None, True
-    if isinstance(raw, bool):
-        return None, False
-    if isinstance(raw, int):
-        return Decimal(raw), True
-    if isinstance(raw, float):
-        return (None, True) if raw != raw else (Decimal(repr(raw)), True)
-    s = unicodedata.normalize("NFKC", str(raw)).strip()
-    if s == "" or s.lower() in ("null", "none", "n/a", "na", "-", "\u2014"):
-        return None, True
-    neg = False
-    if s.startswith("(") and s.endswith(")"):
-        neg, s = True, s[1:-1].strip()
-    if s.endswith("-") and re.fullmatch(r"[\d.,]+-", s):
-        neg, s = True, s[:-1]
-    s = "".join(ch for ch in s if ch not in _CURRENCY_CHARS)
-    s = re.sub(r"^(USD|EUR|GBP|JPY|CAD|AUD|CHF)\s*|\s*(USD|EUR|GBP|JPY|CAD|AUD|CHF)$", "", s, flags=re.I)
-    pct = s.endswith("%")
-    if pct:
-        s = s[:-1]
-    s = s.replace(",", "").replace(" ", "")
-    try:
-        v = Decimal(s)
-    except InvalidOperation:
-        return None, False
-    if not v.is_finite():
-        return None, False
-    if pct:
-        v = v / 100
-    return (-v if neg else v), True
+def _header_at(rows, start: int) -> int:
+    """Skip titles (rows holding only a text in column A) when a row of two or more names follows them."""
+    def title(r):
+        return bool(r) and isinstance(r[0], str) and all(v in (None, "") for v in r[1:])
+    i = start
+    while i < len(rows) and (title(rows[i]) or all(v in (None, "") for v in rows[i])):
+        i += 1
+    names = [v for v in rows[i] if v not in (None, "")] if i < len(rows) and title(rows[start]) else []
+    return i if len(names) > 1 and all(isinstance(v, str) for v in names) else start
 
 
-def key_text(v) -> str | None:
-    """Case/space/punctuation-insensitive identity text (independent of mapping.normalize)."""
+def _marks(text) -> set[str]:
+    return {_SYMBOLS.get(m.lower(), m.upper()) for m in _MARK.findall(str(text))}
+
+
+def _names(header) -> list[str]:
+    return [f"col{j + 1}" if v is None or str(v).strip() == "" else str(v).strip() for j, v in enumerate(header)]
+
+
+def column_rules(region_cur: str | None, values, semicolon: bool = False, percent: bool = False) -> tuple:
+    """(currency, mark) for ``to_decimal`` over one source column. Currency: the region's, else the one marked on
+    the column's values (None if unmarked); False (no value is readable) if the values mix currencies, mix '12%'
+    with bare numbers, or give a ``percent`` field bare numbers above 1. Mark: ',' for a ';'-delimited file or a
+    decimal comma ('1,5'); '.' if a value shows a decimal point ('950.5') or ',' thousands; else None."""
+    vals = [v.strip() if isinstance(v, str) else v for v in values if v not in (None, "")]
+    strs = [v for v in vals if isinstance(v, str)]
+    marked = {c for v in strs for c in _marks(v)}
+    pct = [isinstance(v, str) and "%" in v for v in vals]
+    unclear = len(marked) > 1 or (any(pct) and not all(pct)) or \
+        (percent and not any(pct) and any(abs(to_decimal(v)[0] or 0) > 1 for v in vals))
+    if semicolon or any(re.search(r"\d,\d", v) and not to_decimal(v)[1] for v in strs):
+        mark = ","
+    else:
+        mark = "." if any(to_decimal(v)[1] and (_COMMAS.search(v) or re.search(r"\d\.(\d{1,2}|\d{4,})(?!\d)", v))
+                          for v in strs) else None
+    return (False if unclear else region_cur or next(iter(marked), None)), mark
+
+
+def to_decimal(raw, currency=None, mark: str | None = ".") -> tuple[Decimal | None, bool]:
+    """(value, ok). None/blank -> (None, True). Invalid -> (None, False): unparseable; ',' other than in
+    thousands groups of three ('1,5', '1.234,56', '1 234'); '1.100' unless ``mark`` is '.'; '1,100' if it is ',';
+    beyond Excel's range or (unless a float) its 15 significant digits; or marked with a currency other than
+    ``currency`` (see ``column_rules``; False: no value of the column is valid)."""
+    if raw is None or isinstance(raw, float) and raw != raw:
+        return None, True
+    if isinstance(raw, bool) or currency is False and str(raw).strip() not in ("", "null", "none", "n/a", "na",
+                                                                                "-", "\u2014"):
+        return None, False
+    if isinstance(raw, (int, float)):
+        v = Decimal(repr(raw)) if isinstance(raw, float) else Decimal(raw)
+    else:
+        s = str(raw).strip()
+        if s == "" or s.lower() in ("null", "none", "n/a", "na", "-", "\u2014"):
+            return None, True
+        marks = _marks(s)
+        if len(marks) > 1 or (marks and currency and marks != {currency}):
+            return None, False
+        s = _MARK.sub("", s).strip()
+        neg = s.startswith("(") and s.endswith(")")
+        s = s[1:-1].strip() if neg else s
+        if neg and not re.match(r"[\d.]", s):           # '(-5)': which sign?
+            return None, False
+        if not neg and re.fullmatch(r"[\d.,]+-", s):
+            neg, s = True, s[:-1]
+        pct = s.endswith("%")
+        if pct:
+            s = s[:-1].strip()
+        if (mark != "." and _DOTS.fullmatch(s)) or (mark == "," and _COMMAS.fullmatch(s)) or \
+                ("," in s and not _GROUPS.fullmatch(s)):
+            return None, False
+        if not re.fullmatch(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?", s.replace(",", ""), re.A | re.I):  # ASCII only
+            return None, False
+        v = Decimal(s.replace(",", ""))
+        v = (-v if neg else v) / (100 if pct else 1)
+    if not v.is_finite() or abs(v) > EXCEL_MAX or not isinstance(raw, float) and len(v.normalize().as_tuple()
+                                                                                    .digits) > 15:
+        return None, False
+    return v, True
+
+
+def region_currency(reg) -> str | None:
+    """The currency of a region: its fields' number formats, else the one its title names."""
+    units = [f.unit for f in reg.fields if f.unit not in (None, "number", "percent", "date")]
+    if units:
+        return units[-1]
+    named = _marks(reg.title or "")
+    return named.pop() if len(named) == 1 else None
+
+
+def month_axis_start(reg) -> int:
+    """First month of a fiscal month axis: consecutive ascending months wrapping from December to January
+    (Jul..Jun -> 7). Any other axis (Apr..Dec, Dec..Jan) is a calendar one: 1."""
+    ks = [key_text(r.key) for r in reg.rows] if reg.semantic.get("axis") == "month" else []
+    ms = [int(k[-2:]) for k in ks if k and k.startswith("month:")]
+    s = ms[0] if ms else 1
+    return s if s > 1 and len(ms) > 13 - s and ms == [(s - 1 + i) % 12 + 1 for i in range(len(ms))] else 1
+
+
+_YEARS = re.compile(r"(?<!\d)((?:19|20)\d\d)(?:\s*[-/_–—]\s*((?:19|20)?\d\d))?(?!\d)")
+_SHORT = re.compile(r"(?<![a-z])(?:(?:fy|cy)[\s_]?'?|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*[-'_])"
+                    r"(\d\d)(?![\d,/:])", re.I)
+_STAMP = re.compile(r"(?<!\d)(?:19|20)\d\d([-_.]?)(?:0[1-9]|1[0-2])\1(?:[0-2]\d|3[01])(?!\d)")
+
+
+def years_named(text, file: bool = False) -> list[str]:
+    """The years a file name (``file``) or a column label is for, read here and not with the planner's rules: a
+    split year ('2025-26', 'FY2025/26', '2025_26') is its END year; a two-digit year counts only after FY/CY or a
+    month and -, ' or _ ('FY25', 'Jan-25'); in a file name a date stamp ('2027-01-05') is not a year."""
+    t, out = str(text or ""), set()
+    if file:
+        t = _STAMP.sub(" ", t.split("@FY")[0])
+    for m in _YEARS.finditer(t):
+        split = m[2] and int(m[2]) % 100 == (int(m[1]) + 1) % 100
+        out |= {str(int(m[1]) + 1)} if split else {m[1]} | ({m[2]} if m[2] and len(m[2]) == 4 else set())
+    return sorted(out | {"20" + m[1] for m in _SHORT.finditer(t)})
+
+
+def key_text(v, year: str | None = None, start: int = 1) -> str | None:
+    # cached for text only: equal values of other types (Decimal('1.10') == Decimal('1.1')) read differently
+    return (_key_text if type(v) is str else _key_text.__wrapped__)(v, year, start)
+
+
+@functools.lru_cache(maxsize=1 << 18)
+def _key_text(v, year: str | None = None, start: int = 1) -> str | None:
+    """Case/space/punctuation-insensitive identity text (independent of mapping.normalize). A month keeps its
+    year ('month:2025-01'); only a month of ``year`` compares as a yearless 'month:01', and of the year before as
+    'month:@p-01'. With a fiscal month axis starting at month ``start`` > 1, its months ``start``..12 belong to the
+    next year. A period label ('q1 2025', not 'loan 2025') writes those two years as '@y' and '@p'."""
     if v is None:
         return None
     import datetime as dt
-    if isinstance(v, (dt.date, dt.datetime)):
-        return f"month:{v.month:02d}"
     if isinstance(v, float) and v == int(v):
         v = int(v)
-    raw = unicodedata.normalize("NFKC", str(v)).strip().casefold()
-    m = re.fullmatch(r"(\d{4})[-/.](\d{1,2})|(\d{1,2})[-/.](\d{4})", raw)
-    if m:
-        mo = int(m.group(2) or m.group(3))
-        if 1 <= mo <= 12:
-            return f"month:{mo:02d}"
-    m = re.fullmatch(r"([a-z]+)\.?(?:[\s,.-]+(\d{4}))?", raw)
-    if m and len(m.group(1)) >= 3:
-        for i, name in enumerate(_MONTHS):
-            if name.startswith(m.group(1)):
-                return f"month:{i + 1:02d}"
-    s = raw.replace("&", " and ")
-    s = re.sub(r"[^\w]+", " ", s)
-    s = re.sub(r"\s+", " ", s).strip()
-    return s or None
+    raw = str(v).strip().casefold()
+    m = re.fullmatch(r"(\d{4})[-/.](\d{1,2})(?:[-/.]\d{1,2})?|(\d{1,2})[-/.](\d{4})", raw)
+    n = re.fullmatch(r"([a-z]+)\.?(?:[\s,.-]+(\d{4})|[-'](\d{2}))?", raw)     # 'jan-25', "jan'25": 20YY
+    mo = next((i + 1 for i, name in enumerate(_MONTHS) if len(n.group(1)) >= 3 and name.startswith(n.group(1))),
+              None) if n else None
+    if isinstance(v, (dt.date, dt.datetime)):
+        k = f"month:{v.year}-{v.month:02d}"
+    elif m and 1 <= int(m.group(2) or m.group(3)) <= 12:
+        k = f"month:{m.group(1) or m.group(4)}-{int(m.group(2) or m.group(3)):02d}"
+    elif mo:
+        y = n.group(2) or n.group(3) and "20" + n.group(3)
+        k = f"month:{y}-{mo:02d}" if y else f"month:{mo:02d}"
+    else:
+        k = re.sub(r"\s+", " ", re.sub(r"[^\w]+", " ", raw.replace("&", " and "))).strip() or None
+    if k and str(year).isdigit():
+        y = int(year)
+        if re.fullmatch(r"month:\d{4}-\d\d", k):
+            mo = int(k[-2:])
+            fy = int(k[6:10]) + (1 < start <= mo)
+            return {y: f"month:{mo:02d}", y - 1: f"month:@p-{mo:02d}"}.get(fy, k)
+        if _PERIOD.fullmatch(k):        # 'q1 2025', 'q1 fy25' -> 'q1 @y', 'q1 fy@y'
+            two = {f"{y % 100:02d}": "@y", f"{(y - 1) % 100:02d}": "@p"}
+            k = re.sub(r"(?<![a-z])(fy ?|cy ?)(\d\d)$", lambda m: m[1] + two.get(m[2], m[2]), k)
+            return re.sub(rf"(?<!\d){y}(?!\d)", "@y", re.sub(rf"(?<!\d){y - 1}(?!\d)", "@p", k))
+    return k
 
 
-__all__ = ["read_source", "to_decimal", "key_text", "file_sha256"]
+__all__ = ["read_source", "to_decimal", "column_rules", "region_currency", "month_axis_start", "key_text",
+           "file_sha256"]

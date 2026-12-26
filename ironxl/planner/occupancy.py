@@ -44,23 +44,22 @@ def _data_bearing(ci) -> bool:
     return ci is not None and (ci.kind != "blank" or ci.has_comment or bool(ci.hyperlink))
 
 
-def region_footprints(regions: list[Region]) -> dict[str, list[tuple[str, int, int, int, int]]]:
-    """sheet -> [(region id, r1, c1, r2, c2)] including header and summary rows."""
-    out: dict[str, list] = {}
-    for reg in regions:
-        r1 = min([reg.first_row] + ([reg.header_row] if reg.header_row else []))
-        r2 = max([reg.last_row] + [s.row for s in reg.summaries])
-        out.setdefault(reg.sheet, []).append((reg.id, r1, reg.col_lo, r2, reg.col_hi))
+def cells_by_row(sd) -> dict[int, list]:
+    """{row: [(column, cell)] in column order}: built once per sheet, so each check reads only its own rows."""
+    out: dict[int, list] = {}
+    for (r, c), ci in sorted(sd.cells.items(), key=lambda kv: kv[0]):
+        out.setdefault(r, []).append((c, ci))
     return out
 
 
-def check_delete(model, reg: Region, rows: set[int]) -> tuple[list[dict], Collision | None]:
-    """Return (authorized cells, collision). Authorized cells are every data-bearing cell being removed."""
+def check_delete(model, reg: Region, rows: set[int], by_row: dict) -> tuple[list[dict], Collision | None]:
+    """Return (authorized cells, collision). Authorized cells are every data-bearing cell being removed.
+    ``by_row``: ``cells_by_row`` of the region's sheet."""
     sd = model.by_name[reg.sheet]
     lo, hi = _band(reg)
     authorized, foreign = [], []
-    for (r, c), ci in sorted(sd.cells.items()):
-        if r not in rows or not _data_bearing(ci):
+    for r, c, ci in ((r, c, ci) for r in sorted(rows) for c, ci in by_row.get(r, ())):
+        if not _data_bearing(ci):
             continue
         loc = f"{reg.sheet}!{cell_name(r, c)}"
         if lo <= c <= hi:
@@ -87,13 +86,12 @@ def check_delete(model, reg: Region, rows: set[int]) -> tuple[list[dict], Collis
     return authorized, col
 
 
-def check_insert(model, reg: Region, at: int) -> Collision | None:
+def check_insert(model, reg: Region, at: int, by_row: dict) -> Collision | None:
     """Would inserting a full row before ``at`` split anything that does not belong to ``reg``?"""
     sd = model.by_name[reg.sheet]
     lo, hi = _band(reg)
     split = []
-    above = {c for (r, c), ci in sd.cells.items() if r == at - 1 and _data_bearing(ci) and not lo <= c <= hi}
-    below = {c for (r, c), ci in sd.cells.items() if r == at and _data_bearing(ci) and not lo <= c <= hi}
+    above, below = ({c for c, ci in by_row.get(r, ()) if _data_bearing(ci) and not lo <= c <= hi} for r in (at - 1, at))
     for c in sorted(above & below):
         split.append(f"{reg.sheet}!{cell_name(at - 1, c)}:{cell_name(at, c)}")
     for m in sd.merged:
@@ -111,31 +109,4 @@ def check_insert(model, reg: Region, at: int) -> Collision | None:
     return None
 
 
-def occupancy_summary(model, regions: list[Region]) -> dict:
-    """Per sheet: region footprints and foreign data-bearing cells (for inspection and evidence)."""
-    fp = region_footprints(regions)
-    out = {}
-    for sd in model.sheets:
-        rects = fp.get(sd.name, [])
-        foreign = 0
-        for (r, c), ci in sd.cells.items():
-            if not _data_bearing(ci):
-                continue
-            if not any(r1 <= r <= r2 and c1 <= c <= c2 for (_i, r1, c1, r2, c2) in rects):
-                foreign += 1
-        overlaps = []
-        for i, a in enumerate(rects):
-            for b in rects[i + 1:]:
-                rows_meet = a[1] <= b[3] and b[1] <= a[3]
-                cols_meet = a[2] <= b[4] and b[2] <= a[4]
-                if rows_meet and cols_meet:
-                    overlaps.append([a[0], b[0], "intersecting"])
-                elif rows_meet and (a[4] + 1 >= b[2] and b[4] + 1 >= a[2]):
-                    overlaps.append([a[0], b[0], "adjacent"])
-                elif rows_meet:
-                    overlaps.append([a[0], b[0], "side-by-side"])
-        out[sd.name] = {"regions": [list(x) for x in rects], "unowned_cells": foreign, "relations": overlaps}
-    return out
-
-
-__all__ = ["check_delete", "check_insert", "occupancy_summary", "region_footprints", "Collision"]
+__all__ = ["cells_by_row", "check_delete", "check_insert", "Collision"]

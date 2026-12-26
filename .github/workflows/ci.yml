@@ -24,6 +24,7 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: python -m pip install --upgrade pip
       - run: pip install -e ".[dev]"
+      - run: python -m ruff check ironxl tests benchmarks
       - run: python -m pytest -q
       - run: python examples/annual_report/run_example.py
 

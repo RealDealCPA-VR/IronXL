@@ -1,6 +1,7 @@
 """Typed expression tree for Excel formulas (Pratt parser over the lossless token stream)."""
 from __future__ import annotations
 
+import decimal
 from dataclasses import dataclass, field
 
 from . import tokenizer as T
@@ -9,6 +10,10 @@ from .references import Ref, parse_ref
 
 class ParseError(ValueError):
     pass
+
+
+# functions newer than Excel 2007 that IronXL computes: Excel stores them as _xlfn.NAME
+PREFIXED = frozenset({"IFNA", "IFS", "SWITCH", "MAXIFS", "MINIFS", "XLOOKUP", "XMATCH", "CONCAT"})
 
 
 @dataclass
@@ -165,8 +170,8 @@ class _Parser:
     def nud(self) -> Node:
         t = self.next()
         k = t.kind
-        if k == T.NUMBER:
-            return Num(float(t.text))
+        if k == T.NUMBER:       # Excel keeps 15 significant digits of a typed number, truncating the rest
+            return Num(float(decimal.Context(prec=15, rounding=decimal.ROUND_DOWN).create_decimal(t.text)))
         if k == T.TEXT:
             return Str(t.text[1:-1].replace('""', '"'))
         if k == T.BOOL:
@@ -193,10 +198,9 @@ class _Parser:
                 raise ParseError("expected ')'")
             return items[0] if len(items) == 1 else Union(items)
         if k == T.FUNC:
-            name = t.text[:-1].upper()
-            for p in ("_XLFN._XLWS.", "_XLFN.", "_XLWS."):
-                if name.startswith(p):
-                    name = name[len(p):]
+            name = T.function_name(t.text)
+            if name == t.text[:-1].upper() and name in PREFIXED:
+                name = "_BARE." + name          # Excel stores it as _xlfn.NAME; written bare it is #NAME?
             args: list[Node] = []
             if self.peek() is not None and self.peek().kind == T.CLOSE:
                 self.next()
@@ -219,22 +223,3 @@ class _Parser:
 def parse(formula: str) -> Node:
     return _Parser(T.tokenize(formula)).parse()
 
-
-def walk(node: Node):
-    yield node
-    for child in _children(node):
-        yield from walk(child)
-
-
-def _children(node: Node):
-    if isinstance(node, Func):
-        return node.args
-    if isinstance(node, Unary):
-        return [node.operand]
-    if isinstance(node, Percent):
-        return [node.operand]
-    if isinstance(node, Binary):
-        return [node.left, node.right]
-    if isinstance(node, Union):
-        return node.items
-    return []

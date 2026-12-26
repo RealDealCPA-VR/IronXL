@@ -11,7 +11,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 
 from . import tokenizer as T
-from .references import Ref, parse_ref
+from .references import parse_ref, sheet_key
 
 CellKey = tuple[str, int, int]  # (sheet, row, col)
 
@@ -24,13 +24,20 @@ class FormulaInfo:
     names: list[str] = field(default_factory=list)
     functions: list[str] = field(default_factory=list)
     external: bool = False
-    dynamic: bool = False          # INDIRECT/OFFSET etc. — dependencies not statically known
+    dynamic: bool = False          # INDIRECT/OFFSET or a computed range end — dependencies not statically known
     three_d: bool = False
+    unresolved: bool = False       # reads cells the graph cannot place: a table reference (Table1[Col], a bare
+                                   # table name), an unknown name, or a defined name with relative references
     ref_errors: int = 0
     parse_error: str | None = None
 
+    @property
+    def opaque(self) -> bool:
+        """Reads cells not statically known: the graph makes it a dependent of every cell."""
+        return self.dynamic or self.three_d or self.unresolved or self.parse_error is not None
 
-DYNAMIC_FUNCS = {"INDIRECT", "OFFSET", "INDEX"}   # INDEX can return references; tracked conservatively
+
+DYNAMIC_FUNCS = {"INDIRECT", "OFFSET"}      # build references at run time
 VOLATILE_FUNCS = {"NOW", "TODAY", "RAND", "RANDBETWEEN", "RANDARRAY", "OFFSET", "INDIRECT", "INFO", "CELL"}
 # results that depend on when, where or by whom the workbook is calculated, not only on its cells: a stored
 # result is a snapshot, never evidence (two correct calculations at different times or paths differ)
@@ -39,56 +46,60 @@ UNREPEATABLE_FUNCS = {"NOW", "TODAY", "RAND", "RANDBETWEEN", "RANDARRAY", "INFO"
 
 def analyse_formula(key: CellKey, formula: str, resolve_name=None) -> FormulaInfo:
     info = FormulaInfo(key, formula)
-    sheet = key[0]
     try:
-        toks = T.tokenize(formula)
+        _scan(info, formula, key[0], resolve_name, set(), top=True)
     except T.TokenizeError as exc:
         info.parse_error = str(exc)
-        return info
-    for t in toks:
-        if t.kind == T.FUNC:
-            fname = t.text[:-1].upper().removeprefix("_XLFN.").removeprefix("_XLWS.")
-            info.functions.append(fname)
-            if fname in ("INDIRECT", "OFFSET"):
-                info.dynamic = True
-        elif t.kind == T.ERROR and t.text.upper() == "#REF!":
-            info.ref_errors += 1
-        elif t.kind == T.OPERAND:
-            if t.sub == "ref":
-                ref = parse_ref(t.text)
-                if ref.is_error:
-                    info.ref_errors += 1
-                elif ref.is_external:
-                    info.external = True
-                elif ref.is_3d:
-                    info.three_d = True
-                else:
-                    r1, c1, r2, c2 = ref.bounds()
-                    info.refs.append((ref.resolved_sheet(sheet), r1, c1, r2, c2))
-            elif t.sub == "name":
-                if t.text[:6].lower() == "_xlpm.":     # a LET/LAMBDA parameter, local to the formula
-                    continue
-                info.names.append(t.text)
-                if resolve_name is not None:
-                    target = resolve_name(t.text, sheet)
-                    if target:
-                        for rt in _refs_of_text(target):
-                            if rt.is_external:
-                                info.external = True
-                            elif not rt.is_error and not rt.is_3d:
-                                r1, c1, r2, c2 = rt.bounds()
-                                info.refs.append((rt.resolved_sheet(sheet), r1, c1, r2, c2))
-            elif t.sub == "structured":
-                info.names.append(t.text.split("[", 1)[0])
     return info
 
 
-def _refs_of_text(text: str) -> list[Ref]:
+def relative_refs(text: str) -> bool:
+    """Whether ``text`` (a defined name's formula) has a relative reference; False if it does not tokenize."""
     try:
-        return [parse_ref(t.text) for t in T.tokenize(text.lstrip("="))
-                if t.kind == T.OPERAND and t.sub == "ref"]
+        return any(t.sub == "ref" and parse_ref(t.text).relative for t in T.tokenize(text.lstrip("=")))
     except T.TokenizeError:
-        return []
+        return False
+
+
+def _scan(info: FormulaInfo, text: str, sheet: str, resolve_name, seen: set, top: bool) -> None:
+    """Record what ``text`` reads; defined names are followed (recursively, each once)."""
+    for t in T.tokenize(text):
+        if t.kind == T.FUNC:
+            fname = T.function_name(t.text)
+            if top:
+                info.functions.append(fname)
+            info.dynamic |= fname in DYNAMIC_FUNCS
+        elif t.kind == T.INFIX and t.text == ":":       # a range end computed at run time (A1:INDEX(...))
+            info.dynamic = True
+        elif t.kind == T.ERROR and t.text.upper() == "#REF!":
+            info.ref_errors += top
+        elif t.kind == T.OPERAND and t.sub == "ref":
+            ref = parse_ref(t.text)
+            if ref.is_error:
+                info.ref_errors += top
+            elif ref.is_external:
+                info.external = True
+            elif ref.is_3d:
+                info.three_d = True
+            else:
+                info.refs.append((ref.resolved_sheet(sheet), *ref.bounds()))
+        elif t.kind == T.OPERAND and t.sub == "structured":
+            info.unresolved = True
+            if top:
+                info.names.append(t.text.split("[", 1)[0])
+        elif t.kind == T.OPERAND and t.text[:6].lower() != "_xlpm.":    # LET/LAMBDA parameters are local
+            if top:
+                info.names.append(t.text)
+            target = resolve_name(t.text, sheet) if resolve_name is not None else None
+            if resolve_name is not None and target is None:
+                info.unresolved = True          # not a defined name: a table name (=SUM(Tb)) reads its table
+            elif target and t.text.lower() not in seen:
+                seen.add(t.text.lower())
+                info.unresolved |= relative_refs(target)    # read relative to the cell using the name
+                try:
+                    _scan(info, target.lstrip("="), sheet, resolve_name, seen, False)
+                except T.TokenizeError:
+                    info.dynamic = True
 
 
 class DependencyGraph:
@@ -106,8 +117,10 @@ class DependencyGraph:
         if not self._dirty:
             return
         self._fcols = defaultdict(lambda: defaultdict(list))
+        self._sheet = {}                 # sheet names are matched caselessly, as Excel does
         for (s, r, c) in self.formulas:
-            self._fcols[s][c].append(r)
+            self._sheet[sheet_key(s)] = s
+            self._fcols[sheet_key(s)][c].append(r)
         for s in self._fcols:
             for c in self._fcols[s]:
                 self._fcols[s][c].sort()
@@ -115,8 +128,10 @@ class DependencyGraph:
         self._cell_readers: dict[CellKey, list[CellKey]] = defaultdict(list)
         self._col_readers: dict[tuple[str, int], list[tuple[int, int, CellKey]]] = defaultdict(list)
         self._wide_readers: dict[str, list[tuple[int, int, int, int, CellKey]]] = defaultdict(list)
+        self._opaque = [key for key, info in self.formulas.items() if info.opaque]
         for key, info in self.formulas.items():
             for (s, r1, c1, r2, c2) in info.refs:
+                s = sheet_key(s)
                 if r1 == r2 and c1 == c2:
                     self._cell_readers[(s, r1, c1)].append(key)
                 elif c2 - c1 < 64:
@@ -129,15 +144,16 @@ class DependencyGraph:
     def formula_cells_in(self, sheet: str, r1: int, c1: int, r2: int, c2: int) -> list[CellKey]:
         self._index()
         out = []
-        cols = self._fcols.get(sheet, {})
-        for c, rows in cols.items():
+        s = sheet_key(sheet)
+        for c, rows in self._fcols.get(s, {}).items():
             if c1 <= c <= c2:
                 lo = bisect.bisect_left(rows, r1)
                 hi = bisect.bisect_right(rows, r2)
-                out.extend((sheet, r, c) for r in rows[lo:hi])
+                out.extend((self._sheet[s], r, c) for r in rows[lo:hi])
         return out
 
     def precedents(self, key: CellKey) -> list[CellKey]:
+        """Formula cells ``key`` reads through its static references (opaque formulas add none)."""
         info = self.formulas.get(key)
         if not info:
             return []
@@ -147,20 +163,22 @@ class DependencyGraph:
         return out
 
     def dependents_of_cell(self, key: CellKey) -> list[CellKey]:
+        """Formula cells statically reading ``key``; opaque formulas (INDIRECT, OFFSET, ...) are reached only
+        through ``downstream``."""
         self._index()
-        s, r, c = key
-        out = list(self._cell_readers.get(key, ()))
+        s, r, c = sheet_key(key[0]), key[1], key[2]
+        out = list(self._cell_readers.get((s, r, c), ()))
         out += [dep for (r1, r2, dep) in self._col_readers.get((s, c), ()) if r1 <= r <= r2]
         out += [dep for (r1, c1, r2, c2, dep) in self._wide_readers.get(s, ()) if r1 <= r <= r2 and c1 <= c <= c2]
         return out
 
     def downstream(self, seeds: set[CellKey]) -> set[CellKey]:
-        """All formula cells that (transitively) read any of ``seeds``."""
-        seen: set[CellKey] = set()
-        frontier = list(seeds)
+        """All formula cells that (transitively) read any of ``seeds``; any change reaches every opaque formula."""
+        self._index()
+        seen = {k for k in self._opaque if len(seeds) > 1 or k not in seeds} if seeds else set()
+        frontier = list(seeds) + list(seen)
         while frontier:
-            cur = frontier.pop()
-            for dep in self.dependents_of_cell(cur):
+            for dep in self.dependents_of_cell(frontier.pop()):
                 if dep not in seen:
                     seen.add(dep)
                     frontier.append(dep)

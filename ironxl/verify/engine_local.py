@@ -32,7 +32,7 @@ import time
 from pathlib import Path
 
 from ..formulas.evaluator import ExcelError
-from ..formulas.references import cell_name
+from ..formulas.references import MAX_COL, MAX_ROW, cell_name
 from ..formulas.translate import names_in, references_in
 
 BOOK = "w.xlsx"
@@ -41,6 +41,14 @@ _DYNAMIC = re.compile(r"\b(INDIRECT|OFFSET|CELL|INFO)\s*\(", re.I)
 MAX_AREA = 5_000_000          # cells in one engine-requested range (arrays are materialised)
 CHUNK = 2_000                 # formulas per job
 PARALLEL_MIN = 20_000         # below this many formulas, evaluate in-process
+EDGE = "reads a range ending in the last row or column, which the formulas engine reads as its first cell"
+
+
+def edge_ref(ref) -> bool:
+    """Whether the ``formulas`` package (1.3.4) misreads ``ref``: naming a range it drops row 1048576 and
+    column XFD, so A4:A1048576 becomes A4:A, read back as A4 (A4:XFD4 likewise). Whole columns and rows
+    (A:A, 1:1) are unaffected."""
+    return any(c is not None and (c.row == MAX_ROW or c.col == MAX_COL) for c in (ref.start, ref.end))
 
 
 class _Index:
@@ -77,17 +85,17 @@ class _Index:
         if ci.kind == "f":
             if ci.cached is None:
                 return None, f"{sheet}!{cell_name(r, c)} has no cached value"
-            v = ci.cached
+            v = ci.cached             # a formula result is never rounded: it stands for the formula
         else:
             v = self.model.cell(sheet, r, c).value
+            if isinstance(v, float):
+                v = round(v, 15)      # constants only, as the engine's own workbook loader does
         if isinstance(v, ExcelError):
             return ("#ERR", str(v)), None
-        if isinstance(v, float):
-            v = round(v, 15)          # as the engine's own workbook loader does
         return v, None
 
 
-def _name_targets(model, name: str, sheet: str, depth: int = 0) -> list[tuple[str, object]] | None:
+def _name_targets(model, name: str, depth: int = 0) -> list[tuple[str, object]] | None:
     """Global defined name -> its references (sheet, Ref); None when it cannot be supplied safely."""
     text = model.names.get((name.lower(), None))
     if text is None or depth > 5:
@@ -98,7 +106,7 @@ def _name_targets(model, name: str, sheet: str, depth: int = 0) -> list[tuple[st
             return None
         out.append((ref.sheet, ref))
     for n in names_in(text):
-        sub = _name_targets(model, n, sheet, depth + 1)
+        sub = _name_targets(model, n, depth + 1)
         if sub is None:
             return None
         out.extend(sub)
@@ -138,7 +146,7 @@ def build_jobs(model, keys, chunk: int | None = None, arrays: bool = False):
         problem = None
         cell_names = {}
         for n in names_in(f):
-            targets = _name_targets(model, n, s)
+            targets = _name_targets(model, n)
             if targets is None:
                 problem = f"defined name {n} not suppliable"
                 break
@@ -152,6 +160,9 @@ def build_jobs(model, keys, chunk: int | None = None, arrays: bool = False):
                     break
                 if ref.is_error:
                     continue
+                if edge_ref(ref):
+                    problem = EDGE
+                    break
                 sheet = idx.upper.get(sh.upper())
                 if sheet is None:
                     continue
@@ -323,22 +334,32 @@ def _serve() -> None:
             _send(out, ("err", f"{type(exc).__name__}: {exc}"[:200]))
 
 
+WORKER = ["-m", "ironxl.verify.engine_local"]      # interpreter arguments that start a worker
+
+
 class _WorkerPool:
     def __init__(self, size: int):
         root = str(Path(__file__).resolve().parents[2])
         env = dict(os.environ, TQDM_DISABLE="1",
                    PYTHONPATH=os.pathsep.join([root] + [p for p in [os.environ.get("PYTHONPATH")] if p]))
+        # seconds one job may take; a worker that exceeds it is ended and its cells stay uncovered
+        self.timeout = float(os.environ.get("IRONXL_ENGINE_TIMEOUT", 600))
+        self.expired: set[int] = set()
         self.procs = []
         try:
             for _ in range(size):
                 self.procs.append(subprocess.Popen(
-                    [sys.executable, "-m", "ironxl.verify.engine_local"], stdin=subprocess.PIPE,
+                    [sys.executable, *WORKER], stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, cwd=root))
         except Exception:
             self.close()
             raise
         self.size = len(self.procs)
         self.peaks: dict[int, float] = {}
+
+    def _expire(self, proc) -> None:
+        self.expired.add(proc.pid)
+        proc.kill()
 
     def map(self, jobs):
         """Yield (job, results, error) as workers finish; one thread feeds each worker."""
@@ -353,6 +374,8 @@ class _WorkerPool:
                     job = todo.get_nowait()
                 except queue.Empty:
                     return
+                timer = threading.Timer(self.timeout, self._expire, args=(proc,))
+                timer.start()
                 try:
                     _send(proc.stdin, job)
                     status, payload = _recv(proc.stdout)
@@ -362,9 +385,12 @@ class _WorkerPool:
                         done.put((job, results, None))
                     else:
                         done.put((job, None, payload))
-                except Exception as exc:          # worker died: fail this job and every job left to it
-                    done.put((job, None, f"{type(exc).__name__}"))
+                except Exception as exc:          # worker died or was ended: fail this job, leave the rest
+                    done.put((job, None, f"no result within {self.timeout:g} s" if proc.pid in self.expired
+                              else type(exc).__name__))
                     return
+                finally:
+                    timer.cancel()
 
         threads = [threading.Thread(target=feed, args=(p,), daemon=True) for p in self.procs]
         for t in threads:
@@ -395,6 +421,7 @@ class _WorkerPool:
                 p.wait(timeout=10)
             except Exception:
                 p.kill()
+                p.wait()
 
     def __enter__(self):
         return self
@@ -478,16 +505,14 @@ def run_local(model, keys, lock, stats: dict | None = None) -> tuple[dict, dict,
                 absorb(job, eval_job(job))
     else:
         with pool:
-            if stats is not None:
-                stats["workers"] = pool
             for job, results, err in pool.map(jobs):
                 if err:                   # a worker failed: nothing in that job is covered
                     for s, r, c, _f in job["cells"]:
                         uncovered[(s, r, c)] = f"worker failed: {err}"
                 else:
                     absorb(job, results)
-    if stats is not None and "workers" in stats:
-        stats["worker_peak_mb"] = round(sum(stats.pop("workers").peaks.values()), 1)
+        if stats is not None:
+            stats["worker_peak_mb"] = round(sum(pool.peaks.values()), 1)
     return values, uncovered, time.time() - t0, mode
 
 

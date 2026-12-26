@@ -28,8 +28,8 @@ _CT_FEATURES = [
     ("connections+xml", "connections"),
     ("queryTable", "query_tables"),
     ("vbaProject", "vba"),
+    ("threadedComments", "threaded_comments"),     # before "comments+xml", which it also contains
     ("comments+xml", "comments"),
-    ("threadedComments", "threaded_comments"),
     ("vmlDrawing", "vml_drawings"),
     ("slicer", "slicers"),
     ("timeline", "timelines"),
@@ -190,6 +190,7 @@ def _workbook_settings(wb) -> dict:
 
 
 _MAIN_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+_X14_NS = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"
 _CLEAR_TAGS = frozenset({_MAIN_NS + "c", _MAIN_NS + "row"})
 _CELL_TAGS = _CLEAR_TAGS | {_MAIN_NS + "v", _MAIN_NS + "is", _MAIN_NS + "t"}
 
@@ -214,14 +215,8 @@ def _sheet_features(pkg: SafePackage, part: str) -> dict[str, int]:
             formula_kinds[t] += 1
             if el.get("cm") is not None:
                 counts["dynamic_array_formulas"] += 1
-        elif name == "c":
-            el.clear(keep_tail=True)
-            continue
-        elif name == "row":
-            el.clear(keep_tail=True)
-            continue
         key = name
-        if q.namespace and "x14" in (q.namespace or "") and name in ("conditionalFormatting", "dataValidation"):
+        if q.namespace == _X14_NS and name in ("conditionalFormatting", "dataValidation"):
             key = "x14:" + name
         feat = _SHEET_ELEMENTS.get(key)
         if feat:

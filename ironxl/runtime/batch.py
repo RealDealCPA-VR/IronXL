@@ -30,8 +30,8 @@ import uuid
 from pathlib import Path
 
 from .. import errors as E
-from ..ir.plan_integrity import PlanIntegrityError
 from ..version import __version__
+from .api import _contained
 
 STATES = ("verified", "review", "rejected")
 
@@ -42,13 +42,6 @@ def _sha(p: Path) -> str:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
-
-
-def _inside(root: Path, p: str | Path, what: str) -> Path:
-    rp = (root / p).resolve() if not Path(p).is_absolute() else Path(p).resolve()
-    if rp != root and root not in rp.parents:
-        raise PlanIntegrityError(f"{what} {str(p)!r} is outside the batch workspace")
-    return rp
 
 
 def load_manifest(path: str | Path) -> dict:
@@ -69,23 +62,29 @@ def load_manifest(path: str | Path) -> dict:
         bad = set(j) - {"id", "blueprint", "data", "period", "history", "allow_partial"}
         if bad:
             raise E.InvalidInputError(f"job {jid}: unknown keys {sorted(bad)}")
+        if not isinstance(j.get("data"), list):
+            raise E.InvalidInputError(f"job {jid}: 'data' must be a list of files")
         jobs.append({
             "id": jid,
-            "blueprint": str(_inside(root, j["blueprint"], "blueprint")),
-            "data": [str(_inside(root, d, "data")) for d in j["data"]],
+            "blueprint": str(_contained(j["blueprint"], root, "blueprint")),
+            "data": [str(_contained(d, root, "data")) for d in j["data"]],
             "period": str(j["period"]) if j.get("period") is not None else None,
-            "history": {str(y): [str(_inside(root, f, "history")) for f in (fs if isinstance(fs, list) else [fs])]
+            "history": {str(y): [str(_contained(f, root, "history")) for f in (fs if isinstance(fs, list) else [fs])]
                         for y, fs in (j.get("history") or {}).items()},
             "allow_partial": bool(j.get("allow_partial", False)),
         })
-    out = _inside(root, m.get("out", "out"), "out")
+    out = _contained(m.get("out", "out"), root, "out")
+    if m.get("backends") is not None and not isinstance(m["backends"], list):
+        raise E.InvalidInputError("'backends' must be a list of engine names")
     return {"root": str(root), "out": str(out), "concurrency": max(1, int(m.get("concurrency", os.cpu_count() or 1))),
             "atomic": bool(m.get("atomic", False)), "backends": m.get("backends"), "jobs": jobs}
 
 
-def job_key(job: dict) -> str:
+def job_key(job: dict, backends: list | None = None) -> str:
+    """A result verified by other engines is not a result of this run: the engines are part of the key."""
     h = hashlib.sha256()
     h.update(f"ironxl/{__version__}\0{job['period']}\0{job['allow_partial']}\0".encode())
+    h.update(json.dumps(sorted(backends) if backends is not None else None).encode())
     h.update(_sha(Path(job["blueprint"])).encode())
     for d in job["data"]:
         h.update(b"\0data\0" + _sha(Path(d)).encode())
@@ -175,7 +174,7 @@ def run_batch(manifest: str | Path, *, concurrency: int | None = None, executor:
 
     todo = []
     for job in m["jobs"]:
-        key = job_key(job)
+        key = job_key(job, m["backends"])
         prev = journal.get(job["id"])
         if prev and prev.get("key") == key and prev.get("final") and Path(prev["final"]).exists() \
                 and _sha(Path(prev["final"])) == prev.get("final_sha256") and not m["atomic"]:

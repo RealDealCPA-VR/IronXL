@@ -41,8 +41,11 @@ IronXL treats every workbook, data file, formula, link, macro and model output a
 - Blueprints are **data-bearing** by default (reference package, cell values, cached results) and marked
   `exportable: false`.
 - **Sanitised export** (`ironxl export --level values|labels`) re-learns a template from a scrubbed copy of the
-  reference (numbers zeroed, cached results and chart caches cleared, comments, document properties and external
-  link targets redacted; with `labels`, text replaced by per-export keyed pseudonyms). An independent leak scan then
+  reference (numbers zeroed, including numeric literals in formulas, defined names, conditional formats and table
+  columns; cached results and chart caches cleared; comments, document properties, headers and footers, validation
+  messages and external link targets redacted; with `labels`, text replaced by per-export keyed pseudonyms). Whole
+  numbers below 100 inside formulas are kept, because they are almost always structure (`ROUND(x,2)`, a lookup
+  column index) and zeroing them would break the template. An independent leak scan then
   checks every exported part and the blueprint against the original's confidential values; any hit refuses the
   export. Pivot caches, external links, VBA, embedded objects, query connections and custom XML are refused
   outright.

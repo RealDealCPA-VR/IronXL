@@ -6,8 +6,7 @@ from collections import Counter
 from pathlib import Path
 
 from ..adapters.package import SafePackage, require_supported_workbook
-from ..formulas.evaluator import (ENGINE_NAME, SUPPORTED_FUNCTIONS, CircularReference, Evaluator,
-                                  Unverifiable, values_equal)
+from ..formulas.evaluator import ENGINE_NAME, SUPPORTED_FUNCTIONS, Evaluator, values_equal
 from ..formulas.graph import VOLATILE_FUNCS, DependencyGraph, analyse_formula
 from ..inventory.capability import capabilities_from_inventory
 from ..inventory.cells import load_model
@@ -101,7 +100,7 @@ def compile_blueprint(path: str | Path, *, policy: str = "strict", examples: lis
                     oracle["mismatch"] += 1
                     if len(mismatches) < 20:
                         mismatches.append({"cell": f"{sheet}!{r}:{c}", "cached": ci.cached, "oracle": got})
-            except (Unverifiable, CircularReference, Exception):
+            except Exception:
                 oracle["unverifiable"] += 1
     for rec in cells:
         if rec.pattern:

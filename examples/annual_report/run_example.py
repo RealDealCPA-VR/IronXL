@@ -23,7 +23,7 @@ from ironxl.ir.schema import pretty_json  # noqa: E402
 
 
 def main():
-    for f in HERE.glob("*.xlsx"):
+    for f in [*HERE.glob("*.xlsx"), *HERE.glob("*.report.json")]:
         f.unlink()
     ref = G.annual_report(HERE / "reference.xlsx")
     G.write_csv(HERE / "tb_2026.csv", *G.tb_2026_rows())

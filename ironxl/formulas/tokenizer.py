@@ -28,6 +28,7 @@ POSTFIX = "POSTFIX"      # %
 WS = "WS"
 EQ = "EQ"
 
+# every Excel error literal: the one list (the writer and backends use it too)
 ERRORS = ("#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A", "#GETTING_DATA",
           "#SPILL!", "#CALC!", "#FIELD!", "#BLOCKED!", "#UNKNOWN!", "#CONNECT!", "#BUSY!")
 
@@ -46,9 +47,6 @@ class Token:
     kind: str
     text: str
     sub: str = ""          # OPERAND: "ref" | "name" | "structured" ; SEP: "arg" | "union"
-
-    def __repr__(self) -> str:  # pragma: no cover - debugging aid
-        return f"{self.kind}:{self.sub}:{self.text!r}" if self.sub else f"{self.kind}:{self.text!r}"
 
 
 def _read_bracket(s: str, i: int) -> int:
@@ -127,8 +125,10 @@ def tokenize(formula: str) -> list[Token]:
             i = j
             continue
         if ch == "{":
-            j = s.find("}", i)
-            if j < 0:
+            j = i + 1
+            while j < n and s[j] != "}":
+                j = _read_quoted(s, j, '"') if s[j] == '"' else j + 1
+            if j >= n:
                 raise TokenizeError("unterminated array constant")
             toks.append(Token(ARRAY, s[i:j + 1]))
             i = j + 1
@@ -185,7 +185,7 @@ def tokenize(formula: str) -> list[Token]:
             j = _read_bracket(s, i)
         while j < n:
             c = s[j]
-            if c in _WORD_CHARS:
+            if c in _WORD_CHARS or c > "\x7f":    # unquoted sheet and defined names may be non-ASCII
                 j += 1
             elif c == "[":
                 j = _read_bracket(s, j)
@@ -240,5 +240,6 @@ def render(tokens: list[Token]) -> str:
     return "".join(t.text for t in tokens)
 
 
-def function_names(tokens: list[Token]) -> list[str]:
-    return [t.text[:-1].upper().removeprefix("_XLFN.").removeprefix("_XLWS.") for t in tokens if t.kind == FUNC]
+def function_name(func_text: str) -> str:
+    """Upper-case name of a FUNC token ("_xlfn.XLOOKUP(" -> "XLOOKUP")."""
+    return func_text[:-1].upper().removeprefix("_XLFN.").removeprefix("_XLWS.")

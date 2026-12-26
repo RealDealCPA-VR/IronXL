@@ -13,7 +13,8 @@ from ..formulas.references import cell_name
 from ..formulas.translate import references_in
 from ..inventory.cells import WorkbookModel
 from ..ir.schema import CellRecord, Invariant, PeriodInfo, Region
-from .regions import YEAR_RE, link_target, r1c1_pattern
+from ..mapping.normalize import currencies, month_token, period_label
+from .regions import link_target, r1c1_pattern, years_in
 
 CONTROL_WORDS = re.compile(r"\b(check|control|difference|diff|variance|reconcil\w*|out of balance|balanced?|"
                            r"tie[- ]?out|proof)\b", re.I)
@@ -43,41 +44,51 @@ def unit_from_format(fmt: str | None) -> str | None:
         return None
     if "%" in fmt:
         return "percent"
-    for sym, cur in (("$", "USD"), ("€", "EUR"), ("£", "GBP"), ("¥", "JPY")):
-        if sym in fmt:
-            return cur
-    if re.search(r"[#0]", fmt):
+    tag, body = re.search(r"\[\$([^\]-]+)", fmt), re.sub(r"\[[^\]]*\]", "", fmt)
+    cur = currencies(tag.group(1) if tag else body)     # '[$A$-C09]#,##0': the symbol before the locale
+    if len(cur) == 1:
+        return cur.pop()
+    if re.search(r"[#0]", body):
         return "number"
-    if re.search(r"[dmy]", fmt, re.I):
+    if re.search(r"[dmy]", body, re.I):
         return "date"
     return None
 
 
 def detect_period(model: WorkbookModel, regions: list[Region]) -> PeriodInfo:
+    """The reporting period is the latest year named in titles (first rows of a sheet, outside regions) and
+    region headers; years in other text (notes, descriptions) are not period labels. Period cells are those
+    titles, headers and region keys ('Jan 2025') that carry the reference or prior year."""
     header_rows = {(r.sheet, r.header_row) for r in regions if r.header_row}
+    region_rows = {(g.sheet, rr.row) for g in regions for rr in g.rows}
+    key_cells = {(g.sheet, rr.row, g.key_col) for g in regions for rr in g.rows}
     years: Counter = Counter()
-    cells: list[str] = []
+    found: dict[str, list[str]] = {}
     for sd in model.sheets:
         for (r, c), ci in sd.cells.items():
+            label = (sd.name, r) in header_rows or (r <= 4 and (sd.name, r) not in region_rows)
             text = None
-            if ci.kind == "s":
+            if ci.kind == "s" and (label or (sd.name, r, c) in key_cells and period_label(ci.value)):
                 text = str(ci.value)
             elif ci.kind == "n" and (sd.name, r) in header_rows and isinstance(ci.value, (int, float)) \
                     and ci.value == int(ci.value) and 1900 <= ci.value <= 2100:
                 text = str(int(ci.value))
-            if not text:
-                continue
-            found = YEAR_RE.findall(text)
-            if found:
-                for y in found:
-                    years[y] += 1
-                cells.append(f"{sd.name}!{cell_name(r, c)}")
+            ys = years_in(text)
+            if ys:
+                found[f"{sd.name}!{cell_name(r, c)}"] = ys
+                if label:
+                    years.update(ys)
     if not years:
         return PeriodInfo()
-    top = max(years)  # the latest year mentioned in labels is the reporting period by convention
-    prior = str(int(top) - 1) if str(int(top) - 1) in years else None
-    conf = 0.9 if years[top] >= 2 else 0.6
-    return PeriodInfo(reference=top, prior=prior, cells=sorted(cells), confidence=conf)
+    top = max(years)
+    prior = str(int(top) - 1) if any(str(int(top) - 1) in ys for ys in found.values()) else None   # keys count
+    # confident only if the labels name consecutive years up to the latest (FY2025, FY2024, FY2023; not 'Vision 2030'
+    # beside 'FY2025'); all of them are period labels then
+    clear = set(years) == {str(y) for y in range(int(min(years)), int(top) + 1)}
+    run = [str(y) for y in range(min(int(min(years)), int(prior or top)), int(top) + 1)]    # key years count
+    cells = sorted(ref for ref, ys in found.items() if set(run if clear else [top, prior]) & set(ys))
+    return PeriodInfo(reference=top, prior=prior, cells=cells, confidence=0.9 if clear else 0.5,
+                      years=run if clear else [])
 
 
 def classify(model: WorkbookModel, regions: list[Region], period: PeriodInfo,
@@ -90,7 +101,6 @@ def classify(model: WorkbookModel, regions: list[Region], period: PeriodInfo,
                 region_cell[(reg.sheet, rr.row, f.col)] = (reg, f.id)
     summary_cells = {(reg.sheet, s.row, s.col) for reg in regions for s in reg.summaries}
     header_cells = set()
-    title_cells = set()
     for reg in regions:
         if reg.header_row:
             for f in reg.fields:
@@ -185,7 +195,6 @@ def classify(model: WorkbookModel, regions: list[Region], period: PeriodInfo,
                     role, conf, reason = "section_title", 0.75, "emphasised text at top of sheet"
                 elif filled_per_row.get(r, 0) == 1:
                     role, conf, reason = "section_title", 0.6, "standalone label row"
-                    title_cells.add(key)
                 else:
                     role, conf, reason = "label", 0.6, "text"
             elif ci.kind in ("n", "d", "b", "e"):
@@ -204,11 +213,6 @@ def classify(model: WorkbookModel, regions: list[Region], period: PeriodInfo,
             rec.role, rec.confidence, rec.reason, rec.tags = role, round(conf, 2), reason, tags
             records.append(rec)
     return records
-
-
-def _is_alone(sd, r: int) -> bool:
-    n = sum(1 for (rr, _c), ci in sd.cells.items() if rr == r and ci.kind != "blank")
-    return n == 1
 
 
 def infer_invariants(model: WorkbookModel, cells: list[CellRecord], evaluator=None) -> list[Invariant]:
@@ -245,19 +249,12 @@ def tag_region_semantics(regions: list[Region], period: PeriodInfo) -> None:
             u = unit_from_format(f.number_format)
             if u and f.role != "key":
                 f.unit = u
-            ys = YEAR_RE.findall(f.header or "")
+            ys = years_in(f.header)
             if ys:
                 f.period = ys[-1]
                 if period.reference and f.role == "input" and ys[-1] < period.reference:
                     f.role = "historical"
-        months = sum(1 for r in reg.rows if _month_of(r.key))
+        months = sum(1 for r in reg.rows if month_token(r.key))
         if months >= max(2, len(reg.rows) // 2):
             reg.semantic["axis"] = "month"
 
-
-_MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
-
-
-def _month_of(text: str) -> int | None:
-    t = str(text).strip().lower()[:3]
-    return _MONTHS.index(t) + 1 if t in _MONTHS else None

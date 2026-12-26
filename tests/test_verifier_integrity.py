@@ -1,0 +1,777 @@
+"""The verifier must never certify a wrong workbook, and must not fail a correct one.
+
+Each test plants one defect the verifier once let through (or one correct output it once failed) and checks
+the named check catches it (or that the run is left for review instead of failed).
+"""
+from __future__ import annotations
+
+import importlib
+import json
+import re
+import zipfile
+from pathlib import Path
+import xml.etree.ElementTree as ET
+from decimal import Decimal
+
+import openpyxl
+import pytest
+from openpyxl.chart import BarChart, Reference
+from openpyxl.comments import Comment
+from openpyxl.formatting.rule import ColorScaleRule
+from openpyxl.styles import Border, PatternFill, Side
+from openpyxl.worksheet.hyperlink import Hyperlink
+from openpyxl.worksheet.table import Table, TableStyleInfo
+
+import generator as G
+from ironxl.errors import VerificationError
+import ironxl
+from conftest import section10_rules
+from test_excel_semantics import _checks, _reference, _run
+from test_verifier_mutations import _mutate
+import test_spills as S
+from ironxl.verify import objects as O
+from ironxl.verify.sources import key_text, to_decimal
+from ironxl.verify.shadow import Edit, ShadowUnsupported, translate_structural
+from ironxl.verify.verifier import _same
+
+CONTROLS = "xl/worksheets/sheet4.xml"
+X14 = ('<extLst><ext uri="{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}" xmlns:x14="http://schemas.microsoft.com/office/'
+       'spreadsheetml/2009/9/main" xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x14:dataValidations '
+       'count="1"><x14:dataValidation type="list"><x14:formula1><xm:f>TB!$A$4:$A$5</xm:f></x14:formula1>'
+       '<xm:sqref>A3:A4</xm:sqref></x14:dataValidation></x14:dataValidations><x14:conditionalFormattings>'
+       '<x14:conditionalFormatting><x14:cfRule type="cellIs" priority="2" operator="notEqual" id="{00000000-0000-0000-'
+       '0000-000000000001}"><xm:f>0</xm:f></x14:cfRule><xm:sqref>B3:B4</xm:sqref></x14:conditionalFormatting>'
+       '</x14:conditionalFormattings></ext></extLst>')            # extension rules, compared as written
+HAS_FORMULAS = "formulas" in __import__("ironxl.verify.backends", fromlist=["x"]).available()
+
+
+# --- the independent translator --------------------------------------------------------------------------
+
+def test_only_a_range_covering_the_whole_region_grows():
+    ext = {"sheet": "TB", "first": 4, "last": 12, "col_lo": 3, "col_hi": 3, "count": 1}
+    e = Edit("TB", 13, 1, (ext,))
+    assert translate_structural("SUM(TB!C4:C12)", "X", [e]) == "SUM(TB!C4:C13)"
+    assert translate_structural("SUM(TB!C3:C12)", "X", [e]) == "SUM(TB!C3:C13)"     # from the header row
+    with pytest.raises(ShadowUnsupported):                      # a sub-range ending with it: section or part?
+        translate_structural("SUM(TB!C10:C12)", "X", [e])
+    lower = {"sheet": "S", "first": 11, "last": 13, "col_lo": 2, "col_hi": 2, "count": 1}
+    assert translate_structural("SUM(S!B5:B13)", "X", [Edit("S", 14, 1, (lower,))]) == "SUM(S!B5:B14)"  # two sections
+    assert translate_structural("S!B13+S!B13:B13", "X", [Edit("S", 14, 1, (lower,))]) == "S!B13+S!B13:B13"  # one row
+
+
+def test_ranges_stop_at_the_sheet_edge():
+    e = [Edit("S", 5, 1)]
+    assert translate_structural("COUNTA(S!A4:A1048576)+COUNTA(S!A1:A1048576)", "X", e) == \
+        "COUNTA(S!A4:A1048576)+COUNTA(S!A1:A1048576)"           # clamped; a whole column stays whole
+    assert translate_structural("S!A1048570:A1048576+S!A1048576", "X", e) == "S!A1048571:A1048576+S!#REF!"
+
+
+def test_sheet_names_match_case_insensitively():
+    assert translate_structural("tb!C12+'Tb'!C3", "X", [Edit("TB", 5, 1)]) == "tb!C13+'Tb'!C3"
+    assert translate_structural("Strasse!A5", "X", [Edit("Straße", 3, 1)]) == "Strasse!A5"   # as Excel: not equal
+
+
+def test_booleans_equal_only_booleans():
+    assert not _same(0, False) and not _same(True, 1) and not _same(1.0, True)
+    assert _same(True, True) and _same(1, 1.0)
+
+
+# --- a reference with a large constant, a styled blank, a hyperlink, a protected sheet and a numeric code ----
+
+@pytest.fixture(scope="module")
+def rich(tmp_path_factory):
+    d = tmp_path_factory.mktemp("rich")
+    wb = openpyxl.load_workbook(G.annual_report(d / "ref0.xlsx"))
+    ws = wb["Controls"]
+    ws["D1"] = 5000000000
+    ws["E5"].fill = PatternFill("solid", fgColor="FFFF00")
+    ws["E5"].border = Border(top=Side(style="thick"))
+    ws["A6"] = "Go to TB"
+    ws["A6"].hyperlink = Hyperlink(ref="A6", location="'TB'!A1")
+    ws.protection.sheet = True
+    ws.protection.formatColumns = False
+    ws.conditional_formatting.add("B3:B4", ColorScaleRule(start_type="min", start_color="FF0000",
+                                                          end_type="max", end_color="00FF00"))
+    for r in range(4, 12):                      # the TB records; the inserted row takes its exemplar's height
+        wb["TB"].row_dimensions[r].height = 18
+    wb["TB"]["A12"].comment = Comment("Total of all accounts", "fixture")      # moves with the inserted row
+    ws["G2"], ws["H2"], ws["G3"], ws["H3"] = "Key", "Value", "a", 1
+    ws.add_table(Table(displayName="Keys", ref="G2:H3",
+                       tableStyleInfo=TableStyleInfo(name="TableStyleMedium2", showRowStripes=True)))
+    chart = BarChart()
+    chart.add_data(Reference(wb["TB"], min_col=3, min_row=3, max_row=11), titles_from_data=True)
+    wb.create_chartsheet("TB chart").add_chart(chart)                           # its series grows with the TB
+    wb.save(d / "ref1.xlsx")
+    _mutate(d / "ref1.xlsx", d / "reference.xlsx", CONTROLS, "</worksheet>", X14 + "</worksheet>")
+    bp = d / "report.ixl"
+    ironxl.learn(d / "reference.xlsx", out=bp)
+    (d / "rules.json").write_text(json.dumps(section10_rules(bp)))
+    ironxl.amend(bp, d / "rules.json")
+    h, rows = G.tb_2026_rows(include_insurance=True)
+    rows[-1][1] = "4100"                        # a new account labelled with a numeric-looking code
+    tbf = G.write_csv(d / "tb.csv", h, rows)
+    mon = G.write_csv(d / "monthly.csv", *G.monthly_2026_rows())
+    ironxl.plan(bp, [tbf, mon], period="2026", out=d / "plan.json")
+    res = ironxl.recreate(ironxl.load_plan(d / "plan.json"), d / "out.xlsx")
+    assert res.report.status == "verified", res.report.human()        # the passing direction
+    return d
+
+
+def _rich_verify(d, name, part, old, new):
+    _mutate(d / "out.xlsx", d / f"m_{name}.xlsx", part, old, new)
+    return ironxl.verify(d / f"m_{name}.xlsx", plan=d / "plan.json", backends=[])
+
+
+RICH = [
+    ("constant_off_by_4", CONTROLS, "<v>5000000000</v>", "<v>5000000004</v>", "cell_parity"),
+    ("text_code_became_number", "xl/worksheets/sheet1.xml", '<c r="A12" t="inlineStr"><is><t>4100</t></is></c>',
+     '<c r="A12"><v>4100</v></c>', "planned_values"),
+    ("hyperlink_location", CONTROLS, "location=\"'TB'!A1\"", "location=\"'Monthly'!A1\"", "objects"),
+    ("protection_weakened", CONTROLS, 'formatColumns="0"', 'formatColumns="1"', "objects"),
+    ("color_scale_changed", CONTROLS, '<color rgb="0000FF00"/>', '<color rgb="000000FF"/>', "objects"),
+    ("inserted_row_lost_height", "xl/worksheets/sheet1.xml", '<row ht="18" customHeight="1" r="12">',
+     '<row r="12">', "objects"),
+    ("table_stripes_off", "xl/tables/table1.xml", 'showRowStripes="1"', 'showRowStripes="0"', "objects"),
+    ("chartsheet_series_short", "xl/charts/chart2.xml", "$C$12</", "$C$11</", "objects"),
+    ("x14_validation_list", CONTROLS, "TB!$A$4:$A$5", "TB!$A$4:$A$4", "objects"),
+    ("x14_format_operator", CONTROLS, 'operator="notEqual"', 'operator="equal"', "objects"),
+    ("note_not_moved", "xl/drawings/commentsDrawing1.vml", "<ns2:Row>12</ns2:Row>", "<ns2:Row>11</ns2:Row>", "objects"),
+]
+
+
+@pytest.mark.parametrize("name,part,old,new,check", RICH, ids=[m[0] for m in RICH])
+def test_rich_mutation_is_caught(rich, name, part, old, new, check):
+    rep = _rich_verify(rich, name, part, old, new)
+    assert {c.id: c.status for c in rep.checks}.get(check) == "fail", rep.human()
+    assert rep.status == "failed"
+
+
+def test_styled_blank_cell_removed_is_caught(rich):
+    with zipfile.ZipFile(rich / "out.xlsx") as z:
+        e5 = re.search(r'<c r="E5"[^>]*/>', z.read(CONTROLS).decode()).group(0)
+    rep = _rich_verify(rich, "styled_blank_removed", CONTROLS, e5, "")
+    assert _checks(rep)["style_parity"].status == "fail" and rep.status == "failed"
+
+
+# --- what an engine cannot compute is not evidence ---------------------------------------------------------
+
+@pytest.mark.skipif(not HAS_FORMULAS, reason="independent engine not installed")
+def test_a_function_the_engine_lacks_is_review_not_a_new_error(tmp_path):
+    ref = _reference(tmp_path, {"A1": '=HYPERLINK("http://example.com",5)'}, {"A1": "5"})
+    _p, res = _run(tmp_path, ref, backends=["formulas"])
+    c = _checks(res.report)
+    assert res.report.status == "review_required", res.report.human()
+    assert c["new_errors"].status == "pass" and c["calculation"].status == "warn" and "Calc!A1" in c["calculation"].items
+
+
+def test_structured_references_are_not_undefined_names(tmp_path):
+    ref = _reference(tmp_path, {"A1": "=SUM(Items[Qty])"}, {"A1": "60"})
+    _p, res = _run(tmp_path, ref, backends=[])
+    assert _checks(res.report)["formula_graph"].status == "pass", _checks(res.report)["formula_graph"].items
+
+
+# --- source values the planner rightly leaves out ------------------------------------------------------------
+
+def test_source_parsing_follows_the_documented_rules():
+    for bad in ("1,5", "1.234,56", "1 234,56", "1010000,00", "1e400", float("inf"), "€5", "$5 EUR", 10 ** 400):
+        assert to_decimal(bad, "USD") == (None, False), bad
+    assert to_decimal("$1,234.50", "USD") == (Decimal("1234.50"), True)
+    assert to_decimal("$5") == (Decimal(5), True)             # region currency unknown: one marked currency is fine
+    assert to_decimal("$5", False) == (None, False)          # ... but not in a column that mixes currencies
+    assert to_decimal("1.100", "USD", ",") == to_decimal("1.100", "USD", None) == (None, False)  # thousands?
+    assert to_decimal("1.100", "USD", ".") == (Decimal("1.100"), True)
+    assert key_text("2024-01", "2026") == "month:2024-01" and key_text("Jan 2026", "2026") == "month:01"
+    assert key_text("2025-01", "2026") == "month:@p-01"
+    assert key_text("2026-01") == "month:2026-01" != key_text("Jan")
+
+
+@pytest.mark.parametrize("raw", ["1e400", "1,5", "€1,010,000"])
+def test_an_invalid_source_value_left_blank_is_not_a_failure(tmp_path, raw):
+    ref = G.annual_report(tmp_path / "reference.xlsx")
+    bp = tmp_path / "report.ixl"
+    ironxl.learn(ref, out=bp)
+    (tmp_path / "rules.json").write_text(json.dumps(section10_rules(bp)))
+    ironxl.amend(bp, tmp_path / "rules.json")
+    h, rows = G.tb_2026_rows(include_insurance=True)
+    rows[0][0] = raw                                          # Sales Revenue, TB!C4
+    tbf = G.write_csv(tmp_path / "tb.csv", h, rows)
+    mon = G.write_csv(tmp_path / "monthly.csv", *G.monthly_2026_rows())
+    p = ironxl.plan(bp, [tbf, mon], period="2026", out=tmp_path / "plan.json")
+    res = ironxl.recreate(p, tmp_path / "out.xlsx", allow_partial=True)
+    assert _checks(res.report)["source_reconciliation"].status != "fail", res.report.human()
+    assert res.report.status == "review_required"
+    with zipfile.ZipFile(res.output_path) as z:
+        c4 = re.search(r'<c r="C4"[^>]*?(/>|>.*?</c>)', z.read("xl/worksheets/sheet1.xml").decode()).group(0)
+    _mutate(res.output_path, tmp_path / "wrong.xlsx", "xl/worksheets/sheet1.xml", c4, '<c r="C4" s="3"><v>5</v></c>')
+    rep = ironxl.verify(tmp_path / "wrong.xlsx", plan=tmp_path / "plan.json", backends=[])
+    assert _checks(rep)["source_reconciliation"].status == "fail" and rep.status == "failed"
+
+
+# --- drawing anchors partly in deleted rows: the writer's rule --------------------------------------------------
+
+def test_anchor_ends_in_deleted_rows_follow_the_writer_rule():
+    def rows(xml, edits=(Edit("S", 4, -3),)):                   # rows 4-6 (0-based 3-5) deleted
+        ra = ET.fromstring(xml)
+        O._expect("drawing", ra, ET.fromstring(xml), "S", list(edits), set(), "d.xml", [], [])
+        return [int(r.text) for r in ra.iter(f"{{{O.XDR}}}row")]
+    two = f'<wsDr xmlns="{O.XDR}"><twoCellAnchor{{}}><from><row>{{}}</row></from><to><row>{{}}</row></to>' \
+          '</twoCellAnchor></wsDr>'
+    assert rows(two.format("", 4, 9)) == [3, 6]                 # from moves to the deletion
+    assert rows(two.format("", 1, 4)) == [1, 2]                 # to moves to the row above it
+    assert rows(f'<wsDr xmlns="{O.XDR}"><oneCellAnchor><from><row>4</row></from></oneCellAnchor></wsDr>') == [3]
+    assert rows(two.format(' editAs="absolute"', 0, 4)) == [0, 4]
+    with pytest.raises(ShadowUnsupported):                      # wholly deleted: the writer refuses
+        rows(two.format("", 3, 5))
+    ac = (f'<wsDr xmlns="{O.XDR}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">'
+          '<mc:AlternateContent><mc:Choice Requires="a14"><oneCellAnchor><from><row>9</row></from></oneCellAnchor>'
+          '</mc:Choice></mc:AlternateContent></wsDr>')
+    assert rows(ac) == [6]                                      # wrapped anchors move too
+
+
+def test_extension_rules_that_would_move_are_left_for_review():
+    xm = "http://schemas.microsoft.com/office/excel/2006/main"
+    xml = f'<worksheet xmlns="{O.M}" xmlns:xm="{xm}"><extLst><xm:f>TB!$A$4:$A$11</xm:f></extLst></worksheet>'
+    with pytest.raises(ShadowUnsupported):                      # on Controls, pointing into the edited TB
+        O._expect("worksheet", ET.fromstring(xml), ET.fromstring(xml), "Controls", [Edit("TB", 5, 1)], set(), "s.xml",
+                  [], [])
+    O._expect("worksheet", ET.fromstring(xml), ET.fromstring(xml), "Controls", [Edit("TB", 13, 1)], set(), "s.xml",
+              [], [])                                           # rows it does not cover: nothing moves
+
+
+def test_chart_formulas_are_translated_where_they_stand():
+    c, c15 = "http://schemas.openxmlformats.org/drawingml/2006/chart", "http://schemas.microsoft.com/office/drawing/2012/chart"
+    xml = f'<chartSpace xmlns="{c}" xmlns:c15="{c15}"><cat><f>S!A2:A5</f></cat><val><f>S!B2:B5</f></val>' \
+          '<c15:datalabelsRange><c15:f>S!C2:C5</c15:f></c15:datalabelsRange></chartSpace>'
+    ra = ET.fromstring(xml)
+    O._expect("chart", ra, ET.fromstring(xml), "\x00", [Edit("S", 3, 1)], set(), "c.xml", [], [])
+    assert [f.text for f in ra.iter() if f.tag.endswith("}f")] == ["S!A2:A6", "S!B2:B6", "S!C2:C6"]
+
+
+# --- the report keeps what the array check found -----------------------------------------------------------------
+
+def test_arrays_no_engine_computed_are_listed_in_the_report(tmp_path, monkeypatch):
+    header = ("F1", "F1:I1", "=TRANSPOSE(TRANSPOSE(Data!A1:D1))", [["SKU", "Qty", "Price", "Amount"]], True)
+    ref = S._reference(tmp_path, [header])
+    monkeypatch.setattr(S.B, "run_formulas_arrays", lambda *a: S.B.BackendResult("formulas", True))
+    _p, res = _run(tmp_path, ref, backends=["formulas"])
+    assert res.report.status == "review_required" and "Calc!F1" in res.report.calc["array_not_covered"]
+
+
+# --- what the writer does to links and views when rows move ------------------------------------------------------
+
+def _detail(tmp_path, edit, accounts, policy):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Detail"
+    ws["A1"] = "Opex detail FY2025"
+    ws.append([])
+    ws.append(["Account", "FY2025"])
+    for a in [("Salaries", 300), ("Rent", 60), ("Travel", 25), ("Software", 40)]:
+        ws.append(list(a))
+    ws.append(["Total opex", "=SUM(B4:B7)"])
+    edit(wb, ws)
+    wb.save(tmp_path / "ref.xlsx")
+    data = tmp_path / "s.csv"
+    data.write_text("Account,FY2026\n" + "".join(f"{a},{v}\n" for a, v in accounts))
+    rid = ironxl.learn(tmp_path / "ref.xlsx", out=tmp_path / "b.ixl").blueprint.regions[0].id
+    ironxl.learn(tmp_path / "ref.xlsx", out=tmp_path / "b.ixl", rules={"region_policies": {rid: {policy[0]: policy[1]}}})
+    p = ironxl.plan(tmp_path / "b.ixl", [data], period="2026")
+    return ironxl.recreate(p, tmp_path / "out.xlsx", allow_partial=True, backends=[]).report
+
+
+def test_a_link_into_moved_rows_moves_with_them(tmp_path):
+    def link(wb, ws):
+        s = wb.create_sheet("Summary")
+        s["D3"] = "go to total"
+        s["D3"].hyperlink = Hyperlink(ref="D3", location="Detail!A8")
+    rep = _detail(tmp_path, link, [("Salaries", 310), ("Rent", 60), ("Travel", 30), ("Software", 45), ("Insurance", 12)],
+                  ("expansion", "authorized"))
+    assert _checks(rep)["objects"].status == "pass", _checks(rep)["objects"].items
+
+
+def test_a_selection_in_deleted_rows_goes_with_them(tmp_path):
+    def select(wb, ws):
+        ws.sheet_view.selection[0].activeCell = ws.sheet_view.selection[0].sqref = "B6"
+    rep = _detail(tmp_path, select, [("Salaries", 310), ("Rent", 60), ("Software", 45)], ("absence", "remove"))
+    assert _checks(rep)["objects"].status == "pass", _checks(rep)["objects"].items
+
+
+def test_rules_and_merges_follow_the_writer_when_their_first_row_goes():
+    cut = [Edit("S", 5, -1)]
+    assert O._move_rule("S", "A5:A10", ["A5>0", "$B$9"], cut) == ("A5:A9", ["A5>0", "$B$8"])   # rebased, not #REF!
+    assert O._move_rule("S", "A5", ["A5>0"], cut)[0] == ""                       # the rule goes with its cells
+    assert O.predict([("merge", "S", "A4:A5"), ("merge", "S", "A6:B6")], cut)[0] == [("merge", "S", "A5:B5")]
+    assert O.predict([("merge", "T", "B2")], cut)[0] == [("merge", "T", "B2")]      # sheets without edits: as they are
+    with pytest.raises(ShadowUnsupported):                      # the formula would have to move to another column
+        O._move_rule("S", "A5 C20:C30", ["B5>0"], cut)
+
+
+def test_a_period_label_relabelled_over_unrolled_values_is_caught(tmp_path):
+    from ironxl.ir.bundle import load_bundle
+    from ironxl.verify import verifier as V
+    wb = openpyxl.Workbook()
+    m = wb.active
+    m.title = "Monthly"
+    m["A1"] = "Monthly revenue FY2025"
+    m.append([])
+    m.append(["Month", "Revenue"])
+    for i, mo in enumerate(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]):
+        m.append([mo, 1000 + i])
+    m["A16"], m["B16"] = "Total", "=SUM(B4:B15)"
+    q = wb.create_sheet("Quarters")
+    q["B3"], q["C3"] = "FY2025", "FY2024"
+    for i in range(4):                                          # FY2024 typed in: not a comparative the plan rolls
+        q.cell(4 + i, 1, f"Q{i + 1}"), q.cell(4 + i, 2, f"=SUM(Monthly!B{4 + 3 * i}:B{6 + 3 * i})"), q.cell(4 + i, 3, 900 + i)
+    wb.save(tmp_path / "ref.xlsx")
+    ironxl.learn(tmp_path / "ref.xlsx", out=tmp_path / "r.ixl")
+    (tmp_path / "m.csv").write_text("month,revenue\n" + "".join(f"2026-{i:02d},{2000 + i}\n" for i in range(1, 13)))
+    p = ironxl.plan(tmp_path / "r.ixl", [tmp_path / "m.csv"], period="2026")
+    out = ironxl.recreate(p, tmp_path / "o.xlsx", allow_partial=True, backends=[]).output_path
+    with zipfile.ZipFile(out) as z:                               # the plan relabels C3 and the output follows it
+        c3 = re.search(r'<c r="C3"[^>]*?(/>|>.*?</c>)', z.read("xl/worksheets/sheet2.xml").decode()).group(0)
+    _mutate(out, tmp_path / "bad.xlsx", "xl/worksheets/sheet2.xml", c3, '<c r="C3" t="inlineStr"><is><t>FY2025</t></is></c>')
+    p.operations.append({"op": "set_value", "sheet": "Quarters", "row": 3, "col": 3, "cell": "C3", "type": "text",
+                         "value": "FY2025", "reason": "period 2025->2026"})
+    rep = V.verify(tmp_path / "bad.xlsx", p, load_bundle(tmp_path / "r.ixl"), backends=[])
+    assert _checks(rep)["historical_provenance"].status == "fail", _checks(rep)["historical_provenance"].items
+
+
+@pytest.mark.parametrize("mode", ["last_row_hidden", "folded", "nested"])
+def test_an_appended_row_is_hidden_only_inside_a_folded_group(tmp_path, mode):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Exp"
+    ws["A1"] = "Expenses FY2025"
+    ws.append([])
+    ws.append(["Account", "Amount"])
+    for i, (a, v) in enumerate([("Rent", 200), ("Wages", 500), ("Utilities", 60), ("Insurance", 40)], start=4):
+        ws.cell(i, 1, a), ws.cell(i, 2, v)
+        ws.row_dimensions[i].outlineLevel = 2 if mode == "nested" and i > 4 else 1
+        ws.row_dimensions[i].hidden = mode != "last_row_hidden" or i == 7
+    ws["A8"], ws["B8"] = "Total", "=SUM(B4:B7)"
+    ws.row_dimensions[8].collapsed = mode == "folded"
+    if mode == "nested":                     # the open level-2 group 5-7 sits in the collapsed level-1 group 4-8
+        ws.row_dimensions[8].outlineLevel, ws.row_dimensions[8].hidden = 1, True
+        ws["A9"] = "Memo"
+        ws.row_dimensions[9].collapsed = True
+    wb.save(tmp_path / "ref.xlsx")
+    (tmp_path / "e.csv").write_text("Account,Amount\nRent,210\nWages,520\nUtilities,65\nInsurance,45\nSoftware,99\n")
+    rid = ironxl.learn(tmp_path / "ref.xlsx", out=tmp_path / "b.ixl").blueprint.regions[0].id
+    ironxl.learn(tmp_path / "ref.xlsx", out=tmp_path / "b.ixl", rules={"region_policies": {rid: {"expansion": "authorized"}}})
+    p = ironxl.plan(tmp_path / "b.ixl", [tmp_path / "e.csv"], period="2026")
+    try:
+        out = ironxl.recreate(p, tmp_path / "out.xlsx", allow_partial=True, backends=[]).output_path
+    except VerificationError as exc:                            # a hidden new row is not certified
+        assert mode == "last_row_hidden", exc
+        return
+    assert openpyxl.load_workbook(out)["Exp"].row_dimensions[8].hidden == (mode != "last_row_hidden")
+
+
+def test_a_new_row_keeps_its_region_formulas_when_a_neighbour_leaves(tmp_path):
+    from ironxl.ir.bundle import load_bundle
+    from ironxl.verify import verifier as V
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Staff"
+    ws["A1"] = "Headcount FY2025"
+    ws.append([])
+    ws.append(["Employee", "Salary", "Benefits", "Cost"])
+    for i, (n, s) in enumerate([("Alice", 50000), ("Bob", 60000), ("Carol", 70000), ("Dan", 80000)], start=4):
+        ws.append([n, s, f"=ROUND(B{i}*0.2,0)", f"=B{i}+C{i}"])
+    ws.append(["Total", "=SUM(B4:B7)", "=SUM(C4:C7)", "=SUM(D4:D7)"])
+    wb.save(tmp_path / "ref.xlsx")
+    rid = ironxl.learn(tmp_path / "ref.xlsx", out=tmp_path / "b.ixl").blueprint.regions[0].id
+    ironxl.amend(tmp_path / "b.ixl", {"region_policies": {rid: {"expansion": "authorized", "absence": "remove"}}})
+    (tmp_path / "s.csv").write_text("Employee,Salary\nAlice,51000\nBob,61000\nCarol,71000\nErin,55000\n")
+    p = ironxl.plan(tmp_path / "b.ixl", [tmp_path / "s.csv"], period="2026")
+    out = ironxl.recreate(p, tmp_path / "out.xlsx", allow_partial=True, backends=[]).output_path   # Dan out, Erin in
+    bundle = load_bundle(tmp_path / "b.ixl")
+    ins = next(o for o in p.operations if o["op"] == "insert_rows")
+    ops = p.operations
+    p.operations = [dict(o, exemplar_row=7) if o is ins else o for o in ops]           # Dan's row: removed
+    assert _checks(V.verify(out, p, bundle, backends=[]))["style_parity"].status == "fail"
+    p.operations = [o for o in ops if o["op"] != "fill_formula"]                        # the new row's formulas lost
+    _mutate(out, tmp_path / "bare.xlsx", "xl/worksheets/sheet1.xml",
+            '<c r="C7"><f>ROUND(B7*0.2,0)</f><v>11000</v></c><c r="D7"><f>B7+C7</f><v>66000</v></c>', "")
+    c = _checks(V.verify(tmp_path / "bare.xlsx", p, bundle, backends=[]))["generated_formulas"]
+    assert c.status == "fail" and any("Staff!C7" in x for x in c.items), c.items
+
+
+def test_a_formula_is_tokenised_once_however_many_edits(monkeypatch):
+    SH = importlib.import_module("ironxl.verify.shadow")
+    calls = []
+    real = SH._operand_spans
+    monkeypatch.setattr(SH, "_operand_spans", lambda t: calls.append(t) or real(t))
+    edits = [Edit("S", 10 + i, 1) for i in range(200)]               # 5,000 rows and 200 edits took a minute
+    assert translate_structural("SUM(S!B5:B9)+S!C400", "X", edits) == "SUM(S!B5:B9)+S!C600" and len(calls) == 1
+
+
+@pytest.mark.skipif(not HAS_FORMULAS, reason="independent engine not installed")
+def test_a_running_total_inside_a_growing_region_keeps_its_own_row(tmp_path):
+    from ironxl.ir.bundle import load_bundle
+    from ironxl.verify import verifier as V
+    from test_source_semantics import _MOVE, _amended
+    rows = [["Payments FY2025"], [], ["Name", "Amount", "Cumulative"]] + [[n, s, f"=SUM($B$4:B{r})"] for r, (n, s) in
+                                                                         enumerate([("Alice", 100), ("Bob", 200),
+                                                                                    ("Carol", 300)], 4)]
+    p, _ = _amended(tmp_path, rows + [["Total", "=SUM(B4:B6)", None]],
+                    [["name", "amount"], ["Alice", 110], ["Bob", 210], ["Carol", 310], ["Erin", 400]], _MOVE)
+    try:
+        out = ironxl.recreate(p, tmp_path / "o.xlsx", allow_partial=True).output_path
+    except VerificationError as exc:                            # a writer that grows C6 is refused
+        out = Path(exc.details["quarantine"])
+    with zipfile.ZipFile(out) as z:
+        xml = z.read("xl/worksheets/sheet1.xml").decode()
+
+    def variant(name, c6, c7):                                  # rows 6 and 7 written by hand, cached values right
+        cells = [re.search(rf'<c r="{a}"><f>[^<]*</f><v>[^<]*</v></c>', xml).group(0) for a in ("C6", "C7")]
+        _mutate(out, tmp_path / "v1.xlsx", "xl/worksheets/sheet1.xml", cells[0], c6)
+        _mutate(tmp_path / "v1.xlsx", tmp_path / f"{name}.xlsx", "xl/worksheets/sheet1.xml", cells[1], c7)
+        return V.verify(tmp_path / f"{name}.xlsx", p, load_bundle(tmp_path / "w.ixl"), backends=["formulas"])
+    right = variant("right", '<c r="C6"><f>SUM($B$4:B6)</f><v>630</v></c>', '<c r="C7"><f>SUM($B$4:B7)</f><v>1030</v></c>')
+    assert right.status == "verified", right.human()
+    wrong = variant("wrong", '<c r="C6"><f>SUM($B$4:B7)</f><v>1030</v></c>', '<c r="C7"><f>SUM($B$4:B8)</f><v>2060</v></c>')
+    assert _checks(wrong)["cell_parity"].status == "fail" and wrong.status == "failed"
+
+
+def test_deletions_are_authorised_whatever_order_the_plan_lists_them_in(tmp_path):
+    from ironxl.ir.bundle import load_bundle
+    from ironxl.verify import verifier as V
+    from test_source_semantics import _MOVE, _amended
+    rows = [["Staff FY2025"], [], ["Name", "Salary"]] + [[n, s] for n, s in
+                                                          [("Alice", 1), ("Bob", 2), ("Carol", 3), ("Dan", 4), ("Eve", 5)]]
+    p, _ = _amended(tmp_path, rows + [["Total", "=SUM(B4:B8)"]],
+                    [["name", "salary"], ["Alice", 1], ["Carol", 3], ["Eve", 5]], _MOVE)
+    out = ironxl.recreate(p, tmp_path / "o.xlsx", allow_partial=True, backends=[]).output_path
+    dels = [o for o in p.operations if o["op"] == "delete_rows"]
+    assert [o["at"] for o in dels] == [7, 5]                    # Dan, then Bob: the planner's order
+    first, second = dels[1], dict(dels[0], at=6, authorized_cells=[   # Bob first: Dan then stands on row 6
+        dict(c, cell=c["cell"].replace("7", "6")) for c in dels[0]["authorized_cells"]])
+    p.operations = [o for o in p.operations if o["op"] != "delete_rows"] + [first, second]
+    assert _checks(V.verify(out, p, load_bundle(tmp_path / "w.ixl"), backends=[]))["deletions"].status == "pass"
+
+
+# --- placement judged from the reference's own structure, not from the plan --------------------------------------
+
+def _placed(tmp_path, build, header, records):
+    wb = openpyxl.Workbook()
+    build(wb)
+    wb.save(tmp_path / "ref.xlsx")
+    rid = ironxl.learn(tmp_path / "ref.xlsx", out=tmp_path / "b.ixl").blueprint.regions[0].id
+    ironxl.amend(tmp_path / "b.ixl", {"region_policies": {rid: {"expansion": "authorized", "absence": "remove"}}})
+    (tmp_path / "d.csv").write_text(",".join(header) + "\n" + "".join(",".join(map(str, r)) + "\n" for r in records))
+    p = ironxl.plan(tmp_path / "b.ixl", [tmp_path / "d.csv"], period="2026", out=tmp_path / "plan.json")
+    try:
+        out = ironxl.recreate(p, tmp_path / "out.xlsx", allow_partial=True, backends=[]).output_path
+    except VerificationError as exc:                            # what the planner did is not the point here
+        out = Path(exc.details["quarantine"])
+
+    def placement(name, *cells):           # placement of the output with cells (part, regex, xml) written by hand
+        src = out
+        for i, (part, old_re, new) in enumerate(cells):
+            with zipfile.ZipFile(src) as z:
+                old = re.search(old_re, z.read(part).decode()).group(0)
+            _mutate(src, src := tmp_path / f"{name}{i}.xlsx", part, old, new)
+        return {c.id: c for c in ironxl.verify(src, plan=tmp_path / "plan.json", backends=[]).checks}["placement"]
+    return placement
+
+
+def test_a_running_value_keeps_its_pattern_through_a_new_row(tmp_path):
+    def build(wb):
+        ws = wb.active
+        ws.title = "Stock"
+        ws["A1"] = "Stock valuation FY2025"
+        ws.append([])
+        ws.append(["Item", "Category", "Qty", "Unit cost", "Value", "Running value"])
+        for i, (s, c, q, u) in enumerate([("Hammer", "Tools", 10, 5.5), ("Saw", "Tools", 4, 12.0),
+                                          ("Bolt", "Parts", 100, 0.35), ("Nut", "Parts", 40, 1.2)], start=4):
+            ws.append([s, c, q, u, f"=C{i}*D{i}", f"=SUM(F{i - 1},E{i})"])
+        ws.append(["Total", None, "=SUM(C4:C7)", None, "=SUM(E4:E7)", "=F7"])
+    check = _placed(tmp_path, build, ["Item", "Category", "Qty", "Unit cost"],
+                    [["Hammer", "Tools", 12, 5.5], ["Saw", "Tools", 3, 12.5], ["Drill", "Tools", 1, 100],
+                     ["Bolt", "Parts", 90, 0.35], ["Nut", "Parts", 45, 1.25]])
+    f7 = r"<f>SUM\(F\d+,E7\)</f>"
+    assert check("chain", ("xl/worksheets/sheet1.xml", f7, "<f>SUM(F6,E7)</f>")).status == "pass"
+    bad = check("skip", ("xl/worksheets/sheet1.xml", f7, "<f>SUM(F5,E7)</f>"))                 # Bolt skips Drill
+    assert bad.status == "fail" and "Stock!F7" in bad.items[0], bad.items
+
+
+def test_a_group_total_covers_exactly_its_group(tmp_path):
+    def build(wb):
+        ws = wb.active
+        ws.title = "Payroll"
+        ws["A1"] = "Payroll FY2025"
+        ws.append([])
+        ws.append(["Employee ID", "Name", "Department", "Salary"])
+        for e in [("E001", "Alice", "Finance", 90000), ("E002", "Bob", "Finance", 75000), ("E003", "Carol", "Sales", 80000),
+                  ("E004", "Dan", "Sales", 65000), ("E005", "Eve", "IT", 95000), ("E006", "Frank", "IT", 70000)]:
+            ws.append(list(e))
+        ws.append(["Total", None, None, "=SUM(D4:D9)"])
+        sm = wb.create_sheet("Summary")
+        for r in [["Department", "Salary"], ["Finance", "=SUM(Payroll!D4:D5)"], ["Sales", "=SUM(Payroll!D6:D7)"],
+                  ["IT", "=SUM(Payroll!D8:D9)"]]:
+            sm.append(r)
+    check = _placed(tmp_path, build, ["Employee ID", "Name", "Department", "Salary"],
+                    [["E001", "Alice", "Finance", 91000], ["E002", "Bob", "Finance", 76000], ["E003", "Carol", "Sales", 81000],
+                     ["E004", "Dan", "Sales", 66000], ["E005", "Eve", "IT", 96000], ["E006", "Frank", "IT", 71000],
+                     ["E010", "Jon", "Finance", 60000]])
+    grown = ("xl/worksheets/sheet2.xml", r"<f>SUM\(Payroll!D4:D\d+\)</f>", "<f>SUM(Payroll!D4:D6)</f>")
+    assert check("grown", grown).status == "pass"
+    stale = check("stale", grown[:2] + ("<f>SUM(Payroll!D4:D5)</f>",))
+    assert stale.status == "fail", stale.items                  # the block total missed the joiner
+    moved = check("moved", grown, ("xl/worksheets/sheet1.xml", r'<c r="C7"[^>]*>.*?</c>',
+                                   '<c r="C7" t="inlineStr"><is><t>IT</t></is></c>'))   # Carol to IT, left among Sales
+    assert moved.status == "fail", moved.items
+
+
+def test_a_running_total_in_a_grouped_list_is_not_a_group_total(tmp_path):
+    def build(wb):                               # =SUM($E$4:E5) in the list's own rows reads Tools' block by position
+        ws = wb.active
+        ws.title = "Stock"
+        ws["A1"] = "Stock valuation FY2025"
+        ws.append([])
+        ws.append(["Item", "Category", "Qty", "Unit cost", "Value", "Cumulative value"])
+        for i, (s, c, q, u) in enumerate([("Hammer", "Tools", 10, 5.5), ("Saw", "Tools", 4, 12.0), ("Bolt", "Parts", 100, 0.35),
+                                          ("Nut", "Parts", 40, 1.2), ("Washer", "Parts", 7, 9.99)], start=4):
+            ws.append([s, c, q, u, f"=C{i}*D{i}", f"=SUM($E$4:E{i})"])
+        ws.append(["Total", None, "=SUM(C4:C8)", None, "=SUM(E4:E8)", None])
+    check = _placed(tmp_path, build, ["Item", "Category", "Qty", "Unit cost"],
+                    [["Hammer", "Tools", 12, 5.5], ["Saw", "Tools", 3, 12.5], ["Bolt", "Parts", 90, 0.35],
+                     ["Nut", "Parts", 45, 1.25], ["Rivet", "Parts", 2, 49.0], ["Drill", "Tools", 1, 100]])
+    c = check("as_written")
+    assert c.status == "pass", c.items
+
+
+# --- round 10: a wrong plan, resealed and written by the real writer, must still fail --------------------------
+
+def _forge(tmp_path, plan, name, mutate):
+    """What a buggy planner would hand the writer: the plan's operations changed, resealed, written for real."""
+    import copy
+    from ironxl.ir.plan_integrity import seal
+    from ironxl.writer.recreate import execute
+    p2 = copy.deepcopy(plan)
+    for a in ("_bundle", "_tables", "_history"):
+        setattr(p2, a, getattr(plan, a))
+    mutate(p2.operations)
+    seal(p2)
+    execute(p2, plan._bundle, tmp_path / f"{name}.xlsx", overwrite=True)
+    return ironxl.verify(tmp_path / f"{name}.xlsx", plan=p2, backends=[])
+
+
+def _op(ops, **kw):
+    return next(o for o in ops if all(o.get(k) == v for k, v in kw.items()))
+
+
+@pytest.fixture(scope="module")
+def statement(tmp_path_factory):
+    """A trial balance (records, grouped by category) and an income statement of two linked sections; a name,
+    a format, a validation and a chart read the whole balance column. One new expense account arrives."""
+    from openpyxl.formatting.rule import CellIsRule
+    from openpyxl.workbook.defined_name import DefinedName
+    from openpyxl.worksheet.datavalidation import DataValidation
+    d = tmp_path_factory.mktemp("statement")
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "TB"
+    ws["A1"] = "Trial balance FY2025"
+    ws["A2"] = "Amounts in IDR"
+    ws.append(["Account", "Category", "Balance"])
+    accts = [("Sales", "Revenue", 812_345_678_901), ("Services", "Revenue", 210_987_654_321),
+             ("COGS", "Expense", 401_234_567_890), ("Salaries", "Expense", 150_123_456_789),
+             ("Rent", "Expense", 40_111_222_333)]
+    for a in accts:
+        ws.append(list(a))
+    ws.append(["Total", None, "=SUM(C4:C8)"])
+    dv = DataValidation(type="list", formula1='"Revenue,Expense"')
+    dv.add("B4:B8")
+    ws.add_data_validation(dv)
+    ws.conditional_formatting.add("C4:C8", CellIsRule(operator="lessThan", formula=["0"],
+                                                      fill=PatternFill("solid", fgColor="FFC7CE")))
+    wb.defined_names["Balances"] = DefinedName("Balances", attr_text="TB!$C$4:$C$8")
+    ch = BarChart()
+    ch.add_data(Reference(ws, min_col=3, min_row=4, max_row=8))
+    ws.add_chart(ch, "F3")
+    st = wb.create_sheet("Income Statement")
+    st["A1"], st["A2"] = "Income statement", "For the year ended December 31, 2025"
+    st["A4"] = "Revenue"
+    st["A5"], st["B5"], st["A6"], st["B6"] = "Sales", "=TB!C4", "Services", "=TB!C5"
+    st["A7"], st["B7"] = "Total revenue", "=SUM(B5:B6)"
+    st["A9"] = "Expenses"
+    for i, a in enumerate(["COGS", "Salaries", "Rent"]):
+        st.cell(10 + i, 1, a)
+        st.cell(10 + i, 2, f"=TB!C{6 + i}")
+    st["A13"], st["B13"] = "Total expenses", "=SUM(B10:B12)"
+    st["A15"], st["B15"] = "Net income", "=B7-B13"
+    wb.save(d / "ref.xlsx")
+    rid = ironxl.learn(d / "ref.xlsx", out=d / "b.ixl").blueprint.regions[0].id
+    ironxl.amend(d / "b.ixl", {"region_policies": {rid: {"expansion": "authorized"}}})
+    (d / "tb.csv").write_text("Account,Category,Balance\n" + "".join(
+        f"{a},{c},{v + 1000}\n" for a, c, v in accts) + "Software,Expense,12345678912\n")
+    plan = ironxl.plan(d / "b.ixl", [d / "tb.csv"], period="2026")
+    assert plan.status == "ready", [e.message for e in plan.exceptions]
+    return plan
+
+
+def test_the_statement_plan_as_planned_verifies(statement, tmp_path):
+    rep = _forge(tmp_path, statement, "as_planned", lambda ops: None)
+    assert rep.status in ("verified", "review_required") and not any(c.status == "fail" for c in rep.checks), \
+        [(c.id, c.items[:2]) for c in rep.checks if c.status == "fail"]
+
+
+def test_a_new_statement_line_in_a_section_that_cannot_take_it_fails(statement, tmp_path):
+    def wrong_section(ops):          # Software (an expense) added at the end of Revenue instead of Expenses
+        i = _op(ops, op="insert_rows", sheet="Income Statement")
+        rev = next(r.id for r in statement._bundle.blueprint.regions if "revenue" in r.id)
+        i.update(at=7, exemplar_row=6, region_id=rev,
+                 extensions=[{"col_hi": 2, "col_lo": 1, "count": 1, "first": 5, "last": 6, "sheet": "Income Statement"}])
+        _op(ops, op="set_value", sheet="Income Statement", cell="A13").update(row=7, cell="A7")
+        _op(ops, op="link_formula", sheet="Income Statement").update(row=7, from_row=6)
+    c = _checks(_forge(tmp_path, statement, "wrong_section", wrong_section))["placement"]
+    assert c.status == "fail" and "Revenue" in c.items[0], c.items
+
+
+@pytest.mark.parametrize("sheet,readers", [("TB", ["TB!C10", "name balances", "cf ", "dv ", "chart "]),
+                                           ("Income Statement", ["Income Statement!B14"])])
+def test_totals_names_formats_and_charts_not_extended_over_new_rows_fail(statement, tmp_path, sheet, readers):
+    def no_extension(ops):
+        _op(ops, op="insert_rows", sheet=sheet)["extensions"] = []
+    c = _checks(_forge(tmp_path, statement, "no_ext", no_extension))["placement"]
+    assert c.status == "fail" and all(any(i.startswith(r) for i in c.items) for r in readers), [i[:30] for i in c.items]
+
+
+def test_a_title_left_at_the_old_period_fails(statement, tmp_path):
+    def stale_title(ops):
+        ops.remove(_op(ops, op="set_value", sheet="TB", cell="A1"))
+    c = _checks(_forge(tmp_path, statement, "stale_title", stale_title))["historical_provenance"]
+    assert c.status == "fail" and c.items[0].startswith("TB!A1"), c.items
+
+
+@pytest.fixture(scope="module")
+def annual(tmp_path_factory):
+    """The bundled annual report: a FY2024 comparative column, period headers and titles."""
+    import shutil
+    d = tmp_path_factory.mktemp("annual")
+    ex = Path(__file__).resolve().parents[1] / "examples" / "annual_report"
+    for f in ("reference.xlsx", "tb_2026_full.csv", "monthly_2026.csv", "rules.json"):
+        shutil.copy(ex / f, d / f)
+    ironxl.learn(d / "reference.xlsx", out=d / "b.ixl")
+    ironxl.amend(d / "b.ixl", d / "rules.json")
+    plan = ironxl.plan(d / "b.ixl", [d / "tb_2026_full.csv", d / "monthly_2026.csv"], period="2026")
+    assert plan.status == "ready"
+    return plan
+
+
+def test_a_comparative_column_filled_from_current_data_fails(annual, tmp_path):
+    tb = next(t for t in annual._tables if t.name.startswith("tb"))
+    recs = dict(zip(tb.lines, tb.rows))
+    line = {e.key: e.line for e in annual.ledger if e.table == tb.name}
+
+    def current(ops):                # FY2025 comparatives taken from the FY2026 table, provenance and all
+        for o in ops:
+            pv = o.get("provenance")
+            if o["op"] == "set_value" and pv and pv.get("source") == "reference":
+                label = annual._bundle.blueprint.cells and next(
+                    x.value for x in annual._bundle.blueprint.cells if x.sheet == o["sheet"] and x.row == o["row"]
+                    and x.col == 1)
+                if label in line:
+                    o["value"] = str(Decimal(str(recs[line[label]]["amount"])).normalize())
+                    o["provenance"] = {"source": "table", "table": tb.name, "line": line[label], "field": "balance",
+                                       "period": pv["period"], "key": label, "sign": 1}
+    c = _checks(_forge(tmp_path, annual, "current", current))["historical_provenance"]
+    assert c.status == "fail" and any("not as FY2025 history" in i for i in c.items), c.items
+
+
+@pytest.mark.parametrize("cells", [[("Income Statement", "B3")], [("TB", "A1"), ("Monthly", "A1"),
+                                                                    ("Income Statement", "A2")]])
+def test_period_headers_and_titles_left_unrolled_fail(annual, tmp_path, cells):
+    def keep(ops):
+        for s, a in cells:
+            ops.remove(_op(ops, op="set_value", sheet=s, cell=a))
+    c = _checks(_forge(tmp_path, annual, "keep", keep))["historical_provenance"]
+    assert c.status == "fail" and {i.split(":")[0] for i in c.items if "should name" in i} == \
+        {f"{s}!{a}" for s, a in cells}, c.items
+
+
+def test_values_agree_to_a_thousandth_of_a_unit_in_the_billions():
+    assert not _same(1_842_235_235_129, 1_842_235_236_129)          # one thousand off: 5e-10 relative
+    assert not _same(428_876_320_869.0, 428_876_321_269.0)
+    assert _same(0.1 + 0.2, 0.3) and _same(1e15 + 0.125, 1e15) and _same(0.0, 1e-10)
+
+
+def test_a_chart_reading_one_groups_block_must_take_its_new_member(tmp_path):
+    def build(wb):
+        ws = wb.active
+        ws.title = "Payroll"
+        ws["A1"] = "Payroll FY2025"
+        ws.append([])
+        ws.append(["Employee ID", "Name", "Department", "Salary"])
+        for e in [("E001", "Alice", "Finance", 90000), ("E002", "Bob", "Finance", 75000),
+                  ("E003", "Carol", "Sales", 80000), ("E004", "Dan", "Sales", 65000)]:
+            ws.append(list(e))
+        ws.append(["Total", None, None, "=SUM(D4:D7)"])
+        ch = BarChart()
+        ch.add_data(Reference(ws, min_col=4, min_row=4, max_row=5))
+        ws.add_chart(ch, "G3")
+    check = _placed(tmp_path, build, ["Employee ID", "Name", "Department", "Salary"],
+                    [["E001", "Alice", "Finance", 91000], ["E002", "Bob", "Finance", 76000],
+                     ["E003", "Carol", "Sales", 81000], ["E004", "Dan", "Sales", 66000], ["E010", "Jon", "Finance", 1]])
+    series = ("xl/charts/chart1.xml", r"'Payroll'!\$D\$4:\$D\$\d", "'Payroll'!$D$4:$D$6")
+    assert check("grown", series).status == "pass"
+    stale = check("stale", series[:2] + ("'Payroll'!$D$4:$D$5",))
+    assert stale.status == "fail" and stale.items[0].startswith("chart"), stale.items
+
+
+def test_ratings_that_read_alike_are_deleted_by_their_own_text(tmp_path):
+    wb = openpyxl.Workbook()
+    for r in [["Ratings FY2025"], [], ["Rating", "Exposure"], ["AA+", 10], ["AA", 20], ["AA-", 30], ["BBB", 40],
+              ["Total", "=SUM(B4:B7)"]]:
+        wb.active.append(r)
+    wb.save(tmp_path / "ref.xlsx")
+    rid = ironxl.learn(tmp_path / "ref.xlsx", out=tmp_path / "b.ixl").blueprint.regions[0].id
+    ironxl.amend(tmp_path / "b.ixl", {"region_policies": {rid: {"absence": "remove"}}})
+    (tmp_path / "d.csv").write_text("rating,exposure\nAA+,11\nAA,21\nBBB,41\n")      # AA- has gone
+    p = ironxl.plan(tmp_path / "b.ixl", [tmp_path / "d.csv"], period="2026", out=tmp_path / "plan.json")
+    assert [o["at"] for o in p.operations if o["op"] == "delete_rows"] == [6]
+    rep = ironxl.verify(ironxl.recreate(p, tmp_path / "out.xlsx", backends=[], allow_partial=True).output_path,
+                        plan=tmp_path / "plan.json", backends=[])
+    assert _checks(rep)["deletions"].status == "pass" and rep.status != "failed", rep.human()
+
+
+def test_a_remaining_balance_grows_with_its_region():
+    ext = {"sheet": "S", "first": 4, "last": 6, "col_lo": 2, "col_hi": 2, "count": 1}
+    e = [Edit("S", 7, 1, (ext,))]
+    assert translate_structural("=SUM(B4:$B$6)", "S", e, 4) == "=SUM(B4:$B$7)"      # from its own row
+    assert translate_structural("=SUM(B6:$B$6)", "S", e, 6) == "=SUM(B6:$B$7)"      # the last one too
+    assert translate_structural("=SUM($B$4:B6)", "S", e, 6) == "=SUM($B$4:B6)"      # a running total: as before
+    with pytest.raises(ShadowUnsupported):
+        translate_structural("=SUM($B$5:$B$6)", "S", e, 5)                        # not from its own row
+
+
+def test_many_edits_compose_into_one_row_map(monkeypatch):
+    import random
+    SH = importlib.import_module("ironxl.verify.shadow")
+    rnd = random.Random(7)
+    for _ in range(400):             # the composed map gives what the edits give one by one
+        eds = []
+        for _ in range(rnd.randint(1, 6)):
+            at = rnd.randint(2, 30)
+            ext = ({"sheet": "S", "first": rnd.randint(1, at - 1), "last": at - 1, "col_lo": 1, "col_hi": 3,
+                    "count": 2},) if rnd.random() < 0.3 else ()
+            eds.append(Edit(rnd.choice("ST"), at, 2, ext) if rnd.random() < 0.5 else
+                       Edit(rnd.choice("ST"), rnd.randint(1, 30), -rnd.randint(1, 3)))
+        a, b, home = rnd.randint(1, 35), rnd.randint(1, 35), rnd.choice([None, rnd.randint(1, 35)])
+        for f in (f"=SUM(B{a}:$C${b})+T!D{a}", f"=SUM({a}:{b})", f"=SUM($B{min(a, b)}:B{max(a, b)})"):
+            def run(E):
+                try:
+                    return translate_structural(f, "S", E, home)
+                except ShadowUnsupported:
+                    return "unsupported"
+            assert run(list(eds)) == run(SH.Edits(eds)), (f, home, eds)
+        assert SH.translate_sqref(f"B{min(a, b)}:C{max(a, b)}", "S", list(eds)) == \
+            SH.translate_sqref(f"B{min(a, b)}:C{max(a, b)}", "S", SH.Edits(eds)) if not any(
+                x.extensions for x in eds) else True
+    calls = []
+    real = SH._shift_span
+    monkeypatch.setattr(SH, "_shift_span", lambda *a, **k: calls.append(a) or real(*a, **k))
+    many = SH.Edits(Edit("S", 3000 - 2 * i, -1) for i in range(1000))    # 1,000 scattered absences, bottom up
+    assert translate_structural("SUM(S!B5:B3001)+S!C2999", "X", many) == "SUM(S!B5:B2001)+S!C2000" and not calls

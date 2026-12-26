@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import tempfile
 import threading
 import uuid
@@ -22,8 +23,7 @@ MAX_UPLOAD = 128 * 1024 * 1024
 
 
 class _State:
-    workspace = Path(tempfile.mkdtemp(prefix="ironxl-ui-"))
-    port = 8765
+    workspace: Path | None = None       # created by serve(), removed when its server closes
 
 
 def _safe_name(name: str) -> str:
@@ -121,7 +121,10 @@ class Handler(BaseHTTPRequestHandler):
         if not self._guard():
             return
         u = urlparse(self.path)
-        n = int(self.headers.get("Content-Length") or 0)
+        n = self.headers.get("Content-Length", "").strip()
+        if not (n.isascii() and n.isdigit()):      # missing, negative or not a number: rfile.read would not stop
+            return self._send(411, {"error": "a valid Content-Length is required"})
+        n = int(n)
         if n > MAX_UPLOAD:
             return self._send(413, {"error": "too large"})
         body = self.rfile.read(n)
@@ -149,7 +152,11 @@ class Handler(BaseHTTPRequestHandler):
             with _LOCK:
                 out = _unique(ws, Path(req["reference"]).stem + ".ixl")
                 out.touch()
-            b = api.learn(W(req["reference"]), out=out, policy=req.get("policy", "strict"))
+            try:
+                b = api.learn(W(req["reference"]), out=out, policy=req.get("policy", "strict"))
+            except BaseException:
+                out.unlink(missing_ok=True)          # no empty placeholder is left behind
+                raise
             return {"blueprint": out.name, "inspect": api.inspect(b)}
         if path == "/api/plan":
             job = "job-" + uuid.uuid4().hex[:12]          # every plan is its own job directory
@@ -161,6 +168,8 @@ class Handler(BaseHTTPRequestHandler):
                     "ledger": to_jsonable(p.ledger), "operations": p.operations,
                     "exceptions": to_jsonable(p.exceptions), "incomplete": p.incomplete}
         if path == "/api/amend":
+            if not isinstance(req["rules"], dict):       # a string would be read as a path, unconfined
+                raise E.InvalidInputError("rules must be a JSON object")
             b = api.amend(W(req["blueprint"]), req["rules"])
             return {"blueprint": req["blueprint"], "version": b.blueprint.version, "inspect": api.inspect(b)}
         if path == "/api/recreate":
@@ -189,9 +198,23 @@ class Handler(BaseHTTPRequestHandler):
         raise E.InvalidInputError(f"unknown endpoint {path}")
 
 
+class _Server(ThreadingHTTPServer):
+    workspace: Path | None = None       # the private workspace serve() created for this server, if any
+
+    def server_close(self):
+        super().server_close()
+        if self.workspace is not None:
+            shutil.rmtree(self.workspace, ignore_errors=True)
+            if _State.workspace == self.workspace:
+                _State.workspace = None
+
+
 def serve(port: int = 8765, open_browser: bool = True, block: bool = True):
-    _State.port = port
-    httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    """With ``block=False`` the caller runs the server and calls ``server_close()``, which removes the private
+    workspace this call created (a workspace set beforehand belongs to the caller and is kept)."""
+    httpd = _Server(("127.0.0.1", port), Handler)
+    if _State.workspace is None:
+        _State.workspace = httpd.workspace = Path(tempfile.mkdtemp(prefix="ironxl-ui-"))
     url = f"http://127.0.0.1:{port}/"
     print(f"IronXL UI on {url}  (workspace: {_State.workspace})")
     if open_browser:

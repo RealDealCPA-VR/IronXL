@@ -319,28 +319,29 @@ Details: [docs/security.md](docs/security.md)
 
 Synthetic ledger + linked statement (`python benchmarks/bench.py --cells 100000 1000000`). Ryzen 9 7900 (24 logical
 CPUs), Windows 11, Python 3.13.5. `recreate+verify` includes independent recomputation of every formula. Every run
-ended `verified` (structural, semantic and numerical). Two consecutive runs:
+ended `verified` (structural, semantic and numerical). v0.10.0, without Excel:
 
 | Workbook cells | learn | plan | recreate+verify | total | peak memory (main + engine workers) |
 |---:|---:|---:|---:|---:|---:|
-| 100,006 | 3.6 s | 2.6 s | 12.8–13.2 s | 19.0–19.4 s | 370 + 540 MiB |
-| 1,000,006 | 45.8–45.9 s | 29.9–30.6 s | 127.7–136.0 s | 203.4–212.5 s | 2,930 + 638 MiB (3.48 GiB) |
+| 100,006 | 3.7–3.9 s | 4.3–4.6 s | 14.4–14.9 s | 22.6–23.4 s | 382 + 557 MiB |
+| 1,000,006 | 47.1–47.3 s | 54.9–55.2 s | 146.5–146.6 s | 248.6–249.0 s | 3,007 + 645 MiB (3.57 GiB) |
 
 With Microsoft Excel joining every verification (the default where it is installed): 100k recreate+verify
-15.5–22.6 s over six v0.9.0 runs (two above 20 s; v0.8.0 measured 18.9–22.0 s in runs alternating with them the
-same day, so this is the machine, not the spill work), total 21.7–31.3 s; 1M recreate+verify 171.1 s, total
-276.5 s, 3,172 + 638 MiB. Excel itself recalculates and returns all 200,003 results in 4–6 s, peaking at 289 MiB.
+16.7–17.0 s (one run in four took 77.7 s; such one-off stalls with Excel have been seen before, cause not established), total about 25 s; 1M recreate+verify
+150.1–150.6 s, total 252–253 s, 3,247 + 648 MiB (3.80 GiB). Planning ends with a dry run of the writer, so a plan
+the writer would refuse is blocked at plan time; that costs about 2 s at 100k and 25 s at 1M.
 
-The PRD performance targets are met on this machine without Excel: 100k-cell compile ≤30 s, 100k recreate+verify
-≤20 s, and a million cells in under 5 minutes and 4 GB, engine workers included. With Excel joining, the 100k
-recreate+verify target is met in most runs but not reliably (above). Details in
+The PRD time targets are met on this machine, with and without Excel: 100k-cell compile ≤30 s, 100k recreate+verify
+≤20 s, a million cells in under 5 minutes. Peak memory at a million cells, engine workers included, is under 4 GiB;
+in decimal units it is 3.83 GB without Excel and 4.08 GB with it, 2% over a 4 GB target (v0.9.0 measured 3.99 GB the
+same day). Identical runs here have differed by up to about 30%. Details in
 [docs/quality-gates.md](docs/quality-gates.md#benchmarks).
 
 <img src="docs/assets/divider.svg" width="100%" alt="">
 
 ## ✦ Status, honestly
 
-IronXL **v0.9.0** passes **259 tests** (unit, golden, end-to-end, adversarial, mutation, differential and Hypothesis
+IronXL **v0.10.0** passes **678 tests** (unit, golden, end-to-end, adversarial, mutation, differential and Hypothesis
 property tests) on Windows, macOS and Linux × Python 3.10–3.13, plus a CI job that recomputes outputs in
 **LibreOffice**, and the whole suite also passes on a Windows desktop with **Microsoft Excel** joining every
 verification. The design goal is that IronXL never produces a confidently wrong workbook: what it cannot establish

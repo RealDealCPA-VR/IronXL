@@ -35,7 +35,7 @@ from pathlib import Path
 _FORMULAS_LOCK = threading.Lock()
 
 ERRORS = ("#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A", "#GETTING_DATA", "#SPILL!",
-          "#CALC!")
+          "#CALC!", "#CONNECT!", "#BLOCKED!", "#UNKNOWN!", "#FIELD!", "#BUSY!")
 
 
 @dataclass
@@ -119,9 +119,32 @@ _EXCEL_REFUSED_FUNCS = re.compile(
     r"DETECTLANGUAGE|PY|COPILOT|CUBE[A-Z]*)\s*\(", re.I)
 
 
+def reaches_out(path: str | Path, macros: bool = False) -> str | None:
+    """What could make an engine open another file or reach the network (with ``macros``: run code), found by
+    relationship and content type, whatever the parts are called. None when nothing is found."""
+    import zipfile
+    from lxml import etree
+    with zipfile.ZipFile(path) as z:
+        for n in z.namelist():
+            if not (n.endswith(".rels") or n == "[Content_Types].xml"):
+                continue
+            for el in etree.fromstring(z.read(n), etree.XMLParser(resolve_entities=False, no_network=True)):
+                kind = (el.get("Type") or el.get("ContentType") or "").lower()
+                if "externallink" in kind:
+                    return "external links"
+                if el.get("TargetMode") == "External" and not kind.endswith("/hyperlink"):
+                    return f"an external target ({el.get('Target')})"
+                if macros and ("vbaproject" in kind or "macroenabled" in kind):
+                    return "VBA macros"
+    return None
+
+
 def excel_refusal(path: str | Path, model) -> str | None:
     """Why this workbook must not be given to Excel, or None."""
     import zipfile
+    what = reaches_out(path, macros=True)
+    if what:
+        return f"workbook has {what}; not given to Excel (it could reach the network or run code)"
     with zipfile.ZipFile(path) as z:
         names = z.namelist()
     for prefix, what in _EXCEL_REFUSED_PARTS.items():
@@ -166,10 +189,12 @@ def excel_compute(path: str | Path, cells: dict[str, list], timeout: float | Non
         timeout = float(os.environ.get("IRONXL_EXCEL_TIMEOUT", 120 + sum(map(len, cells.values())) / 500))
     root = str(Path(__file__).resolve().parents[2])
     env = dict(os.environ, PYTHONPATH=os.pathsep.join([root] + [p for p in [os.environ.get("PYTHONPATH")] if p]))
-    with tempfile.TemporaryDirectory(prefix="ironxl-xl-", ignore_cleanup_errors=True) as tmp:
-        src = Path(tmp) / ("w" + Path(path).suffix.lower())     # a private copy; the output is never opened
+    # a private copy of the confidential workbook; it is removed once the Excel instance has let go of it
+    tmp = Path(tempfile.mkdtemp(prefix="ironxl-xl-"))
+    pid_file = tmp / "excel.pid"
+    try:
+        src = tmp / ("w" + Path(path).suffix.lower())          # the output itself is never opened
         shutil.copyfile(path, src)
-        pid_file = Path(tmp) / "excel.pid"
         req = json.dumps({"path": str(src), "cells": cells, "pid_file": str(pid_file), "arrays": arrays or {}})
         proc = subprocess.Popen([sys.executable, *EXCEL_WORKER], stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=root)
@@ -178,15 +203,18 @@ def excel_compute(path: str | Path, cells: dict[str, list], timeout: float | Non
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.communicate()
-            _end_excel(pid_file, grace=0)      # hung: end the instance this run started, now
+            _end_excel(pid_file, tmp, grace=0)      # hung: end the instance this run started, now
             res.failed = f"Excel did not finish within {timeout:.0f} s"
             return res
-        _end_excel(pid_file)       # Quit() was asked for; ended only if it has not exited within 30 s
-        try:
-            reply = json.loads(out.decode("utf-8"))
-        except ValueError:          # empty or garbled: the worker died or something else wrote to its output
-            reply = {"error": f"no reply from the Excel worker (exit {proc.returncode}): "
-                              f"{err.decode(errors='replace')[-300:]}"}
+    except BaseException:
+        _end_excel(pid_file, tmp, grace=0)
+        raise
+    _end_excel(pid_file, tmp)       # Quit() was asked for; ended only if it has not exited within 30 s
+    try:
+        reply = json.loads(out.decode("utf-8"))
+    except ValueError:          # empty or garbled: the worker died or something else wrote to its output
+        reply = {"error": f"no reply from the Excel worker (exit {proc.returncode}): "
+                          f"{err.decode(errors='replace')[-300:]}"}
     if "error" in reply or "values" not in reply:
         res.failed = reply.get("error", "no values returned")
         res.open_failed = bool(reply.get("open_failed"))
@@ -221,45 +249,57 @@ def excel_compute(path: str | Path, cells: dict[str, list], timeout: float | Non
 _UNSUPPORTED = object()
 
 
-def _end_excel(pid_file: Path, grace: float = 30.0) -> None:
-    """End the Excel instance this run started if it has not exited within ``grace`` seconds.
+def _end_excel(pid_file: Path, tmp: Path, grace: float = 30.0) -> None:
+    """End the Excel instance this run started if it has not exited within ``grace`` seconds, then remove its
+    private directory ``tmp`` (Excel may hold the copy open until it exits).
 
     Its handle is opened now (so its process id cannot be reused meanwhile); the wait happens on a
     non-daemon thread, so callers do not pay for Excel's shutdown and the interpreter still waits for it.
     """
+    h = None
     try:
         pid = int(pid_file.read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
-        return
-    try:
         import win32api
         import win32con
         h = win32api.OpenProcess(win32con.PROCESS_TERMINATE | win32con.PROCESS_QUERY_INFORMATION |
                                  win32con.SYNCHRONIZE, False, pid)
     except Exception:
-        return                      # already gone
-    if grace <= 0:
-        _reap(h, 0)
+        pass                        # never started, or already gone
+    if grace <= 0 or h is None:
+        _reap(h, 0, tmp)
     else:
-        import threading
-        threading.Thread(target=_reap, args=(h, grace), name="ironxl-excel-reaper", daemon=False).start()
+        threading.Thread(target=_reap, args=(h, grace, tmp), name="ironxl-excel-reaper", daemon=False).start()
 
 
-def _reap(h, grace: float) -> None:
+def _reap(h, grace: float, tmp: Path) -> None:
     try:
-        import win32api
-        import win32event
-        import win32process
-        try:
-            win32event.WaitForSingleObject(h, int(grace * 1000))
-            if win32process.GetExitCodeProcess(h) == 259:          # STILL_ACTIVE
-                exe = win32process.GetModuleFileNameEx(h, 0)
-                if exe.lower().endswith("excel.exe"):                # never anything else
-                    win32api.TerminateProcess(h, 1)
-        finally:
-            win32api.CloseHandle(h)
+        if h is not None:
+            import win32api
+            import win32event
+            import win32process
+            try:
+                win32event.WaitForSingleObject(h, int(grace * 1000))
+                if win32process.GetExitCodeProcess(h) == 259:          # STILL_ACTIVE
+                    exe = win32process.GetModuleFileNameEx(h, 0)
+                    if exe.lower().endswith("excel.exe"):                # never anything else
+                        win32api.TerminateProcess(h, 1)
+                        win32event.WaitForSingleObject(h, 10_000)
+            finally:
+                win32api.CloseHandle(h)
     except Exception:
         pass
+    finally:
+        _rmtree(tmp)
+
+
+def _rmtree(d: Path, tries: int = 50) -> None:
+    """Remove a private directory; a file another process still holds open is retried for a while."""
+    import time
+    for _ in range(tries):
+        shutil.rmtree(d, ignore_errors=True)
+        if not d.exists():
+            return
+        time.sleep(0.2)
 
 
 def soffice_path() -> str | None:
@@ -288,25 +328,23 @@ def _a1_to_rc(a1: str) -> tuple[int, int]:
     return row, col
 
 
-def run_formulas(path: str | Path, sheet_names: list[str], timeout_cells: int = 250_000) -> BackendResult:
+def run_formulas(path: str | Path, sheet_names: list[str], model=None) -> BackendResult:
     import time
     t0 = time.time()
     res = BackendResult("formulas", True)
-    import zipfile
-    with zipfile.ZipFile(path) as z:
-        if any(n.startswith("xl/externalLinks/") for n in z.namelist()):
-            # the engine would try to open the linked workbooks from disk: never follow them
-            res.failed = "workbook has external links; not evaluated (IronXL never opens linked files)"
-            return res
+    what = reaches_out(path)
+    if what:          # the engine would open the linked workbooks from disk or the network: never follow them
+        res.failed = f"workbook has {what}; not evaluated (IronXL never opens linked files)"
+        return res
     os.environ.setdefault("TQDM_DISABLE", "1")
-    with _FORMULAS_LOCK:
+    with _FORMULAS_LOCK, tempfile.TemporaryDirectory(prefix="ironxl-fx-") as tmp:
         try:
             import formulas
         except Exception as exc:
             return BackendResult("formulas", False, failed=f"not installed: {exc}")
         try:
-            model = formulas.ExcelModel().loads(str(path)).finish()
-            sol = model.calculate()
+            engine = formulas.ExcelModel().loads(str(_unhide_names(path, Path(tmp)))).finish()
+            sol = engine.calculate()
         except Exception as exc:     # the engine refused the workbook: nothing is verified by it
             res.failed = f"{type(exc).__name__}: {exc}"
             res.seconds = time.time() - t0
@@ -326,8 +364,80 @@ def run_formulas(path: str | Path, sheet_names: list[str], timeout_cells: int = 
         except Exception:
             continue
         res.values[(sheet, *_a1_to_rc(cell))] = _norm(v)
+    for k, why in _misread(model if model is not None else _load(path)).items():
+        res.values.pop(k, None)
+        res.uncovered[k] = why
     res.seconds = time.time() - t0
     return res
+
+
+def _load(path):
+    from ..adapters.package import SafePackage
+    from ..inventory.cells import load_model
+    return load_model(SafePackage(Path(path).read_bytes(), name=Path(path).name))
+
+
+def _misread(model) -> dict:
+    """Formula cells whose whole-workbook result from the ``formulas`` engine is not evidence: those reading a
+    range it misreads (``engine_local.edge_ref``), directly or through defined names, and everything computed
+    from them."""
+    from ..formulas.graph import DependencyGraph, analyse_formula
+    from ..formulas.translate import names_in, references_in
+    from .engine_local import EDGE, edge_ref
+
+    def reads_edge(text, sheet, seen):
+        if any(edge_ref(ref) for ref in references_in(text)):
+            return True
+        for n in names_in(text):
+            target = model.defined_name(n, sheet)
+            if target and n.lower() not in seen:
+                seen.add(n.lower())
+                if reads_edge(target.lstrip("="), sheet, seen):
+                    return True
+        return False
+
+    cells = list(model.formula_cells())
+    seeds = {(s, r, c) for s, r, c, ci in cells if reads_edge(ci.formula or "", s, set())}
+    if not seeds:
+        return {}
+    g = DependencyGraph()
+    for s, r, c, ci in cells:
+        g.add(analyse_formula((s, r, c), ci.formula or "", model.defined_name))
+    anchors = model.array_anchors()
+    bad, frontier = set(seeds), set(seeds)
+    while frontier:                 # an array's whole result is wrong, and so is everything reading any of it
+        for s, r, c in [k for k in frontier if k in anchors]:
+            r1, c1, r2, c2 = anchors[(s, r, c)][0]
+            frontier |= {(s, rr, cc) for rr in range(r1, r2 + 1) for cc in range(c1, c2 + 1)}
+        frontier |= g.downstream(frontier)
+        frontier -= bad
+        bad |= frontier
+    return dict.fromkeys(bad - seeds, "computed from a range the formulas engine misreads") | dict.fromkeys(seeds, EDGE)
+
+
+def _unhide_names(path: str | Path, tmp: Path) -> Path:
+    """The workbook as the engine should read it. The engine ignores hidden defined names, so formulas using
+    one would evaluate to #REF!: those are given to it, unhidden, in a private copy (built-in ``_xl`` names
+    stay hidden). The workbook itself is never changed."""
+    import zipfile
+    from lxml import etree
+    part = "xl/workbook.xml"
+    with zipfile.ZipFile(path) as z:
+        if part not in z.namelist():
+            return Path(path)
+        root = etree.fromstring(z.read(part), etree.XMLParser(resolve_entities=False, no_network=True))
+        hidden = [el for el in root.iter() if isinstance(el.tag, str) and el.tag.endswith("}definedName")
+                  and el.get("hidden") is not None and not (el.get("name") or "").startswith("_xl")]
+        if not hidden:
+            return Path(path)
+        for el in hidden:
+            del el.attrib["hidden"]
+        copy = tmp / ("w" + Path(path).suffix.lower())
+        with zipfile.ZipFile(copy, "w", zipfile.ZIP_DEFLATED) as out:
+            for info in z.infolist():
+                out.writestr(info, etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+                             if info.filename == part else z.read(info.filename))
+    return copy
 
 
 _XCU = """<?xml version="1.0" encoding="UTF-8"?>
@@ -346,6 +456,10 @@ def run_libreoffice(path: str | Path, timeout: int = 180) -> BackendResult:
     if not exe:
         return BackendResult("libreoffice", False, failed="soffice not found (set IRONXL_SOFFICE)")
     res = BackendResult("libreoffice", True)
+    what = reaches_out(path)
+    if what:
+        res.failed = f"workbook has {what}; not given to LibreOffice (IronXL never opens linked files)"
+        return res
     with tempfile.TemporaryDirectory(prefix="ironxl-lo-") as tmp:
         prof = Path(tmp) / "profile"
         (prof / "user").mkdir(parents=True)
@@ -358,15 +472,23 @@ def run_libreoffice(path: str | Path, timeout: int = 180) -> BackendResult:
         cmd = [exe, f"-env:UserInstallation={prof.resolve().as_uri()}", "--headless", "--norestore",
                "--nolockcheck", "--convert-to", "xlsx:Calc MS Excel 2007 XML", "--outdir", str(outdir), str(src)]
         try:
-            proc = subprocess.run(cmd, capture_output=True, timeout=timeout, check=False)
-        except (OSError, subprocess.TimeoutExpired) as exc:
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    start_new_session=os.name != "nt")
+        except OSError as exc:
             res.failed = f"{type(exc).__name__}: {exc}"
             return res
-        produced = outdir / src.name
+        try:
+            _out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_tree(proc)
+            res.failed = f"LibreOffice did not finish within {timeout} s"
+            return res
+        produced = outdir / (src.stem + ".xlsx")
         if not produced.exists():
-            res.failed = f"conversion produced no file (exit {proc.returncode}): {proc.stderr.decode(errors='replace')[:300]}"
+            res.failed = f"conversion produced no file (exit {proc.returncode}): {err.decode(errors='replace')[:300]}"
             return res
         import openpyxl
+        from openpyxl.utils.datetime import to_excel
         wb_f = openpyxl.load_workbook(produced, data_only=False)
         wb_v = openpyxl.load_workbook(produced, data_only=True)
         for ws in wb_f.worksheets:
@@ -374,7 +496,10 @@ def run_libreoffice(path: str | Path, timeout: int = 180) -> BackendResult:
             for row in ws.iter_rows():
                 for c in row:
                     if isinstance(c.value, str) and c.value.startswith("="):
-                        res.values[(ws.title, c.row, c.column)] = _norm(wv.cell(c.row, c.column).value)
+                        v = wv.cell(c.row, c.column).value
+                        if isinstance(v, (dt.datetime, dt.date, dt.time, dt.timedelta)):
+                            v = to_excel(v, wb_v.epoch)    # date-formatted results: the serial number stored
+                        res.values[(ws.title, c.row, c.column)] = _norm(v)
     res.seconds = time.time() - t0
     return res
 
@@ -392,9 +517,21 @@ def _norm(v):
         return str(v).upper()
     if name in ("_Empty", "Empty", "EmptyType") or v is None:
         return None
-    if isinstance(v, dt.datetime):
-        return v
     return v
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """End a process and every process it started (soffice hands the work to a soffice.bin child)."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, check=False)
+    else:
+        import signal
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    proc.kill()
+    proc.communicate()
 
 
 def run_formulas_local(model, keys, cyclic=frozenset()) -> BackendResult:
@@ -454,15 +591,11 @@ def run(name: str, path: str | Path, sheet_names: list[str], model=None, cyclic=
             keys = [(s, r, c) for s, r, c, _ci in model.formula_cells()]
             if len(keys) > WORKBOOK_MODE_MAX:
                 return run_formulas_local(model, keys, cyclic)
-        return run_formulas(path, sheet_names)
+        return run_formulas(path, sheet_names, model)
     if name == "libreoffice":
         return run_libreoffice(path)
     if name == "excel":
-        if model is None:
-            from ..adapters.package import SafePackage
-            from ..inventory.cells import load_model
-            model = load_model(SafePackage(Path(path).read_bytes(), name=Path(path).name))
-        return run_excel(path, model)
+        return run_excel(path, model if model is not None else _load(path))
     return BackendResult(name, False, failed="unknown backend")
 
 

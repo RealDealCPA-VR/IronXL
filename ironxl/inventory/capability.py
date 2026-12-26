@@ -67,7 +67,7 @@ MATRIX: dict[str, tuple[str, str, bool]] = {
     "ole_objects": (CAP_PRESERVE, "kept; anchors not remapped", True),
     "embedded_objects": (CAP_PRESERVE, "kept byte-identical", False),
     "custom_xml": (CAP_PRESERVE, "kept byte-identical", False),
-    "calc_chain": (CAP_EDITABLE, "dropped after structural edits (a cache Excel rebuilds); planned delta",
+    "calc_chain": (CAP_EDITABLE, "dropped whenever the workbook is edited (a cache Excel rebuilds); planned delta",
                    False),
     "cell_metadata": (CAP_PRESERVE, "kept", False),
     "persons": (CAP_PRESERVE, "kept", False),

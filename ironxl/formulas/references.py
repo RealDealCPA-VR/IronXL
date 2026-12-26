@@ -13,7 +13,6 @@ from dataclasses import dataclass, field, replace
 MAX_ROW = 1_048_576
 MAX_COL = 16_384
 
-_COL_RE = re.compile(r"^\$?[A-Za-z]{1,3}$")
 _CELL_RE = re.compile(r"^(\$?)([A-Za-z]{1,3})(\$?)(\d{1,7})$")
 _ROW_RE = re.compile(r"^(\$?)(\d{1,7})$")
 _COLONLY_RE = re.compile(r"^(\$?)([A-Za-z]{1,3})$")
@@ -84,6 +83,11 @@ class Ref:
     def is_external(self) -> bool:
         return self.book is not None
 
+    @property
+    def relative(self) -> bool:
+        return any(c is not None and (c.row is not None and not c.row_abs or c.col is not None and not c.col_abs)
+                   for c in (self.start, self.end))
+
     def bounds(self) -> tuple[int, int, int, int]:
         """(r1, c1, r2, c2) with whole-row/col expanded to sheet limits."""
         s, e = self.start, self.end or self.start
@@ -120,6 +124,19 @@ class Ref:
         return full + "!"
 
 
+def sheet_key(name: str) -> str:
+    """Key for comparing sheet names: Excel matches them caselessly, by simple case mapping ("Straße" is not
+    "Strasse")."""
+    return name.lower()
+
+
+def ambiguous_sheet_names(names) -> bool:
+    """True when two sheet names differ under ``sheet_key`` but match under full case folding: which one a
+    reference means is not certain, so callers refuse."""
+    names = set(names)
+    return len({sheet_key(n) for n in names}) != len({n.casefold() for n in names})
+
+
 def needs_quote(sheet: str) -> bool:
     if not _SIMPLE_SHEET.match(sheet):
         return True
@@ -127,10 +144,6 @@ def needs_quote(sheet: str) -> bool:
     if _CELL_RE.match(sheet) or re.match(r"^[Rr]\d*[Cc]\d*$", sheet) or re.match(r"^[Rr]\d*$|^[Cc]\d*$", sheet):
         return True
     return sheet.upper() in {"TRUE", "FALSE"}
-
-
-def quote_sheet(sheet: str) -> str:
-    return "'" + sheet.replace("'", "''") + "'" if needs_quote(sheet) else sheet
 
 
 def _parse_coord(txt: str) -> Coord | None:

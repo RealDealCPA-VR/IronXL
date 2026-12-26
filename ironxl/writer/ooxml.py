@@ -14,21 +14,27 @@ Anything that cannot be remapped with certified semantics raises UnsupportedOper
 """
 from __future__ import annotations
 
+import bisect
+import functools
 import io
 import re
 import zipfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from itertools import accumulate
 
 from lxml import etree
 
-from ..adapters.package import NS, SafePackage, parse_xml, serialize_xml
+from ..adapters.package import NS, SafePackage, serialize_xml
 from ..errors import UnsupportedOperationError
+from ..inventory.cells import array_bounds
 from ..formulas import tokenizer as T
 from ..formulas.evaluator import (Cell, CircularReference, Evaluator, ExcelError, Unverifiable)
 from ..formulas.graph import UNREPEATABLE_FUNCS, DependencyGraph, analyse_formula
-from ..formulas.references import cell_name, idx_to_col, parse_ref, split_cell
-from ..formulas.translate import (Extension, StructuralEdit, _shift_index, translate_formula_copy,
-                                  translate_formula_structural, translate_ref_structural, translate_sqref)
+from ..formulas.references import (MAX_COL, MAX_ROW, ambiguous_sheet_names, cell_name, idx_to_col, parse_ref,
+                                   sheet_key, split_cell)
+from ..formulas.translate import (Extension, StructuralEdit, _3d_touches, _shift_index,
+                                  translate_formula_copy, translate_formula_structural, translate_ref_structural,
+                                  translate_sqref)
 
 M = NS["main"]
 XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
@@ -37,10 +43,23 @@ _REL_VML = "/vmlDrawing"
 _REL_DRAWING = "/drawing"
 _REL_TABLE = "/table"
 _REL_CHART = "/chart"
+_CX = "http://schemas.microsoft.com/office/drawing/2014/chartex"
+_XM = "http://schemas.microsoft.com/office/excel/2006/main"
 
 
 def q(tag: str) -> str:
     return f"{{{M}}}{tag}"
+
+
+def _refuse_unparsed(fn):
+    """Formula text IronXL cannot parse is refused (never remapped or written blind)."""
+    @functools.wraps(fn)
+    def wrapper(*a, **kw):
+        try:
+            return fn(*a, **kw)
+        except T.TokenizeError as exc:
+            raise UnsupportedOperationError(f"formula text that cannot be parsed: {exc}") from exc
+    return wrapper
 
 
 @dataclass
@@ -73,10 +92,14 @@ class Patcher:
         self.log = PatchLog()
         self.uncomputed: list = []
         self.sheets = {s["name"]: s for s in self.pkg.sheet_parts()}
+        if ambiguous_sheet_names(self.sheets):
+            raise UnsupportedOperationError("sheet names that only full case folding tells apart (Strasse, Straße)")
         self.wb_part = self.pkg.workbook_part()
         self.sst = self._load_sst()
-        self._deshared = False
+        self._deshared: set[str] = set()        # sheets whose shared formulas are expanded
         self._formula_cells_changed: set[tuple[str, int, int]] = set()
+        self._moved_from: dict[str, int] = {}   # sheet -> first row whose cells a row edit moved (or removed)
+        self._arrays: dict[str, list] = {}      # sheet -> its array formulas' <f> elements (until invalidated)
 
     # -- part access ----------------------------------------------------------------------
     def tree(self, part: str) -> etree._Element:
@@ -91,8 +114,7 @@ class Patcher:
         out = []
         for r in self.pkg.rels(self.wb_part):
             if r["type"].endswith("/sharedStrings") and r["part"] and self.pkg.has(r["part"]):
-                for si in self.pkg.xml(r["part"]).findall(q("si")):
-                    out.append("".join(t.text or "" for t in si.iter(q("t"))))
+                out += [_rich_text(si) for si in self.pkg.xml(r["part"]).findall(q("si"))]
         return out
 
     def worksheet_names(self) -> list[str]:
@@ -102,7 +124,12 @@ class Patcher:
         info = self.sheets.get(sheet)
         if info is None or info["kind"] != "worksheet":
             raise UnsupportedOperationError(f"sheet {sheet!r} is not an editable worksheet")
-        return self.tree(info["part"])
+        fresh = info["part"] not in self.trees
+        root = self.tree(info["part"])
+        if fresh and root.xpath("boolean(m:sheetData/m:row[not(@r)] | m:sheetData/m:row/m:c[not(@r)])",
+                                namespaces={"m": M}):
+            raise UnsupportedOperationError(f"sheet {sheet!r} has rows or cells without a cell reference")
+        return root
 
     def sheet_rel_parts(self, sheet: str, suffix: str) -> list[str]:
         part = self.sheets[sheet]["part"]
@@ -127,6 +154,7 @@ class Patcher:
 
     def _invalidate_rows(self) -> None:
         self.__dict__["_rowcache"] = {}
+        self._arrays = {}
 
     def _row(self, root, r: int, create: bool = True):
         import bisect
@@ -186,14 +214,9 @@ class Patcher:
             if a in cel.attrib:
                 del cel.attrib[a]
 
+    @_refuse_unparsed
     def set_value(self, sheet: str, r: int, c: int, value, vtype: str, style_from: tuple[int, int] | None = None):
-        root = self.sheet_root(sheet)
-        row = self._row(root, r)
-        cel = self._cell(row, r, c)
-        if style_from and not cel.get("s"):
-            s = self._style_of(root, *style_from)
-            if s:
-                cel.set("s", s)
+        cel = self._target(sheet, r, c, style_from)
         self._clear_content(cel)
         if vtype == "blank" or value is None:
             pass
@@ -218,22 +241,10 @@ class Patcher:
         self.log.cells_written += 1
         self.log.changed_cells.add((sheet, r, c))
 
+    @_refuse_unparsed
     def set_formula(self, sheet: str, r: int, c: int, formula: str, style_from: tuple[int, int] | None = None):
-        T.tokenize(formula)  # validate: raises on malformed formula text
-        root = self.sheet_root(sheet)
-        row = self._row(root, r)
-        cel = self._cell(row, r, c)
-        if style_from and not cel.get("s"):
-            s = self._style_of(root, *style_from)
-            if s:
-                cel.set("s", s)
-        old = cel.find(q("f"))
-        if old is not None and old.get("t") == "array":
-            r1, c1, r2, c2 = _ref_bounds(old.get("ref"), r, c)
-            if cel.get("cm") is None and (r1, c1) != (r2, c2):
-                raise UnsupportedOperationError(f"{sheet}!{cell_name(r, c)}: replacing part of the array formula "
-                                                f"{old.get('ref')} (Excel refuses to change part of an array)")
-            self._clear_range(sheet, r1, c1, r2, c2, keep=(r, c))      # its spilled results go with it
+        T.tokenize(_xml_safe(formula))  # validate: raises on malformed formula text
+        cel = self._target(sheet, r, c, style_from)
         self._clear_content(cel)
         f = etree.SubElement(cel, q("f"))
         f.text = formula
@@ -242,12 +253,40 @@ class Patcher:
         self.log.changed_cells.add((sheet, r, c))
         self._formula_cells_changed.add((sheet, r, c))
 
+    def _target(self, sheet: str, r: int, c: int, style_from: tuple[int, int] | None):
+        """The cell an edit replaces (its shared-formula group is expanded first). Replacing an array formula's
+        anchor takes its stored results with it; a cell elsewhere in an array's range, or the anchor of a fixed
+        multi-cell array, is refused (Excel refuses to change part of an array; a value blocks a spill)."""
+        root = self.sheet_root(sheet)
+        if sheet not in self._arrays:
+            self._arrays[sheet] = [f for f in root.iter(q("f")) if f.get("t") == "array"]
+        for f in self._arrays[sheet]:
+            ar, ac = split_cell(f.getparent().get("r"))
+            r1, c1, r2, c2 = array_bounds(f.get("ref"), ar, ac)
+            if r1 <= r <= r2 and c1 <= c <= c2:
+                if (r, c) != (ar, ac) or (f.getparent().get("cm") is None and (r1, c1) != (r2, c2)):
+                    raise UnsupportedOperationError(f"{sheet}!{cell_name(r, c)}: changing part of the array "
+                                                    f"formula {f.get('ref')}")
+                self._clear_range(sheet, r1, c1, r2, c2, keep=(r, c))      # its stored results go with it
+                self._invalidate_rows()
+                break
+        cel = self._cell(self._row(root, r), r, c)
+        if cel.find(q("f")) is not None and cel.find(q("f")).get("t") == "shared":
+            self.deshare_all(sheet)            # a replaced master would orphan its group
+        if style_from and not cel.get("s"):
+            s = self._style_of(root, *style_from)
+            if s:
+                cel.set("s", s)
+        return cel
+
     # -- shared formulas ---------------------------------------------------------------------
-    def deshare_all(self) -> None:
-        if self._deshared:
-            return
-        self._deshared = True
-        for sheet in self.worksheet_names():
+    @_refuse_unparsed
+    def deshare_all(self, only: str | None = None) -> None:
+        """Expand shared formulas into equivalent individual ones, on every sheet or on sheet ``only``."""
+        for sheet in [only] if only else self.worksheet_names():
+            if sheet in self._deshared:
+                continue
+            self._deshared.add(sheet)
             root = self.sheet_root(sheet)
             masters: dict[str, tuple[str, int, int]] = {}
             children = []
@@ -265,8 +304,7 @@ class Patcher:
                 si = f.get("si")
                 if si not in masters:
                     raise UnsupportedOperationError(f"{sheet}: shared formula group {si} has no master")
-                text, mr, mc = masters[si]
-                f.text = text if (r, c) == (mr, mc) else translate_formula_copy(text, r - mr, c - mc)
+                f.text = _copied(masters[si], r, c)
                 for a in ("t", "si", "ref"):
                     if a in f.attrib:
                         del f.attrib[a]
@@ -274,53 +312,84 @@ class Patcher:
             self.log.notes.append(f"{sheet}: {len(children)} shared formulas expanded to equivalent individual formulas")
 
     # -- structural edits ---------------------------------------------------------------------
+    @_refuse_unparsed
     def insert_rows(self, sheet: str, at: int, count: int, exemplar_row: int | None,
                     extensions: list[Extension] | None = None) -> None:
         if count <= 0:
             return
         edit = StructuralEdit(sheet, "row", at, count, tuple(extensions or ()))
-        self._structural(edit, exemplar_row)
+        self._structural([edit], lambda r: _shift_index(r, at, count), exemplar_row)
         self.log.rows_inserted += count
 
     def delete_rows(self, sheet: str, at: int, count: int) -> None:
-        if count <= 0:
-            return
-        self._structural(StructuralEdit(sheet, "row", at, -count), None)
-        self.log.rows_deleted += count
+        self.delete_row_runs(sheet, [(at, count)])
 
-    def _structural(self, edit: StructuralEdit, exemplar_row: int | None) -> None:
+    @_refuse_unparsed
+    def delete_row_runs(self, sheet: str, runs: list[tuple[int, int]]) -> None:
+        """delete_rows for each (at, count) in turn. Deletions each below the one before are applied together:
+        rows and cell formulas, the bulk of the work, are then moved once."""
+        edits = [StructuralEdit(sheet, "row", at, -count) for at, count in runs if count > 0]
+        while edits:
+            n = 1
+            while n < len(edits) and edits[n].at - edits[n].count - 1 < edits[n - 1].at:
+                n += 1
+            self._structural(edits[:n], _Deletions(edits[:n]), None)
+            self.log.rows_deleted += sum(-e.count for e in edits[:n])
+            edits = edits[n:]
+
+    def _structural(self, edits: list[StructuralEdit], move, exemplar_row: int | None) -> None:
+        """Apply ``edits`` in turn (one insert, or deletions each below the one before); ``move`` maps a row number
+        through all of them as ``_shift_index`` does."""
         self._invalidate_rows()
         self.deshare_all()
-        self._guard_pivots(edit)
-        root = self.sheet_root(edit.sheet)
-        part = self.sheets[edit.sheet]["part"]
-        self._shift_sheet_rows(root, edit, exemplar_row)
-        self._shift_sheet_objects(root, edit, exemplar_row)
+        sheet = edits[0].sheet
+        root = self.sheet_root(sheet)
+        for edit in edits:
+            self._guard_pivots(edit)
+            lo, hi = edit.at, edit.at - edit.count - 1           # rows deleted (none when inserting)
+            for f in root.iter(q("f")):    # Excel refuses to split an array or delete part of it
+                if f.get("t") == "array" and f.get("ref"):        # (an array without a ref is its anchor alone)
+                    r1, _, r2, _ = array_bounds(f.get("ref"), 0, 0)
+                    if r1 < edit.at <= r2 if edit.count > 0 else lo <= r2 and r1 <= hi and not lo <= r1 <= r2 <= hi:
+                        raise UnsupportedOperationError(f"{sheet}: the row edit would split array formula "
+                                                        f"{f.get('ref')}")
+                    # an array's range moves with its rows but never grows with a region: Excel resizes none
+                    moved = translate_ref_structural(parse_ref(f.get("ref")), sheet, replace(edit, extensions=()))[0]
+                    f.set("ref", moved.text())
+            self._shift_sheet_objects(root, edit, exemplar_row)
+            for sh in self.worksheet_names():
+                self._translate_sheet_formulas(sh, edit)
+            self._translate_defined_names(edit)
+            self._translate_tables(edit)
+            self._translate_charts(edit)
+            self._shift_drawings(edit)
+            self._shift_comments(edit)
+        for cells in (self._formula_cells_changed, self.log.changed_cells):    # kept in final coordinates
+            mine = {x for x in cells if sheet_key(x[0]) == sheet_key(sheet)}
+            cells -= mine
+            cells |= {(s, nr, c) for s, r, c in mine for nr, deleted in [move(r)] if not deleted}
+        self._shift_sheet_rows(root, edits[0], move, exemplar_row)
+        translate = functools.partial(self._deleted_in_formula, rows=move)
+        if edits[0].count > 0:
+            def translate(text, home, row, where, e=edits[0]):     # rows below the insert have already moved
+                home_row = (row - e.count if row >= e.at else row) if sheet_key(home) == sheet_key(sheet) else None
+                return self._translate_formula_text(text, home, e, where, home_row)
         for sh in self.worksheet_names():
-            self._translate_sheet_formulas(sh, edit)
-        self._translate_defined_names(edit)
-        self._translate_tables(edit)
-        self._translate_charts(edit)
-        self._shift_drawings(edit)
-        self._shift_comments(edit)
-        self._update_dimension(root)
-        self.touch(part)
-        self._drop_calc_chain()
+            self._translate_cell_formulas(sh, sheet, translate)
+        self._moved_from[sheet] = min([self._moved_from.get(sheet, MAX_ROW)] + [e.at for e in edits])
+        self.touch(self.sheets[sheet]["part"])
         self._invalidate_rows()
 
-    def _shift_sheet_rows(self, root, edit: StructuralEdit, exemplar_row: int | None) -> None:
+    def _shift_sheet_rows(self, root, edit: StructuralEdit, move, exemplar_row: int | None) -> None:
         sd = self._sheet_data(root)
         rows = sd.findall(q("row"))
-        exemplar = None
+        by_r = {int(row.get("r")): row for row in rows}
+        exemplar = by_r.get(exemplar_row)
+        skip = {"r"} if exemplar is not None and _in_collapsed_group(by_r, exemplar_row) else {"r", "hidden", "collapsed"}
         for row in rows:
             r = int(row.get("r"))
-            if exemplar_row is not None and r == exemplar_row:
-                exemplar = row
-            nr, deleted = _shift_index(r, edit.at, edit.count)
+            nr, deleted = move(r)
             if deleted:
-                for cel in row.findall(q("c")):
-                    if cel.find(q("f")) is not None or cel.find(q("v")) is not None or cel.find(q("is")) is not None:
-                        self.log.changed_cells.add((edit.sheet, -r, split_cell(cel.get("r"))[1]))
                 sd.remove(row)
                 continue
             if nr != r:
@@ -328,9 +397,6 @@ class Patcher:
                 for cel in row.findall(q("c")):
                     _, c = split_cell(cel.get("r"))
                     cel.set("r", cell_name(nr, c))
-                    f = cel.find(q("f"))
-                    if f is not None and f.get("t") == "array" and f.get("ref"):
-                        pass  # array ranges are translated with formulas below
         if edit.count > 0:
             anchor = None
             for row in sd.findall(q("row")):
@@ -343,7 +409,7 @@ class Patcher:
                 new = etree.Element(q("row"))
                 if exemplar is not None:
                     for k, v in exemplar.attrib.items():
-                        if k != "r":
+                        if k not in skip:
                             new.set(k, v)
                 new.set("r", str(nr))
                 if exemplar is not None:
@@ -376,7 +442,7 @@ class Patcher:
                             nr = edit.at + i
                             new_merges.append(f"{cell_name(nr, c1)}:{cell_name(nr, c2)}")
                 new, errs, _ = translate_ref_structural(ref, sheet, edit)
-                if errs:
+                if errs or new.bounds()[:2] == new.bounds()[2:]:     # deleted, or shrunk to a single cell
                     mcs.remove(mc)
                 else:
                     mc.set("ref", new.text())
@@ -384,23 +450,8 @@ class Patcher:
                 el = etree.SubElement(mcs, q("mergeCell"))
                 el.set("ref", m)
             mcs.set("count", str(len(mcs.findall(q("mergeCell")))))
-        # conditional formats and data validations (sqref of this sheet)
-        for cf in list(root.findall(q("conditionalFormatting"))):
-            new, dropped, _ = translate_sqref(cf.get("sqref", ""), sheet, edit)
-            if not new:
-                root.remove(cf)
-                self.log.notes.append(f"{sheet}: conditional format on deleted rows removed")
-            else:
-                cf.set("sqref", new)
-        dvs = root.find(q("dataValidations"))
-        if dvs is not None:
-            for dv in list(dvs.findall(q("dataValidation"))):
-                new, dropped, _ = translate_sqref(dv.get("sqref", ""), sheet, edit)
-                if not new:
-                    dvs.remove(dv)
-                else:
-                    dv.set("sqref", new)
-            dvs.set("count", str(len(dvs.findall(q("dataValidation")))))
+            if not len(mcs):
+                root.remove(mcs)               # an empty mergeCells is not valid
         hls = root.find(q("hyperlinks"))
         if hls is not None:
             for hl in list(hls.findall(q("hyperlink"))):
@@ -408,23 +459,21 @@ class Patcher:
                 if not new:
                     raise UnsupportedOperationError(f"{sheet}: deleting rows would drop hyperlink {hl.get('ref')}")
                 hl.set("ref", new)
-        for tag in ("autoFilter",):
-            el = root.find(q(tag))
-            if el is not None and el.get("ref"):
-                new, dropped, _ = translate_sqref(el.get("ref"), sheet, edit)
-                if new:
-                    el.set("ref", new)
-        for el in root.iter(q("sortState"), q("sortCondition"), q("ignoredError"), q("selection"),
-                            q("protectedRange")):
-            for attr in ("ref", "sqref"):
-                if el.get(attr):
-                    new, _, _ = translate_sqref(el.get(attr), sheet, edit)
+        for el in list(root.iter(q("autoFilter"), q("sortState"), q("sortCondition"), q("ignoredError"),
+                                 q("selection"), q("protectedRange"))):
+            for attr in ("ref", "sqref", "activeCell"):
+                if el.get(attr) and el.getparent() is not None:
+                    new = translate_sqref(el.get(attr), sheet, edit)[0]
                     if new:
                         el.set(attr, new)
-            if el.tag == q("selection") and el.get("activeCell"):
-                new, _, _ = translate_sqref(el.get("activeCell"), sheet, edit)
-                if new:
-                    el.set("activeCell", new)
+                    elif el.tag in (q("ignoredError"), q("selection")):   # Excel forgets these with their cells
+                        el.getparent().remove(el)
+                    else:
+                        raise UnsupportedOperationError(f"{sheet}: deleting rows would remove the whole "
+                                                        f"{etree.QName(el).localname} {el.get(attr)}")
+        ie = root.find(q("ignoredErrors"))
+        if ie is not None and not len(ie):
+            root.remove(ie)                      # an empty ignoredErrors is not valid
         rb = root.find(q("rowBreaks"))
         if rb is not None:
             for brk in list(rb.findall(q("brk"))):
@@ -443,8 +492,9 @@ class Patcher:
             raise UnsupportedOperationError(f"{sheet}: extension-list rules (x14 formats/validations/sparklines) "
                                             "cannot be remapped under structural edits")
 
-    def _translate_formula_text(self, text: str, home: str | None, edit: StructuralEdit, where: str) -> str:
-        res = translate_formula_structural(text, home or "\x00", edit)
+    def _translate_formula_text(self, text: str, home: str | None, edit: StructuralEdit, where: str,
+                                home_row: int | None = None) -> str:
+        res = translate_formula_structural(text, home or "\x00", edit, home_row)
         if res.unsupported:
             raise UnsupportedOperationError(f"{where}: {'; '.join(res.unsupported)}")
         if res.ref_errors:
@@ -453,40 +503,97 @@ class Patcher:
         self.log.formulas_extended += res.extended
         return res.text
 
-    def _translate_sheet_formulas(self, sheet: str, edit: StructuralEdit) -> None:
-        root = self.sheet_root(sheet)
+    def _translate_cell_formulas(self, sheet: str, edited: str, translate) -> None:
         touched = False
-        for f in root.iter(q("f")):
+        for f in self.sheet_root(sheet).iter(q("f")):
             cel = f.getparent()
             if f.get("t") == "dataTable":
-                if sheet == edit.sheet:
+                if sheet == edited:
                     raise UnsupportedOperationError(f"{sheet}: what-if data table cannot be remapped")
                 continue
             if f.text:
-                new = self._translate_formula_text(f.text, sheet, edit, f"{sheet}!{cel.get('r')}")
+                r, c = split_cell(cel.get("r"))
+                new = translate(f.text, sheet, r, where=f"{sheet}!{cel.get('r')}")
                 if new != f.text:
                     f.text = new
                     touched = True
                     self.log.formulas_changed += 1
-                    r, c = split_cell(cel.get("r"))
                     self._formula_cells_changed.add((sheet, r, c))
-            if f.get("t") == "array" and f.get("ref") and sheet == edit.sheet:
-                ref = parse_ref(f.get("ref"))
-                r1, _, r2, _ = ref.bounds()
-                if edit.count > 0 and r1 < edit.at <= r2:
-                    raise UnsupportedOperationError(f"{sheet}: insertion would split array formula {f.get('ref')}")
-                new, errs, _ = translate_ref_structural(ref, sheet, edit)
-                if errs:
-                    raise UnsupportedOperationError(f"{sheet}: deletion would remove array formula {f.get('ref')}")
-                f.set("ref", new.text())
+        if touched:
+            self.touch(self.sheets[sheet]["part"])
+
+    def _deleted_in_formula(self, text: str, home: str, row: int, *, rows: "_Deletions", where: str) -> str:
+        """``text`` after the deletions of ``rows``, each reference moved once: what translate_formula_structural
+        gives applied edit by edit."""
+        out, errors, spans = [], 0, []
+        for t in T.tokenize(text):
+            txt = t.text
+            if t.kind == T.OPERAND and t.sub == "ref":
+                ref = parse_ref(t.text)
+                if ref.is_3d:
+                    if _3d_touches(ref, rows.edits[0]):
+                        spans.append(f"3-D reference {t.text} spans edited sheet {rows.sheet}")
+                elif not (ref.is_external or ref.is_error) and sheet_key(ref.resolved_sheet(home)) == rows.key:
+                    new = rows.ref(ref)
+                    errors += new.is_error
+                    txt = new.text() if new != ref else txt
+            out.append(txt)
+        if spans:
+            raise UnsupportedOperationError(f"{where}: {'; '.join(spans)}")
+        if errors:
+            self.log.ref_errors_introduced += errors
+            self.log.notes.append(f"{where}: {errors} reference(s) became #REF!")
+        return "".join(out)
+
+    def _translate_sheet_formulas(self, sheet: str, edit: StructuralEdit) -> None:
+        root = self.sheet_root(sheet)
+        touched = False
+        for hl in root.iter(q("hyperlink")):          # internal link targets ("A10", "Data!A10", a name)
+            loc = hl.get("location")
+            if not loc:
+                continue
+            try:
+                res = translate_formula_structural(loc, sheet, edit)
+            except Exception:
+                res = None
+            if res is None or res.unsupported or res.ref_errors:
+                raise UnsupportedOperationError(f"{sheet}: hyperlink target {loc} cannot be remapped")
+            if res.text != loc:
+                hl.set("location", res.text)
                 touched = True
-        # conditional-format and validation formulas may point at the edited sheet
-        for el in list(root.iter(q("formula"), q("formula1"), q("formula2"))):
-            if el.text:
-                new = self._translate_formula_text(el.text, sheet, edit, f"{sheet} rule formula")
+        for el in root.iter(f"{{{_XM}}}f"):      # x14 rules, sparklines (extLst): refused if the edit reaches them
+            if (el.text or "") != self._translate_formula_text(el.text or "", sheet, edit, f"{sheet} extension rule"):
+                raise UnsupportedOperationError(f"{sheet}: extension-list rule {el.text} cannot be remapped")
+        # conditional formats and data validations: a rule's formula is written as at the first cell of its range
+        for rule in list(root.iter(q("conditionalFormatting"), q("dataValidation"))):
+            sqref = rule.get("sqref")
+            if not sqref:
+                raise UnsupportedOperationError(f"{sheet}: a conditional format or validation has no range")
+            if sheet == edit.sheet:
+                new = translate_sqref(sqref, sheet, edit)[0]
+                if not new:                      # the rule goes with its cells
+                    rule.getparent().remove(rule)
+                    touched = True
+                    continue
+                rule.set("sqref", new)
+            first, new_first = (parse_ref(x.split()[0]) for x in (sqref, rule.get("sqref")))
+            moved, errs, _ = translate_ref_structural(first, sheet, edit) if sheet == edit.sheet else (first, 0, 0)
+            base, new_base = first.bounds()[0], new_first.bounds()[0]
+            if (errs or moved.bounds() != new_first.bounds()) and any(
+                    el.text for el in rule.iter(q("formula"), q("formula1"), q("formula2"))):
+                # its first range went (or changed shape): the formula's anchor may move to another column
+                raise UnsupportedOperationError(f"{sheet}: the rule on {sqref} loses the cell its formula is "
+                                                "written for")
+            for el in rule.iter(q("formula"), q("formula1"), q("formula2")):
+                new = el.text and self._rebased(el.text, sheet, edit, base, new_base, f"{sheet} rule formula")
                 if new != el.text:
                     el.text = new
                     touched = True
+        dvs = root.find(q("dataValidations"))
+        if dvs is not None:
+            dvs.set("count", str(len(dvs)))
+            if not len(dvs):
+                root.remove(dvs)                 # an empty dataValidations is not valid
         if touched:
             self.touch(self.sheets[sheet]["part"])
 
@@ -508,27 +615,61 @@ class Patcher:
         if changed:
             self.touch(self.wb_part)
 
+    def _rebased(self, text: str, sheet: str, edit: StructuralEdit, base: int, new_base: int, where: str) -> str:
+        """``text`` is written as on row ``base`` (0: position-free) of ``sheet``, and goes on row ``new_base``
+        after the edit: the formula of the first row from ``base`` that survives is translated where it is, then
+        rebased. Anything not exact (a reference lost or crossing the edit) is refused."""
+        moved = base and sheet == edit.sheet
+        shift = (lambda r: _shift_index(r, edit.at, edit.count)) if moved else (lambda r: (r, False))
+        k0 = edit.at - edit.count if shift(base)[1] else base
+        res = translate_formula_structural(translate_formula_copy(text, k0 - base, 0), sheet, edit)
+        new = translate_formula_copy(res.text, new_base - shift(k0)[0], 0)
+        if res.unsupported or res.ref_errors or new.count("#REF!") > text.count("#REF!"):
+            raise UnsupportedOperationError(f"{where}: formula {text} cannot be remapped")
+        return new
+
     def _translate_tables(self, edit: StructuralEdit) -> None:
-        for part in self.sheet_rel_parts(edit.sheet, _REL_TABLE):
-            root = self.tree(part)
-            changed = False
-            for el in [root] + list(root.iter("{%s}autoFilter" % M)):
-                if el.get("ref"):
-                    ref = parse_ref(el.get("ref"))
-                    r1, _, r2, _ = ref.bounds()
-                    new, errs, _ = translate_ref_structural(ref, edit.sheet, edit)
-                    if errs:
-                        raise UnsupportedOperationError(f"table {root.get('name')}: deletion removes the whole table")
-                    # rows appended directly below a table become table rows (Excel auto-expansion)
-                    if edit.count > 0 and el is root and edit.at == r2 + 1 and \
-                            root.get("totalsRowCount") in (None, "0") and any(
-                            x.first <= r2 <= x.last + 1 and x.last == r2 for x in edit.extensions):
-                        new = parse_ref(f"{ref.start.text()}:{idx_to_col(ref.end.col)}{r2 + edit.count}")
-                    if new.text() != el.get("ref"):
-                        el.set("ref", new.text())
-                        changed = True
-            if changed:
-                self.touch(part)
+        for sheet in self.worksheet_names():
+            for part in self.sheet_rel_parts(sheet, _REL_TABLE):
+                root = self.tree(part)
+                hdr = root.get("headerRowCount") != "0"
+                d1 = parse_ref(root.get("ref")).bounds()[0] + hdr          # first data row
+                if sheet == edit.sheet:
+                    self._move_table(root, part, edit)
+                nd1 = parse_ref(root.get("ref")).bounds()[0] + hdr
+                for el in root.iter(q("calculatedColumnFormula"), q("totalsRowFormula")):
+                    # a calculated column's formula is written as on the first data row; a totals formula sits on
+                    # the totals row, which moves with the table (so nothing to rebase)
+                    calc = el.tag == q("calculatedColumnFormula")
+                    new = el.text and self._rebased(el.text, sheet, edit, d1 if calc else 0, nd1 if calc else 0,
+                                                    f"table {root.get('name')}")
+                    if new != el.text:
+                        el.text = new
+                        self.touch(part)
+
+    def _move_table(self, root, part: str, edit: StructuralEdit) -> None:
+        changed = False
+        for el in [root] + list(root.iter(q("autoFilter"), q("sortState"), q("sortCondition"))):
+            if el.get("ref"):
+                ref = parse_ref(el.get("ref"))
+                r1, _, r2, _ = ref.bounds()
+                new, errs, _ = translate_ref_structural(ref, edit.sheet, edit)
+                hdr, tot = root.get("headerRowCount") != "0", int(root.get("totalsRowCount") or 0)
+                lo, hi = edit.at, edit.at - edit.count - 1      # rows deleted (none when inserting)
+                if errs or (el is root and ((hdr and lo <= r1 <= hi) or (tot and lo <= r2 <= hi)
+                                            or lo <= r1 + hdr <= r2 - tot <= hi)):
+                    raise UnsupportedOperationError(f"table {root.get('name')}: deletion removes its header, "
+                                                    "totals or every data row")
+                # rows appended directly below a table become table rows (Excel auto-expansion)
+                if edit.count > 0 and el is root and edit.at == r2 + 1 and \
+                        root.get("totalsRowCount") in (None, "0") and any(
+                        x.first <= r2 <= x.last + 1 and x.last == r2 for x in edit.extensions):
+                    new = parse_ref(f"{ref.start.text()}:{idx_to_col(ref.end.col)}{r2 + edit.count}")
+                if new.text() != el.get("ref"):
+                    el.set("ref", new.text())
+                    changed = True
+        if changed:
+            self.touch(part)
 
     def _all_chart_parts(self) -> list[str]:
         return [p for p in self.pkg.order if p.startswith("xl/charts/chart") and p.endswith(".xml")]
@@ -538,7 +679,7 @@ class Patcher:
         for part in self._all_chart_parts():
             root = self.tree(part)
             changed = False
-            for f in root.iter(f"{{{cns}}}f"):
+            for f in root.iter(f"{{{cns}}}f", f"{{{_CX}}}f"):
                 if not f.text:
                     continue
                 new = self._translate_formula_text(f.text, None, edit, f"chart {part}")
@@ -555,23 +696,30 @@ class Patcher:
         for part in self.sheet_rel_parts(edit.sheet, _REL_DRAWING):
             root = self.tree(part)
             changed = False
-            for anchor in root:
-                name = etree.QName(anchor).localname
-                if name not in ("twoCellAnchor", "oneCellAnchor"):
-                    continue
+            # anchors anywhere, also inside mc:AlternateContent (e.g. chartEx frames)
+            for anchor in root.iter(f"{{{xdr}}}twoCellAnchor", f"{{{xdr}}}oneCellAnchor"):
                 if anchor.get("editAs") == "absolute":
                     continue
-                for pos, tag in (("from", "from"), ("to", "to")):
-                    el = anchor.find(f"{{{xdr}}}{tag}/{{{xdr}}}row")
+                gone, span = 0, []
+                for pos in ("from", "to"):
+                    el = anchor.find(f"{{{xdr}}}{pos}/{{{xdr}}}row")
                     if el is None:
                         continue
                     r = int(el.text) + 1
                     nr, deleted = _shift_index(r, edit.at, edit.count)
                     if deleted:
+                        gone += 1
+                        if gone == 2:
+                            raise UnsupportedOperationError(f"{edit.sheet}: deleting rows would remove a drawing "
+                                                            "object anchored wholly in them")
                         nr = edit.at if pos == "from" else max(edit.at - 1, 1)
+                    span.append(nr - r)
                     if nr != r:
                         el.text = str(nr - 1)
                         changed = True
+                if anchor.get("editAs") == "oneCell" and len(set(span)) > 1:
+                    raise UnsupportedOperationError(f"{edit.sheet}: the row edit would resize a drawing object "
+                                                    "that moves with its cells without sizing")
             if changed:
                 self.touch(part)
 
@@ -590,13 +738,13 @@ class Patcher:
                     changed = True
             if changed:
                 self.touch(part)
+        if self.sheet_rel_parts(edit.sheet, "/threadedComment"):
+            raise UnsupportedOperationError(f"{edit.sheet}: threaded comments cannot be remapped under row edits")
         for part in self.sheet_rel_parts(edit.sheet, _REL_VML):
-            data = self.pkg.read(part)
             try:
-                root = parse_xml(data, part=part)
+                root = self.tree(part)        # once parsed, the tree carries earlier edits' shifts
             except Exception as exc:
                 raise UnsupportedOperationError(f"{part}: legacy VML not well-formed; note anchors cannot be remapped") from exc
-            self.trees[part] = root
             changed = False
             for el in root.iter():
                 ln = etree.QName(el).localname if isinstance(el.tag, str) else ""
@@ -623,11 +771,13 @@ class Patcher:
                 self.touch(part)
 
     def _guard_pivots(self, edit: StructuralEdit) -> None:
+        if self.sheet_rel_parts(edit.sheet, "/pivotTable"):
+            raise UnsupportedOperationError(f"{edit.sheet}: a pivot table on the sheet cannot be moved")
         for p in self.pkg.order:
             if p.startswith("xl/pivotCache/pivotCacheDefinition") and p.endswith(".xml"):
                 root = self.tree(p)
                 for ws in root.iter(f"{{{M}}}worksheetSource"):
-                    if ws.get("sheet") == edit.sheet:
+                    if sheet_key(ws.get("sheet") or "") == sheet_key(edit.sheet):
                         ref = parse_ref(ws.get("ref") or "A1")
                         r1, _, r2, _ = ref.bounds() if ref else (1, 1, 1, 1)
                         if edit.at <= r2 + 1:
@@ -687,9 +837,11 @@ class Patcher:
         seeds = set(self.log.changed_cells) | set(self._formula_cells_changed) | (extra_dirty or set())
         if unrepeatable:
             seeds |= {k for k, info in graph.formulas.items() if UNREPEATABLE_FUNCS.intersection(info.functions)}
+        for sheet, top in self._moved_from.items():     # what a cell holds there changed even where no text did:
+            seeds |= set(graph.formula_cells_in(sheet, top, 1, MAX_ROW, MAX_COL))      # ROW() and the like
+            seeds |= {k for k, info in graph.formulas.items()                         # SUM(A:A), INDEX(A:A,5)
+                      if any(r2 >= top and sheet_key(s) == sheet_key(sheet) for s, _, _, r2, _ in info.refs)}
         dirty = {k for k in seeds if k in graph.formulas} | graph.downstream(seeds)
-        if self.log.rows_inserted or self.log.rows_deleted:
-            dirty |= set(self._formula_cells_changed)
         stats = {"evaluated": 0, "unverifiable": 0, "dirty": len(dirty), "kept_original_cache": 0,
                  "unverifiable_cells": [], "spill_cells_cleared": 0}
         self.uncomputed = self._recompute(src, graph, dirty, stats)
@@ -703,8 +855,15 @@ class Patcher:
     def _calc_state(self):
         src = PatchedSource(self)
         graph = DependencyGraph()
-        for (sheet, r, c), cel in src.formula_elements():
-            graph.add(analyse_formula((sheet, r, c), src.graph_text(cel), src.defined_name))
+        groups: dict = {}                    # shared-formula group -> its master's dependencies, how they move
+        for key, cel in src.formula_elements():
+            f, info = cel.find(q("f")), None
+            if f.get("t") == "shared" and not f.text:
+                g = (key[0], f.get("si"))
+                if g not in groups:
+                    groups[g] = _group_analysis(src, *g)
+                info = groups[g] and _moved(groups[g], key)
+            graph.add(info or analyse_formula(key, src.formula_text(key, cel, graph=True), src.defined_name))
         return src, graph
 
     def array_anchors(self, src=None) -> dict:
@@ -714,7 +873,7 @@ class Patcher:
         for key, cel in src.formula_elements():
             f = cel.find(q("f"))
             if f.get("t") == "array":
-                out[key] = (_ref_bounds(f.get("ref"), key[1], key[2]), cel.get("cm") is not None)
+                out[key] = (array_bounds(f.get("ref"), key[1], key[2]), cel.get("cm") is not None)
         return out
 
     def _recompute(self, src, graph, dirty: set, stats: dict) -> list:
@@ -752,7 +911,12 @@ class Patcher:
                 continue
             try:
                 val = ev.value(sheet, r, c)
-                _write_cache(cel, val)
+                try:
+                    if isinstance(val, str):
+                        _xml_safe(val)
+                except UnsupportedOperationError as exc:
+                    raise Unverifiable(str(exc)) from exc
+                _write_result(cel, val, cache=True)
                 stats["evaluated"] = stats.get("evaluated", 0) + 1
             except (Unverifiable, CircularReference) as exc:
                 v = cel.find(q("v"))
@@ -804,7 +968,7 @@ class Patcher:
             if cel is None or cel.find(q("f")) is None:
                 continue
             val = _external(val)
-            _write_cache(cel, val)
+            _write_result(cel, val, cache=True)
             self.touch(self.sheets[sheet]["part"])
             n += _storable(val)
         return n
@@ -819,7 +983,7 @@ class Patcher:
         changed or may have changed)."""
         src = PatchedSource(self)
         anchors = self.array_anchors(src)
-        n, changed, sheets = 0, set(), set()
+        n, changed = 0, set()
         for key, (kind, rows, cols, vals) in results.items():
             if key not in anchors or rows < 1 or cols < 1:
                 continue
@@ -840,7 +1004,7 @@ class Patcher:
                 continue
             root = self.sheet_root(sheet)
             anchor = src.element(sheet, r, c)
-            _write_cache(anchor, _external(vals[0][0]))
+            _write_result(anchor, _external(vals[0][0]), cache=True)
             f = anchor.find(q("f"))
             f.set("ref", cell_name(r, c) if rows == cols == 1 else
                   f"{cell_name(r, c)}:{cell_name(r + rows - 1, c + cols - 1)}")
@@ -864,11 +1028,8 @@ class Patcher:
                 if cel is not None and cel.find(q("f")) is None:
                     self._clear_result(cel)
             changed |= {(sheet, rr, cc) for rr, cc in (old | new) - {(r, c)}}
-            sheets.add(sheet)
             self.touch(self.sheets[sheet]["part"])
             n += 1
-        for sheet in sheets:
-            self._update_dimension(self.sheet_root(sheet))
         self._invalidate_rows()
         return n, changed
 
@@ -900,6 +1061,11 @@ class Patcher:
 
     # -- output -----------------------------------------------------------------------------------
     def save_bytes(self) -> bytes:
+        if self.log.parts_modified:
+            self._drop_calc_chain()          # it lists formula cells: one added or removed makes it invalid
+        for info in self.sheets.values():    # the stored used range must cover every cell (readers trust it)
+            if info["part"] in self.log.parts_modified and info["part"] in self.trees:
+                self._update_dimension(self.trees[info["part"]])
         buf = io.BytesIO()
         src = zipfile.ZipFile(io.BytesIO(self.pkg.raw))
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as out:
@@ -917,13 +1083,99 @@ class Patcher:
         return buf.getvalue()
 
 
+# Excel decodes text spelled like an escape (_x0041_ is "A"); openpyxl, which the verifier reads with, does not
+_ESCAPE = re.compile(r"_x[0-9A-Fa-f]{4}_")
+
+
+_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+
+
 def _xml_safe(s: str) -> str:
-    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]", "", s)
+    """Text as written. Refused when Excel would read it otherwise (an _xHHHH_ escape, a control character, a lone
+    surrogate) or cannot hold it (over 32,767 UTF-16 units)."""
+    try:
+        units = len(s.encode("utf-16-le")) // 2
+    except UnicodeEncodeError:
+        units = -1
+    if not 0 <= units <= 32767 or _ESCAPE.search(s) or _CONTROL.search(s):
+        raise UnsupportedOperationError(f"text {s[:40]!r} cannot be stored exactly (escape sequence, control "
+                                        "character, lone surrogate or over 32,767 characters)")
+    return s
+
+
+class _Deletions:
+    """Where rows go under row deletions given edit by edit, each below the one before (so all in original rows)."""
+
+    def __init__(self, edits: list[StructuralEdit]):
+        self.edits, self.sheet, self.key = edits, edits[0].sheet, sheet_key(edits[0].sheet)
+        self.cuts = sorted((e.at, e.at - e.count - 1) for e in edits)         # deleted (first, last), disjoint
+        self.firsts = [a for a, _ in self.cuts]
+        self.gone = list(accumulate(b - a + 1 for a, b in self.cuts))
+
+    def __call__(self, r: int | None) -> tuple[int | None, bool]:
+        i = -1 if r is None else bisect.bisect_right(self.firsts, r) - 1
+        if i >= 0 and r <= self.cuts[i][1]:
+            return None, True
+        return (r - self.gone[i] if i >= 0 else r), False
+
+    def _survivor(self, r: int, step: int) -> int:      # the nearest row at or after (step 1) / before r kept
+        while (i := bisect.bisect_right(self.firsts, r) - 1) >= 0 and r <= self.cuts[i][1]:
+            r = self.cuts[i][1] + 1 if step > 0 else self.cuts[i][0] - 1
+        return r
+
+    def ref(self, ref):
+        """translate_ref_structural through every deletion: a range keeps the rows of it that remain."""
+        s, e = ref.start, ref.end
+        if e is None:
+            if s.row is None:
+                return ref
+            nr, deleted = self(s.row)
+            return replace(ref, is_error=True) if deleted else replace(ref, start=replace(s, row=nr))
+        lo, hi = min(s.row or 1, e.row or MAX_ROW), max(s.row or 1, e.row or MAX_ROW)
+        if (lo, hi) == (1, MAX_ROW):
+            return ref
+        a, b = self._survivor(lo, 1), self._survivor(hi, -1)
+        if a > b:
+            return replace(ref, is_error=True)
+        nlo, nhi = self(a)[0], self(b)[0]
+        if s.row > e.row:
+            nlo, nhi = nhi, nlo
+        return replace(ref, start=replace(s, row=nlo), end=replace(e, row=nhi))
+
+
+def _in_collapsed_group(rows: dict, r: int) -> bool:
+    """Whether row r lies in a collapsed outline group: Excel marks the row bordering the group collapsed."""
+    for level in range(1, int(rows[r].get("outlineLevel", "0")) + 1):
+        for step in (-1, 1):
+            i = r
+            while i + step in rows and int(rows[i + step].get("outlineLevel", "0")) >= level:
+                i += step
+            edge = rows.get(i + step)
+            if edge is not None and edge.get("collapsed") in ("1", "true"):
+                return True
+    return False
+
+
+def _copied(master: tuple[str, int, int], r: int, c: int) -> str:
+    """A shared formula's text at (r, c), from its master's (text, row, col)."""
+    text, mr, mc = master
+    return text if (r, c) == (mr, mc) else translate_formula_copy(text, r - mr, c - mc)
+
+
+def _rich_text(si) -> str:
+    """Text of a shared/inline string: its runs only, without phonetic (rPh) readings."""
+    return "".join(t.text or "" for t in si.findall(q("t")) + si.findall(f"{q('r')}/{q('t')}"))
 
 
 def _num_text(v) -> str:
     if isinstance(v, bool):
         return "1" if v else "0"
+    try:
+        finite = abs(float(v)) <= 1.7976931348623157e308        # False for NaN and infinities
+    except (OverflowError, ValueError):
+        finite = False
+    if not finite:
+        raise UnsupportedOperationError(f"number {v!r} cannot be stored in a workbook")
     if isinstance(v, int):
         return str(v)
     if hasattr(v, "is_finite"):           # Decimal
@@ -932,19 +1184,6 @@ def _num_text(v) -> str:
     if f == int(f) and abs(f) < 1e15:
         return str(int(f))
     return repr(f)
-
-
-_ERROR_CODES = {"#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A", "#GETTING_DATA", "#SPILL!",
-                "#CONNECT!", "#BLOCKED!", "#UNKNOWN!", "#FIELD!", "#CALC!"}
-
-
-def _ref_bounds(ref: str | None, row: int, col: int) -> tuple[int, int, int, int]:
-    if not ref:
-        return row, col, row, col
-    a, _, b = ref.replace("$", "").partition(":")
-    r1, c1 = split_cell(a)
-    r2, c2 = split_cell(b) if b else (r1, c1)
-    return r1, c1, r2, c2
 
 
 def _col_style(root, col: int) -> str | None:
@@ -957,34 +1196,43 @@ def _col_style(root, col: int) -> str | None:
 
 def _external(val):
     """A value from an external engine: error codes arrive as '#N/A'-style text."""
-    if isinstance(val, str) and val.startswith("#") and val.upper() in _ERROR_CODES:
+    if isinstance(val, str) and val.startswith("#") and val.upper() in T.ERRORS:
         return ExcelError(val.upper())
     return val
 
 
-def _write_result(cel, val) -> None:
-    """A spilled result in a value cell (no formula): text inline, never interpreted as a formula."""
+def _write_result(cel, val, *, cache: bool = False) -> None:
+    """Store a value: a formula's cached result (``cache``), or a spilled result in a value cell, whose text is
+    inline and never interpreted as a formula. A value Excel cannot store is left out (Excel computes it)."""
+    if isinstance(val, str):                 # refused before anything is changed
+        _xml_safe(val)
+    elif _storable(val) and not isinstance(val, (bool, ExcelError)):
+        _num_text(val or 0)
     for child in list(cel):
         if etree.QName(child).localname in ("v", "is"):
             cel.remove(child)
-    if "t" in cel.attrib:
-        del cel.attrib["t"]
-    if val is None or not _storable(val):
+    cel.attrib.pop("t", None)
+    if not _storable(val) or (val is None and not cache):
         return
-    if isinstance(val, bool):
-        cel.set("t", "b")
-        etree.SubElement(cel, q("v")).text = "1" if val else "0"
-    elif isinstance(val, ExcelError):
-        cel.set("t", "e")
-        etree.SubElement(cel, q("v")).text = val.code
-    elif isinstance(val, str):
+    if isinstance(val, str) and not cache:
         cel.set("t", "inlineStr")
         t = etree.SubElement(etree.SubElement(cel, q("is")), q("t"))
         t.text = _xml_safe(val)
         if t.text != t.text.strip() or "\n" in t.text:
             t.set(XML_SPACE, "preserve")
+        return
+    v = etree.SubElement(cel, q("v"))
+    if isinstance(val, bool):
+        cel.set("t", "b")
+        v.text = "1" if val else "0"
+    elif isinstance(val, ExcelError):
+        cel.set("t", "e")
+        v.text = val.code
+    elif isinstance(val, str):
+        cel.set("t", "str")
+        v.text = _xml_safe(val)
     else:
-        etree.SubElement(cel, q("v")).text = _num_text(val)
+        v.text = _num_text(val or 0)
 
 
 # error values a cell can store as such; newer ones (#SPILL!, #CALC!, #FIELD!, ...) Excel stores as #VALUE! with
@@ -996,39 +1244,13 @@ def _storable(val) -> bool:
     return not (isinstance(val, ExcelError) and val.code.upper() not in _STORABLE_ERRORS)
 
 
-def _write_cache(cel, val) -> None:
-    if not _storable(val):               # no stored result: Excel computes it when the file is opened
-        for child in cel.findall(q("v")):
-            cel.remove(child)
-        if "t" in cel.attrib:
-            del cel.attrib["t"]
-        return
-    v = cel.find(q("v"))
-    if v is None:
-        v = etree.SubElement(cel, q("v"))
-    for a in ("t",):
-        if a in cel.attrib:
-            del cel.attrib[a]
-    if isinstance(val, bool):
-        cel.set("t", "b")
-        v.text = "1" if val else "0"
-    elif isinstance(val, ExcelError):
-        cel.set("t", "e")
-        v.text = val.code
-    elif isinstance(val, str):
-        cel.set("t", "str")
-        v.text = _xml_safe(val)
-    elif val is None:
-        v.text = "0"
-    else:
-        v.text = _num_text(val)
-
-
 class PatchedSource:
     """CellSource over the patcher's in-memory XML (writer-side reader, independent of openpyxl)."""
 
     def __init__(self, p: Patcher):
         self.p = p
+        self.masters: dict = {}              # (sheet, si) -> (text, row, col) of a shared formula's master
+        self._formulas: list = []            # ((sheet, row, col), <c>) of every formula cell
         self.pending: set = set()
         self._index: dict[str, dict[tuple[int, int], etree._Element]] = {}
         self._bounds: dict[str, tuple[int, int]] = {}
@@ -1057,6 +1279,11 @@ class PatchedSource:
                     r, c = split_cell(cel.get("r"))
                     idx[(r, c)] = cel
                     mr, mc = max(mr, r), max(mc, c)
+                    f = cel.find(q("f"))
+                    if f is not None:
+                        self._formulas.append(((sheet, r, c), cel))
+                        if f.text and f.get("t") == "shared":
+                            self.masters[(sheet, f.get("si"))] = (f.text, r, c)
             self._index[sheet] = idx
             self._bounds[sheet] = (mr, mc)
 
@@ -1064,25 +1291,22 @@ class PatchedSource:
         return self._index.get(sheet, {}).get((r, c))
 
     def formula_elements(self):
-        for sheet, idx in self._index.items():
-            for (r, c), cel in idx.items():
-                if cel.find(q("f")) is not None:
-                    yield (sheet, r, c), cel
+        return iter(self._formulas)
 
-    @staticmethod
-    def formula_text(cel) -> str:
+    def formula_text(self, key, cel, graph: bool = False) -> str:
+        """A formula's text (a shared formula's other cells: its master's, copied to where they are). Array formulas
+        are evaluated by Excel; for dependency analysis (``graph``) they read their real precedents."""
         f = cel.find(q("f"))
-        if f.get("t") in ("array", "dataTable") or f.get("cm"):
+        if f.get("t") == "dataTable" or (not graph and (f.get("t") == "array" or f.get("cm"))):
             return "__IRONXL_ARRAY__()"
-        return f.text or ""
-
-    @staticmethod
-    def graph_text(cel) -> str:
-        """Formula text for dependency analysis: array formulas read their real precedents."""
-        f = cel.find(q("f"))
-        if f.get("t") == "dataTable":
-            return "__IRONXL_ARRAY__()"
-        return f.text or ""
+        if f.text or f.get("t") != "shared":
+            return f.text or ""
+        if (key[0], f.get("si")) not in self.masters:
+            raise UnsupportedOperationError(f"{key[0]}: shared formula group {f.get('si')} has no master")
+        try:
+            return _copied(self.masters[(key[0], f.get("si"))], key[1], key[2])
+        except T.TokenizeError:
+            return self.masters[(key[0], f.get("si"))][0]   # unparseable either way: analysis reports it
 
     def cell(self, sheet, r, c) -> Cell:
         if (sheet, r, c) in self.pending:
@@ -1091,22 +1315,24 @@ class PatchedSource:
         if cel is None:
             return Cell(None, None)
         if cel.find(q("f")) is not None:
-            return Cell(None, self.formula_text(cel))
+            return Cell(None, self.formula_text((sheet, r, c), cel))
         t = cel.get("t")
         if t == "inlineStr":
             is_ = cel.find(q("is"))
-            return Cell("".join(x.text or "" for x in is_.iter(q("t"))) if is_ is not None else "", None)
+            return _text_cell(_rich_text(is_) if is_ is not None else "")
         v = cel.find(q("v"))
         if v is None or v.text is None:
             return Cell(None, None)
         if t == "s":
-            return Cell(self.p.sst[int(v.text)], None)
+            return _text_cell(self.p.sst[int(v.text)])
         if t == "b":
             return Cell(v.text in ("1", "true"), None)
         if t == "e":
             return Cell(ExcelError(v.text), None)
         if t == "str":
-            return Cell(v.text, None)
+            return _text_cell(v.text)
+        if t == "d":
+            raise Unverifiable(f"{sheet}!{cell_name(r, c)} holds an ISO date (t=\"d\"), which is not evaluated")
         return Cell(float(v.text), None)
 
     def sheet_names(self):
@@ -1123,3 +1349,39 @@ class PatchedSource:
 
     def used_bounds(self, sheet):
         return self._bounds.get(sheet, (0, 0))
+
+
+def _group_analysis(src: PatchedSource, sheet: str, si: str):
+    """Dependencies of a shared formula group from its master's: each reference coordinate moves with the cell or
+    stays (seen by comparing the master with its copy one row and column on). None when that does not hold."""
+    if (sheet, si) not in src.masters:
+        return None
+    text, mr, mc = src.masters[(sheet, si)]
+    a = analyse_formula((sheet, mr, mc), text, src.defined_name)
+    try:
+        b = analyse_formula((sheet, mr, mc), translate_formula_copy(text, 1, 1), src.defined_name)
+    except T.TokenizeError:
+        return None
+    if a.parse_error or len(a.refs) != len(b.refs) or a.ref_errors != b.ref_errors:
+        return None
+    moves = [tuple(y - x for x, y in zip(ra[1:], rb[1:])) for ra, rb in zip(a.refs, b.refs)]
+    if any(d[0] != d[2] or d[1] != d[3] or not set(d) <= {0, 1} for d in moves):
+        return None
+    return a, moves, mr, mc
+
+
+def _moved(group, key):
+    """The analysis of a shared formula's cell at ``key`` (None if a reference would leave the sheet)."""
+    a, moves, mr, mc = group
+    dr, dc = key[1] - mr, key[2] - mc
+    refs = [(s, r1 + dr * d[0], c1 + dc * d[1], r2 + dr * d[0], c2 + dc * d[1])
+            for (s, r1, c1, r2, c2), d in zip(a.refs, moves)]
+    if any(not (1 <= x[1] <= x[3] <= MAX_ROW and 1 <= x[2] <= x[4] <= MAX_COL) for x in refs):
+        return None
+    return replace(a, key=key, refs=refs)
+
+
+def _text_cell(s: str) -> Cell:
+    if _ESCAPE.search(s):         # Excel reads it decoded (_x0041_ is "A"): its length, comparisons... differ
+        raise Unverifiable(f"text {s[:40]!r} contains an _xHHHH_ escape Excel decodes")
+    return Cell(s, None)

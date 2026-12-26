@@ -3,9 +3,8 @@ from __future__ import annotations
 
 import json
 import os
-import threading
 import time
-from dataclasses import dataclass, asdict, replace
+from dataclasses import dataclass, replace
 
 from .errors import CancelledError
 
@@ -21,9 +20,6 @@ class Limits:
     max_data_records: int = 2_000_000
     max_seconds: float = 600.0
 
-    def to_dict(self) -> dict:
-        return asdict(self)
-
 
 def default_limits() -> Limits:
     raw = os.environ.get("IRONXL_LIMITS_JSON")
@@ -34,21 +30,11 @@ def default_limits() -> Limits:
 
 
 class CancelToken:
-    """Cooperative cancellation + deadline. Long loops call ``check()``."""
+    """Deadline for long loops, which call ``check()``."""
 
     def __init__(self, deadline_seconds: float | None = None):
-        self._event = threading.Event()
         self._deadline = time.monotonic() + deadline_seconds if deadline_seconds else None
 
-    def cancel(self) -> None:
-        self._event.set()
-
-    @property
-    def cancelled(self) -> bool:
-        return self._event.is_set()
-
     def check(self) -> None:
-        if self._event.is_set():
-            raise CancelledError("operation cancelled")
         if self._deadline is not None and time.monotonic() > self._deadline:
             raise CancelledError("operation exceeded its time limit")

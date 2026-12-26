@@ -19,22 +19,10 @@ BLUEPRINT_SCHEMA = "ironxl.blueprint/1"
 PLAN_SCHEMA = "ironxl.plan/1"
 REPORT_SCHEMA = "ironxl.report/1"
 
-# --- cell roles (PRD FR-02) ------------------------------------------------------------------
-ROLES = (
-    "input", "historical", "constant", "assumption",
-    "formula", "summary", "control", "external_ref",
-    "header", "section_title", "period_axis", "row_key", "spacer", "template_blank",
-    "missing", "protected", "ambiguous", "label",
-)
-
 CAP_EDITABLE = "editable"
 CAP_PRESERVE = "preserve-only"
 CAP_UNSUPPORTED = "unsupported"
 CAP_BACKEND = "requires-backend"
-
-
-def canonical_json(obj: Any) -> str:
-    return json.dumps(to_jsonable(obj), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
 def pretty_json(obj: Any) -> str:
@@ -270,10 +258,6 @@ def from_dict(cls, data):
     return cls(**kwargs)
 
 
-def _coerce(tp, value):
-    return None if value is None else _compile(tp)(value)
-
-
 # --- blueprint ---------------------------------------------------------------------------------
 @dataclass
 class Evidence:
@@ -429,6 +413,7 @@ class PeriodInfo:
     prior: Optional[str] = None
     cells: list[str] = field(default_factory=list)      # label cells carrying period tokens
     confidence: float = 0.0
+    years: list[str] = field(default_factory=list)      # consecutive label years up to the reference: all relabelled
 
 
 @dataclass
@@ -536,6 +521,8 @@ class Binding:
     key_columns: dict[str, str] = field(default_factory=dict)     # identity field id -> source column
     identity: list[str] = field(default_factory=list)             # identity field ids, in order
     period: Optional[str] = None                                  # data period this binding feeds
+    period_columns: list[str] = field(default_factory=list)       # columns naming each record's year
+    label_columns: dict[str, str] = field(default_factory=dict)   # label (name) field id -> source column
 
 
 @dataclass

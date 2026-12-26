@@ -61,11 +61,14 @@ def test_blueprint_is_deterministic(reference, tmp_path):
 def test_examples_distinguish_inputs_from_constants(tmp_path):
     from openpyxl import Workbook
     def book(path, v):
-        wb = Workbook(); ws = wb.active; ws.title = "Calc"
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Calc"
         ws["A1"], ws["B1"] = "Tax rate", 0.21
         ws["A3"], ws["B3"] = "Units", v
         ws["A5"], ws["B5"] = "Result", "=B1*B3"
-        wb.save(path); return path
+        wb.save(path)
+        return path
     a, b = book(tmp_path / "a.xlsx", 100), book(tmp_path / "b.xlsx", 140)
     bp = ironxl.learn(a, examples=[str(b)]).blueprint
     roles = {c.ref: c.role for c in bp.cells if c.sheet == "Calc"}

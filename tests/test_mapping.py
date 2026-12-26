@@ -1,6 +1,5 @@
 """Missing/new data gate: explicit zero, explicit null, missing, extra, duplicate, rename."""
 import generator as G
-import openpyxl
 
 import ironxl
 
@@ -84,6 +83,6 @@ def test_reordered_and_renamed_columns_bind_by_evidence(amended, tmp_path):
 def test_json_and_records_sources(amended, tmp_path):
     recs = [{"account": r[1], "type": r[2], "balance": r[0]} for r in BASE]
     mon = [{"month": f"2026-{i:02d}", "revenue": 1, "expenses": 1} for i in range(1, 13)]
-    p = ironxl.plan(amended, [{"name": "tb", "records": recs}, {"name": "mon", "records": mon}])
-    assert p.status in ("ready", "review")
+    p = ironxl.plan(amended, [{"name": "tb", "records": recs}, {"name": "mon", "records": mon}], period="2026")
+    assert p.status == "ready", [e.message for e in p.exceptions if e.severity != "info"]
     assert sum(1 for e in p.ledger if e.status == "mapped") == 20

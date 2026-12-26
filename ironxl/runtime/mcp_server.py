@@ -60,17 +60,19 @@ def _ws() -> Path:
 
 
 def _p(path: str) -> str:
-    root = _ws()
-    full = (root / path).resolve()
-    if root != full and root not in full.parents:
-        raise E.InvalidInputError(f"path {path!r} escapes the workspace")
-    return str(full)
+    return str(api._contained(path, _ws(), "path"))
+
+
+def _new(path: str) -> str:
+    out = _p(path)
+    api.new_file(out)
+    return out
 
 
 def call_tool(name: str, args: dict) -> dict:
     if name == "ironxl_learn":
         b = api.learn(_p(args["reference"]), examples=[_p(x) for x in args.get("examples", [])],
-                      policy=args.get("policy", "strict"), out=_p(args["out"]))
+                      policy=args.get("policy", "strict"), out=_new(args["out"]))
         return api.inspect(b)
     if name == "ironxl_inspect":
         if args.get("cell"):
@@ -80,7 +82,7 @@ def call_tool(name: str, args: dict) -> dict:
         hist = {str(y): [_p(f) for f in (fs if isinstance(fs, list) else [fs])]
                 for y, fs in (args.get("history") or {}).items()}
         p = api.plan(_p(args["blueprint"]), [_p(d) for d in args["data"]], period=args.get("period"),
-                     out=_p(args["out"]), history=hist or None)
+                     out=_new(args["out"]), history=hist or None)
         return {"plan_id": p.plan_id, "status": p.status, "operations": len(p.operations),
                 "exceptions": to_jsonable(p.exceptions), "plan": args["out"]}
     if name == "ironxl_recreate":
@@ -96,12 +98,16 @@ def call_tool(name: str, args: dict) -> dict:
     if name == "ironxl_diff":
         return api.diff(_p(args["a"]), _p(args["b"]))
     if name == "ironxl_amend":
+        if not isinstance(args["rules"], dict):          # a string would be read as a path, unconfined
+            raise E.InvalidInputError("rules must be a JSON object")
         b = api.amend(_p(args["blueprint"]), args["rules"])
         return {"blueprint_id": b.blueprint.blueprint_id, "version": b.blueprint.version}
     raise E.InvalidInputError(f"unknown tool {name}")
 
 
-def handle(msg: dict) -> dict | None:
+def handle(msg) -> dict | None:
+    if not isinstance(msg, dict):
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}}
     mid = msg.get("id")
     method = msg.get("method")
     if method == "initialize":
@@ -122,8 +128,9 @@ def handle(msg: dict) -> dict | None:
         except E.IronXLError as exc:
             return _ok(mid, {"content": [{"type": "text", "text": json.dumps(exc.to_dict(), default=str)}],
                              "isError": True})
-        except (OSError, KeyError, ValueError) as exc:
-            return _ok(mid, {"content": [{"type": "text", "text": f"error: {exc}"}], "isError": True})
+        except Exception as exc:          # bad arguments never end the server
+            return _ok(mid, {"content": [{"type": "text", "text": f"error: {type(exc).__name__}: {exc}"}],
+                             "isError": True})
     if mid is None:
         return None
     return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"method not found: {method}"}}

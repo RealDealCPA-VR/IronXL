@@ -143,7 +143,7 @@ class _FakeExcel:
     def __init__(self, values: dict):
         self.values, self.requests = values, []
 
-    def compute(self, path, cells, timeout=None):        # the writer's requests
+    def compute(self, path, cells, timeout=None, arrays=None):        # the writer's requests
         self.requests.append({s: sorted(map(tuple, ks)) for s, ks in cells.items()})
         return self._answer(cells)
 

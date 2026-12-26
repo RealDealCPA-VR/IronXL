@@ -131,9 +131,6 @@ def _validate_op(op) -> list[str]:
         out.append(f"set_value.type {op.get('type')!r} not in {sorted(VALUE_TYPES)}")
     if kind == "set_value" and op.get("type") == "blank" and op.get("value") is not None:
         out.append("set_value: blank with a value")
-    if kind == "set_value" and op.get("type") == "text" and isinstance(op.get("value"), str) \
-            and op["value"].startswith("="):
-        pass  # text values are always written as inline strings; never as formulas
     return out
 
 

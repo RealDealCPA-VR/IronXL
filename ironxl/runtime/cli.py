@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from pathlib import Path
 
 from .. import errors as E
 from ..inventory.capability import matrix_markdown
@@ -152,6 +151,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _run(a) -> int:
+    if getattr(a, "out", None) and a.cmd != "recreate":     # never replace a file the caller names (recreate and
+        api.new_file(a.out)                                  # every report: checked where the path is resolved)
     if a.cmd == "learn":
         b = api.learn(a.reference, examples=a.examples, policy=a.policy, rules=a.rules, out=a.out)
         _print(api.inspect(b), a.json, _learn_human(b) + f"\n  -> {a.out}")

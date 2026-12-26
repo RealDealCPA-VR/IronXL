@@ -1,12 +1,10 @@
 """Execute an approved plan against a fresh copy of the reference package (copy-on-write)."""
 from __future__ import annotations
 
-import json
+import itertools
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-
-from lxml import etree
 
 from ..adapters.package import sha256_bytes, sha256_file
 from ..errors import (IronXLError, OutputExistsError, PreconditionError, UnsupportedOperationError,
@@ -30,10 +28,6 @@ class RecreateResult:
     plan_id: str
     partial: bool
     patch: dict = field(default_factory=dict)
-
-    def to_dict(self) -> dict:
-        return {"run_id": self.run_id, "output_path": self.output_path, "output_sha256": self.output_sha256,
-                "plan_id": self.plan_id, "partial": self.partial, "patch": self.patch}
 
 
 def check_preconditions(plan: Plan, bundle: Bundle, bundle_path: str | None) -> None:
@@ -71,13 +65,27 @@ def execute(plan: Plan, bundle: Bundle, output: str | Path, *, bundle_path: str 
                                                           if e.severity == "review"][:20]})
     check_preconditions(plan, bundle, bundle_path)
     p = Patcher(bundle.reference, name=bundle.reference_name)
-    for op in plan.operations:
+    apply_operations(p, plan.operations)
+    p.refresh_caches(unrepeatable=excel)
+    if excel and p.uncomputed:
+        p.log.calc["excel_fill"] = _fill_from_excel(p)
+    data = p.save_bytes()
+    atomic_write(out, data)
+    return RecreateResult("run-" + uuid.uuid4().hex[:12], str(out), sha256_bytes(data), plan.plan_id,
+                          plan.status != "ready", p.log.to_dict())
+
+
+def apply_operations(p: Patcher, operations: list[dict]) -> None:
+    for i, op in enumerate(operations):
         kind = op["op"]
         if kind == "insert_rows":
             exts = [Extension(**e) for e in op.get("extensions", [])]
             p.insert_rows(op["sheet"], op["at"], op["count"], op.get("exemplar_row"), exts)
-        elif kind == "delete_rows":
-            p.delete_rows(op["sheet"], op["at"], op["count"])
+        elif kind == "delete_rows":         # a run of deletions on one sheet is handed over whole, at its first
+            if i and operations[i - 1]["op"] == "delete_rows" and operations[i - 1]["sheet"] == op["sheet"]:
+                continue
+            run = itertools.takewhile(lambda o: o["op"] == "delete_rows" and o["sheet"] == op["sheet"], operations[i:])
+            p.delete_row_runs(op["sheet"], [(o["at"], o["count"]) for o in run])
         elif kind == "set_value":
             value = op["value"]
             if op["type"] == "number" and value is not None:
@@ -96,13 +104,22 @@ def execute(plan: Plan, bundle: Bundle, output: str | Path, *, bundle_path: str 
             p.set_formula(op["sheet"], op["row"], op["col"], text, style_from=(op["from_row"], op["col"]))
         else:
             raise UnsupportedOperationError(f"unknown plan operation {kind!r}")
-    p.refresh_caches(unrepeatable=excel)
-    if excel and p.uncomputed:
-        p.log.calc["excel_fill"] = _fill_from_excel(p)
-    data = p.save_bytes()
-    atomic_write(out, data)
-    return RecreateResult("run-" + uuid.uuid4().hex[:12], str(out), sha256_bytes(data), plan.plan_id,
-                          plan.status != "ready", p.log.to_dict())
+
+
+def preflight(reference: bytes, operations: list[dict]) -> list[str]:
+    """The writer refusal recreate would raise for ``operations`` on ``reference`` (the package bytes), found by
+    running the same edits and the dependency analysis of refresh_caches (its only refusals) in memory without
+    writing anything; [] when none. Only the first refusal is reported: later steps would run on a half-edited
+    package."""
+    try:
+        p = Patcher(reference)
+        apply_operations(p, operations)
+        p._calc_state()
+    except UnsupportedOperationError as e:
+        return [e.message]
+    except Exception as e:                  # a malformed plan: recreate would crash, so the plan is not ready
+        return [f"the writer failed: {type(e).__name__}: {e}"]
+    return []
 
 
 _FILL_ROUNDS = 3
@@ -139,7 +156,7 @@ def _fill_from_excel(p: Patcher) -> dict:
                 cells.setdefault(s, []).append([r, c])
                 if (s, r, c) in anchors:
                     arrays.setdefault(s, []).append([r, c])
-            res = B.excel_compute(draft, cells, arrays=arrays) if arrays else B.excel_compute(draft, cells)
+            res = B.excel_compute(draft, cells, arrays=arrays)
         report["requested"] += len(keys)
         if res.failed:
             report["failed"] = res.failed
@@ -169,11 +186,9 @@ def _formula_at(p: Patcher, sheet: str, row: int, col: int) -> str | None:
     if c is None:
         return None
     f = c.find(q("f"))
+    if f is not None and f.get("t") == "shared" and not f.text:
+        p.deshare_all(sheet)                 # a shared formula's other cells take their text from its master
     return f.text if f is not None and f.text else None
 
 
-def write_sidecar(path: str | Path, payload: dict) -> None:
-    atomic_write(Path(path), json.dumps(payload, indent=2, sort_keys=True, default=str).encode())
-
-
-__all__ = ["execute", "RecreateResult", "ReviewRequiredError", "etree"]
+__all__ = ["execute", "RecreateResult", "ReviewRequiredError"]

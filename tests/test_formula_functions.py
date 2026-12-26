@@ -3,6 +3,7 @@ against the independent ``formulas`` engine."""
 from __future__ import annotations
 
 import math
+import os
 
 import openpyxl
 import pytest
@@ -70,7 +71,7 @@ GT = {
     "B1": 1, "B2": 2, "B3": 3, "B4": 4, "C1": "x", "C2": "y", "C3": "x", "C4": "z",
     "D1": "=COUNTIFS(C1:C4,\"x\",B1:B4,\">1\")",
     "D2": "=AVERAGEIFS(B1:B4,C1:C4,\"x\")",
-    "D3": "=MAXIFS(B1:B4,C1:C4,\"<>z\")",
+    "D3": "=_xlfn.MAXIFS(B1:B4,C1:C4,\"<>z\")",
     "D4": "=_xlfn.XLOOKUP(\"z\",C1:C4,B1:B4)",
     "D5": "=_xlfn.XLOOKUP(\"q\",C1:C4,B1:B4,\"none\")",
     "D6": "=_xlfn.XMATCH(\"x\",C1:C4,0,-1)",
@@ -91,7 +92,7 @@ GT = {
     "D21": "=PRODUCT(B1:B4)",
     "D22": "=ISNUMBER(B1)+ISTEXT(C1)*10",
     "D23": "=POWER(2,10)+SQRT(16)",
-    "D24": "=MINIFS(B1:B4,C1:C4,\"x\")",
+    "D24": "=_xlfn.MINIFS(B1:B4,C1:C4,\"x\")",
 }
 EXPECTED = {
     "D1": 1.0, "D2": 2.0, "D3": 3.0, "D4": 4.0, "D5": "none", "D6": 3.0, "D7": "small", "D8": 2.0,
@@ -135,14 +136,66 @@ def test_differential_against_independent_engine(tmp_path):
 
 
 @pytest.mark.parametrize("formula", [
-    "=VLOOKUP(1,B1:C4,2)",                     # approximate match
+    "=VLOOKUP(\"x\",C1:C4,1)",                 # approximate match over an unsorted column
     "=_xlfn.XLOOKUP(\"x*\",C1:C4,B1:B4)",      # wildcard in exact lookup
     "=_xlfn.XLOOKUP(\"x\",C1:C4,B1:B4,,2)",    # wildcard match mode
     "=YEAR(10)",                               # 1900 leap-year bug zone
     "=IRR(B1:B4)",                             # iterative
     "=OFFSET(B1,1,0)",                         # volatile
+    "=MAXIFS(B1:B4,C1:C4,\"x\")",              # Excel stores it as _xlfn.MAXIFS: bare, Excel shows #NAME?
+    "=IFNA(1,2)",
 ])
 def test_unsupported_modes_refused(tmp_path, formula):
     p = _book(tmp_path, {**GT, "F1": formula})
     with pytest.raises(Unverifiable):
         Evaluator(_model(p)).value("S", 1, 6)
+
+
+CORE = {
+    "B1": 1, "B2": 2, "B3": 3, "B4": 4, "C1": "x", "C2": "y", "C3": "x", "C4": "z",
+    "D1": "=SUM(B1:C4,10)", "D2": "=AVERAGE(B1:C4)", "D3": "=MIN(B1:B4)", "D4": "=MAX(B1:B4,-1)",
+    "D5": "=COUNT(B1:C4)", "D6": "=COUNTA(B1:C4)", "D7": "=ABS(-3.5)", "D8": "=ROUND(-2.5,0)",
+    "D9": "=ROUNDUP(3.21,1)", "D10": "=ROUNDDOWN(-3.29,1)", "D11": "=INT(-3.5)", "D12": "=MOD(-3,2)",
+    "D13": "=MOD(3,-2)", "D14": "=AND(TRUE,B1>0)", "D15": "=OR(FALSE,B2>5)", "D16": "=NOT(B1>2)",
+    "D17": "=SUMIF(C1:C4,\"x\",B1:B4)", "D18": "=SUMIFS(B1:B4,C1:C4,\"x\",B1:B4,\">1\")",
+    "D19": "=COUNTIF(C1:C4,\"<>x\")", "D20": "=COUNTIF(B1:B4,\">=2\")", "D21": "=SUMPRODUCT(B1:B4,B1:B4)",
+    "D22": "=CONCATENATE(\"a\",B1,\"b\")", "D23": "=LEN(\"abc \")", "D24": "=UPPER(\"aB\")&LOWER(\"Cd\")",
+    "D25": "=TRIM(\"  a   b \")", "D26": "=LEFT(\"IronXL\",4)&RIGHT(\"IronXL\",2)&LEFT(\"abc\")",
+    "D27": "=INDEX(B1:B4,3)", "D28": "=INDEX(B1:C4,2,2)", "D29": "=MATCH(\"z\",C1:C4,0)",
+    "D30": "=VLOOKUP(3,B1:C4,2,FALSE)", "D31": "=MONTH(DATE(2026,14,1))", "D32": "=DAY(DATE(2026,3,0))",
+    "D33": "=EXACT(\"a\",\"A\")", "D34": "=SIGN(-2)+LN(1)+EXP(0)+LOG10(1000)", "D35": "=ISBLANK(E1)",
+    "D36": "=ISERROR(1/0)", "D37": "=ISNA(MATCH(\"q\",C1:C4,0))", "D38": "=ISLOGICAL(TRUE)",
+    "D39": "=IF(B1>1,\"a\",\"b\")&IFERROR(1/0,\"e\")", "D40": "=SUBTOTAL(9,B1:B4)",
+}
+CORE_EXPECTED = {
+    "D1": 20.0, "D2": 2.5, "D3": 1.0, "D4": 4.0, "D5": 4.0, "D6": 8.0, "D7": 3.5, "D8": -3.0, "D9": 3.3,
+    "D10": -3.2, "D11": -4.0, "D12": 1.0, "D13": -1.0, "D14": True, "D15": False, "D16": True, "D17": 4.0,
+    "D18": 3.0, "D19": 2.0, "D20": 3.0, "D21": 30.0, "D22": "a1b", "D23": 4.0, "D24": "ABcd", "D25": "a b",
+    "D26": "IronXLa", "D27": 3.0, "D28": "y", "D29": 4.0, "D30": "x", "D31": 2.0, "D32": 28.0, "D33": False,
+    "D34": 3.0, "D35": True, "D36": True, "D37": True, "D38": True, "D39": "be", "D40": 10.0,
+}
+
+
+def test_core_functions_ground_truth(tmp_path):
+    ev = Evaluator(_model(_book(tmp_path, CORE)))
+    for ref, want in CORE_EXPECTED.items():
+        got = ev.value("S", int(ref[1:]), 4)
+        if isinstance(want, float):
+            assert isinstance(got, float) and math.isclose(got, want, abs_tol=1e-12), (ref, got, want)
+        else:
+            assert got is want if isinstance(want, bool) else got == want, (ref, got, want)
+
+
+@pytest.mark.skipif(os.environ.get("IRONXL_EXCEL") != "1" or not B.excel_path(),
+                    reason="needs desktop Microsoft Excel and IRONXL_EXCEL=1")
+@pytest.mark.parametrize("cells,expected", [(GT, EXPECTED), (CORE, CORE_EXPECTED)], ids=["extended", "core"])
+def test_ground_truth_is_what_excel_computes(tmp_path, cells, expected):
+    p = _book(tmp_path, cells)
+    res = B.excel_compute(p, {"S": [[int(ref[1:]), 4] for ref in expected]})
+    assert not res.failed, res.failed
+    for ref, want in expected.items():
+        got = res.values[("S", int(ref[1:]), 4)]
+        if isinstance(want, float):
+            assert math.isclose(got, want, rel_tol=1e-6, abs_tol=1e-4), (ref, got, want)
+        else:
+            assert got == want, (ref, got, want)

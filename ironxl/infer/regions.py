@@ -21,8 +21,30 @@ from ..formulas import tokenizer as T
 from ..formulas.references import cell_name, idx_to_col, parse_ref, to_r1c1
 from ..inventory.cells import CellInfo, SheetData, WorkbookModel
 from ..ir.schema import Evidence, FieldSpec, Region, RegionRow, SummaryCell
+from ..mapping.normalize import SHORT_YEAR, norm_text
 
 YEAR_RE = re.compile(r"(?<!\d)(19\d{2}|20\d{2})(?!\d)")
+# a year with what follows it: a split year ('2025-26', 'FY2025/26', '2025_26', '2025 – 2026') is one label, named by
+# its END year (FY2026) as a Jul-Jun fiscal year is everywhere else
+SPLIT_YEAR = re.compile(r"(?<!\d)((?:19|20)\d\d)(?!\d)(?:(\s*[-/_–—]\s*)((?:19|20)?\d\d)(?![-/_–—]?\d))?")
+
+
+def split_end(m) -> str | None:
+    """The end year of a ``SPLIT_YEAR`` match that is a split year ('2025-26' -> '2026'), else None."""
+    return str(int(m[1]) + 1) if m[3] and int(m[3]) % 100 == (int(m[1]) + 1) % 100 else None
+
+
+def years_in(text) -> list[str]:
+    t, ys = str(text or ""), []
+    for m in SPLIT_YEAR.finditer(t):
+        ys += [split_end(m)] if split_end(m) else [m[1]] + YEAR_RE.findall(m[0][4:])
+    return ys + ["20" + m.group(2) for m in SHORT_YEAR.finditer(t)]
+
+
+def name_years(name) -> list[str]:
+    """The years a source (file, sheet, table) is named for; date stamps ('2027-01-05', '20270105') are not."""
+    return years_in(re.sub(r"(?<!\d)(?:19|20)\d\d([-_.]?)(?:0[1-9]|1[0-2])\1(?:[0-2]\d|3[01])(?!\d)", " ",
+                           str(name).split("@FY")[0]))
 
 
 def r1c1_pattern(formula: str, row: int, col: int) -> str:
@@ -115,8 +137,8 @@ def detect_regions(model: WorkbookModel) -> list[Region]:
     for sd in model.sheets:
         if sd.is_chartsheet or not sd.cells:
             continue
-        regions.extend(_detect_sheet(model, sd))
-    _inherit_headers(model, regions)
+        regions.extend(_detect_sheet(sd))
+    _inherit_headers(regions)
     _link_mirrors(model, regions)
     _attach_summaries(model, regions)
     return regions
@@ -159,7 +181,7 @@ def column_blocks(sd: SheetData) -> list[tuple[list[int], int, int]]:
     return out
 
 
-def _detect_sheet(model: WorkbookModel, sd: SheetData) -> list[Region]:
+def _detect_sheet(sd: SheetData) -> list[Region]:
     full = _content_cols_by_row(sd)
     out = []
     for island, lo, hi in column_blocks(sd):
@@ -168,11 +190,11 @@ def _detect_sheet(model: WorkbookModel, sd: SheetData) -> list[Region]:
             sel = [c for c in cs if lo <= c <= hi]
             if sel:
                 cols_by_row[r] = sel
-        out.extend(_detect_block(model, sd, island, cols_by_row))
+        out.extend(_detect_block(sd, island, cols_by_row))
     return out
 
 
-def _detect_block(model: WorkbookModel, sd: SheetData, island: list[int], cols_by_row) -> list[Region]:
+def _detect_block(sd: SheetData, island: list[int], cols_by_row) -> list[Region]:
     rows = [r for r in island if r in cols_by_row]
     line_rows = []   # (row, key_col, label, signature)
     for r in rows:
@@ -224,7 +246,7 @@ def _detect_block(model: WorkbookModel, sd: SheetData, island: list[int], cols_b
             # formula-only runs (e.g. a block of ratios) are "computed" regions only when repeating
             if len(run) < 3:
                 continue
-        out.append(_build_region(model, sd, run, sig, cols_by_row))
+        out.append(_build_region(sd, run, sig, cols_by_row))
     return out
 
 
@@ -235,17 +257,6 @@ def _is_summary_sig(sig: dict[int, str | None]) -> bool:
 
 def _dominant_from(counters: dict[int, Counter]) -> dict[int, str | None]:
     return {c: (cnt.most_common(1)[0][0] if cnt else None) for c, cnt in sorted(counters.items())}
-
-
-def _dominant(run) -> dict[int, str | None]:
-    cols = set()
-    for it in run:
-        cols |= set(it[3])
-    out = {}
-    for c in sorted(cols):
-        cnt = Counter(it[3].get(c) for it in run if it[3].get(c) is not None)
-        out[c] = cnt.most_common(1)[0][0] if cnt else None
-    return out
 
 
 def _header_for(sd: SheetData, first_row: int, key_col: int, value_cols: list[int], cols_by_row):
@@ -287,7 +298,7 @@ def _title_for(sd: SheetData, first_row: int, header_row: int | None, key_col: i
     return None, None
 
 
-def _build_region(model, sd: SheetData, run, sig, cols_by_row) -> Region:
+def _build_region(sd: SheetData, run, sig, cols_by_row) -> Region:
     first, last = run[0][0], run[-1][0]
     key_col = run[0][1]
     value_cols = sorted(c for c, v in sig.items() if v)
@@ -368,7 +379,7 @@ def _field_id(head: str | None, col: int, taken: list[str]) -> str:
     return fid
 
 
-def _inherit_headers(model: WorkbookModel, regions: list[Region]) -> None:
+def _inherit_headers(regions: list[Region]) -> None:
     """Sections further down a statement share the column header row of the first section."""
     for reg in regions:
         if reg.header_row:
@@ -419,7 +430,7 @@ def _link_mirrors(model: WorkbookModel, regions: list[Region]) -> None:
         groups = set()
         for rr, t in zip(reg.rows, targets):
             if t and t[1] in key_by_row:
-                if _norm(key_by_row[t[1]].key) == _norm(rr.key):
+                if norm_text(key_by_row[t[1]].key) == norm_text(rr.key):
                     agree += 1
                 if key_by_row[t[1]].group:
                     groups.add(key_by_row[t[1]].group)
@@ -429,10 +440,6 @@ def _link_mirrors(model: WorkbookModel, regions: list[Region]) -> None:
         if groups:
             reg.evidence.append(Evidence("mirror_filter", f"mirrors {src.group_field} in {sorted(groups)}", 0.8))
         reg.confidence = round(min(0.99, reg.confidence + 0.2 * agree / max(1, len(reg.rows))), 2)
-
-
-def _norm(s: str) -> str:
-    return re.sub(r"[^a-z0-9]+", " ", str(s).lower()).strip()
 
 
 def _attach_summaries(model: WorkbookModel, regions: list[Region]) -> None:

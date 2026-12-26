@@ -6,7 +6,10 @@ relabels) is expressed in *final* coordinates, computed by replaying the structu
 """
 from __future__ import annotations
 
+import bisect
 import datetime as dt
+import hashlib
+import json
 import re
 from collections import defaultdict
 from dataclasses import dataclass
@@ -19,16 +22,15 @@ from ..formulas.evaluator import Evaluator, ExcelError
 from ..formulas.graph import DependencyGraph, analyse_formula
 from ..formulas.references import cell_name, split_cell
 from ..formulas.translate import _shift_index, references_in
-from ..infer.regions import YEAR_RE
+from ..infer.regions import SHORT_YEAR, SPLIT_YEAR, YEAR_RE, split_end
 from ..inventory.capability import blocks_structural
 from ..inventory.cells import load_model
 from ..inventory.package import inventory_package
 from ..ir.bundle import Bundle
 from ..ir.plan_integrity import seal
 from ..ir.schema import Plan, PlanException, Region
-from ..mapping.matcher import RegionMapping, bind, match_records
-from ..mapping.normalize import decimal_to_cell, norm_key
-from .occupancy import check_delete, check_insert
+from ..mapping.matcher import RegionMapping, bind, keyers, match_records
+from .occupancy import cells_by_row, check_delete, check_insert
 from ..version import __version__
 
 
@@ -49,8 +51,27 @@ class RowMapper:
 
     def __init__(self, ops: list[StructOp]):
         self.ops = ops
+        self._inserted: dict[int, list[int]] = {}
+        self._sheets = {}        # sheet -> (op rows ascending, shift up to each, deletions ascending), when exact
+        for sheet in {o.sheet for o in ops}:
+            mine = [(o.at, o.kind == "delete", o.count) for o in ops if o.sheet == sheet]
+            if any(a[:2] < b[:2] for a, b in zip(mine, mine[1:])) or any(
+                    d < at < d + n for d, dele, n in mine if dele for at, ins, _c in mine if not ins):
+                continue         # not bottom-up, or an insert inside a deletion: replayed op by op below
+            mine.reverse()
+            shift = [0]
+            for at, dele, n in mine:
+                shift.append(shift[-1] + (-n if dele else n))
+            self._sheets[sheet] = ([at for at, _d, _n in mine], shift, [(at, n) for at, d, n in mine if d])
 
     def final(self, sheet: str, row: int, start: int = 0) -> int | None:
+        fast = self._sheets.get(sheet) if not start else None
+        if fast:                 # applied bottom-up, every op at or above a row moves it once: O(log ops)
+            ats, shift, dels = fast
+            j = bisect.bisect_right(dels, (row, float("inf"))) - 1
+            if j >= 0 and row < dels[j][0] + dels[j][1]:
+                return None
+            return row + shift[bisect.bisect_right(ats, row)]
         r = row
         for op in self.ops[start:]:
             if op.sheet != sheet:
@@ -61,17 +82,38 @@ class RowMapper:
         return r
 
     def inserted_rows(self, idx: int) -> list[int]:
-        op = self.ops[idx]
-        return [self.final(op.sheet, op.at + i, idx + 1) for i in range(op.count)]
+        if idx not in self._inserted:           # asked once per new row: computed once per op
+            op = self.ops[idx]
+            self._inserted[idx] = [self.final(op.sheet, op.at + i, idx + 1) for i in range(op.count)]
+        return self._inserted[idx]
 
 
 def _now() -> str:
     return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
 
 
-def build_plan(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", period: str | None = None,
-               policy: str | None = None, options: dict | None = None,
-               history: dict[str, list[Table]] | None = None) -> Plan:
+_REFUSES = "the writer refuses: "
+
+
+def build_plan(bundle: Bundle, tables: list[Table], *, refusals: list[str] | None = None, **kw) -> Plan:
+    """The sealed plan: ``_derive``, then the writer's dry run of its operations, so that a ready plan never fails at
+    recreate. The dry run comes after ``_derive`` has returned, its working data freed (peak memory). ``refusals``:
+    the dry run's result, when it is known (re-deriving a sealed plan before its execution, which is itself the
+    writer's run: a refusal the plan did not record still stops it there)."""
+    plan = _derive(bundle, tables, **kw)
+    if not any(e.severity == "blocking" for e in plan.exceptions):    # what recreate would refuse, refused now
+        plan.exceptions += [PlanException("writer-refusal", "blocking", "writer_refusal", _REFUSES + m,
+                                          proposal={"avoid_row_edits": "region_policies: expansion 'proposed', "
+                                                    "absence 'flag'"} if plan.row_maps else None)
+                            for m in (_preflight(bundle.reference, plan.operations) if refusals is None else refusals)]
+    sev = {e.severity for e in plan.exceptions}
+    plan.status = "blocked" if "blocking" in sev else ("review" if "review" in sev else "ready")
+    return seal(plan)
+
+
+def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", period: str | None = None,
+            policy: str | None = None, options: dict | None = None,
+            history: dict[str, list[Table]] | None = None) -> Plan:
     """``history`` maps a period (e.g. "2026") to data tables for that period. Comparative columns are
     filled only from data whose period equals the column's label (see section 4)."""
     bp = bundle.blueprint
@@ -115,20 +157,48 @@ def build_plan(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", pe
     deletes: dict[str, set[int]] = defaultdict(set)
     delete_owner: dict[tuple[str, int], Region] = {}
     delete_keys: dict[tuple[str, int], str] = {}
+    readers = None
     for rm in mappings:
         reg = rm.region
         news = [m for m in rm.matches if m.status == "new"]
+        sections = bp.rules.region_policies.get(reg.id, {}).get("sections", {})     # approved: key -> section
+        spans = {}      # (first, last) row of each range on this sheet read from outside the region -> one reader
+        if reg.group_field and news and readers is None:
+            readers = _readers(pkg, ref_model)
+        for home, where, text in [(fs, f"{fs}!{cell_name(fr, fc)}", ci.formula or "") for fs, fr, fc, ci in
+                                  ref_model.formula_cells() if fs != reg.sheet or not reg.first_row <= fr <=
+                                  reg.last_row] + readers if reg.group_field and news else ():
+            for ref in references_in(text):
+                if ref.is_range and ref.resolved_sheet(home) == reg.sheet:
+                    spans.setdefault((ref.start.row, ref.end.row), where)
         for m in news:
             pos = reg.last_row + 1
             if reg.group_field and m.group:
                 grp_rows = [r.row for r in reg.rows if r.group == m.group]
                 if grp_rows:
                     pos = max(grp_rows) + 1
+                if grp_rows and pos <= reg.last_row and (hit := spans.get((min(grp_rows), pos - 1))):
+                    excs.append(PlanException(f"block-{reg.id}-{m.key}", "review", "uncovered_insert",
+                                              f"{hit} reads the '{m.group}' rows of {reg.sheet} by position; it "
+                                              f"would not include new record '{m.raw_key}'", [hit], region_id=reg.id))
             _add_insert(inserts, reg, pos, f"new record '{m.raw_key}'")
             new_rows_plan.append(((reg.sheet, pos), reg, m, None))
-            for mir in mirrors.get(reg.id, []):
-                if mir.filter_values and m.group not in mir.filter_values:
-                    continue
+            mirs = [x for x in mirrors.get(reg.id, []) if not x.filter_values or m.group in x.filter_values]
+            if str(m.raw_key) in sections and len(mirs) > 1:
+                mirs = [x for x in mirs if x.id == sections[str(m.raw_key)]]
+                if not mirs:
+                    excs.append(PlanException(f"section-{reg.id}-{m.key}", "review", "new_unmapped",
+                                              f"the section approved for new record '{m.raw_key}' cannot take it",
+                                              region_id=reg.id))
+            elif len(mirs) > 1 and not all({r.row for r in reg.rows} <= _linked(ref_model, x, reg.sheet) for x in mirs):
+                excs.append(PlanException(f"section-{reg.id}-{m.key}", "review", "new_unmapped",
+                                          f"new record '{m.raw_key}' could go into {len(mirs)} sections "
+                                          f"({', '.join(x.title or x.id for x in mirs)}); none was given it",
+                                          region_id=reg.id, proposal={"rule": "region_policies.sections",
+                                                                      "region": reg.id, "sections": {
+                                                                          str(m.raw_key): [x.id for x in mirs]}}))
+                mirs = []
+            for mir in mirs:
                 mpos = mir.last_row + 1
                 _add_insert(inserts, mir, mpos, f"mirror of new record '{m.raw_key}'")
                 new_rows_plan.append(((mir.sheet, mpos), mir, m, reg))
@@ -149,7 +219,7 @@ def build_plan(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", pe
                         delete_keys[(mir.sheet, mrow)] = row.key
     struct_ops: list[StructOp] = list(inserts.values())
     for sheet, rows in deletes.items():
-        for start, cnt in _runs(sorted(rows)):
+        for start, cnt in _runs(sorted(rows), {at for (sh, at) in inserts if sh == sheet}):
             owners = {delete_owner[(sheet, r)].id for r in range(start, start + cnt)}
             # one op per owning region so each deletion is authorised by exactly one rule
             if len(owners) == 1:
@@ -180,19 +250,31 @@ def build_plan(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", pe
         excs.append(PlanException("blocked-vba", "blocking", "unsupported",
                                   "workbook contains VBA that may address cells by position; structural edits are "
                                   "blocked (set allow_macro_structural after reviewing the macros)"))
+    dynamic = [(f"{fs}!{cell_name(fr, fc)}", fs, ci.formula) for fs, fr, fc, ci in ref_model.formula_cells()] + [
+        (f"name {n}", scope, text) for (n, scope), text in ref_model.names.items()] if struct_ops else []
+    for where, home, f in dynamic:          # text addresses do not move with the rows
+        f = (f or "").upper()
+        if re.search(r"\bINDIRECT\s*\(", f) or re.search(r"\bOFFSET\s*\(", f) and struct_sheets & {
+                home, *(r.resolved_sheet(home) for r in references_in(f))}:
+            excs.append(PlanException(f"indirect-{where}", "review", "unsafe_dependency",
+                                      f"{where} uses INDIRECT/OFFSET, whose target does not move with the rows "
+                                      f"inserted or removed on {sorted(struct_sheets)}; check it", [where]))
     if feats.get("signatures") and not options.get("allow_signature_invalidation"):
         excs.append(PlanException("blocked-signature", "blocking", "unsupported",
                                   "workbook is digitally signed; any edit invalidates the signature"))
     # 2b. two-dimensional collision analysis: full-row edits must not touch anything outside the region
     del_auth: dict[tuple[str, int], tuple[list, dict]] = {}
+    by_row: dict[str, dict] = {}
     for o in struct_ops:
         reg = regions.get(o.region_id) if o.region_id else None
         if reg is None:
             continue
+        if reg.sheet not in by_row:
+            by_row[reg.sheet] = cells_by_row(ref_model.by_name[reg.sheet])
         if o.kind == "insert":
-            col = check_insert(ref_model, reg, o.at)
+            col = check_insert(ref_model, reg, o.at, by_row[reg.sheet])
         else:
-            auth, col = check_delete(ref_model, reg, set(range(o.at, o.at + o.count)))
+            auth, col = check_delete(ref_model, reg, set(range(o.at, o.at + o.count)), by_row[reg.sheet])
             del_auth[(o.sheet, o.at)] = (auth, {"region": reg.id, "rule": o.reason,
                                                 "keys": sorted(delete_keys.get((o.sheet, r), "")
                                                                for r in range(o.at, o.at + o.count))})
@@ -208,7 +290,7 @@ def build_plan(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", pe
                                           f"row {r} on {sheet} carries a note/hyperlink and cannot be removed safely",
                                           [f"{sheet}!{cell_name(r, c)}"]))
         for fs, fr, fc, ci in ref_model.formula_cells():
-            if fs == sheet and fr in rows:
+            if fr in deletes.get(fs, ()):       # removed itself (a mirror row of a removed record)
                 continue
             for ref in references_in(ci.formula or ""):
                 if not ref.is_range and ref.resolved_sheet(fs) == sheet and ref.start.row in rows:
@@ -218,6 +300,14 @@ def build_plan(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", pe
 
     ops: list[dict] = []
     for o in struct_ops:
+        reg = regions.get(o.region_id)
+        if o.kind == "insert" and reg and o.exemplar_row in deletes.get(o.sheet, ()):     # copy a row that stays
+            alive = [rr.row for rr in reg.rows if rr.row not in deletes[o.sheet]]
+            o.exemplar_row = min(alive, key=lambda r: (r >= o.at, abs(r - o.at)), default=None)
+            if o.exemplar_row is None:
+                excs.append(PlanException(f"no-exemplar-{o.sheet}-{o.at}", "blocking", "unsupported",
+                                          f"every row of {reg.sheet} region {reg.id} is removed: the new rows would "
+                                          "have no row to take their formulas from", region_id=reg.id))
         d = {"op": "insert_rows" if o.kind == "insert" else "delete_rows", "sheet": o.sheet, "at": o.at,
              "count": o.count, "reason": o.reason}
         if o.kind == "delete":
@@ -263,6 +353,9 @@ def build_plan(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", pe
             if frow is None:
                 continue
             ms = mapped_by_row.get(rr.row)
+            for f in reg.fields if ms and ms[0].note == "reclassified (approved)" else ():
+                if f.role == "group":
+                    ops.append(_setv(reg.sheet, frow, f.col, ms[0].group, "text", "approved reclassification"))
             for f in inputs:
                 cell = f"{reg.sheet}!{cell_name(frow, f.col)}"
                 if ms and f.id in (rm.binding.field_map if rm.binding else {}):
@@ -270,7 +363,8 @@ def build_plan(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", pe
                     stats = [m.value_status.get(f.id) for m in ms]
                     if any(s == "invalid" for s in stats):
                         excs.append(PlanException(f"invalid-{cell}", "review", "invalid_value",
-                                                  f"non-numeric source value {[m.raw_values.get(f.id) for m in ms]} "
+                                                  f"unreadable source value {[m.raw_values.get(f.id) for m in ms]} "
+                                                  "(not an unambiguous number in the region's currency) "
                                                   f"for {rr.key} / {f.header or f.id}", [cell], region_id=reg.id))
                         ops.append(_setv(reg.sheet, frow, f.col, None, "blank", "invalid source value"))
                         missing_seeds.add((reg.sheet, rr.row, f.col))
@@ -350,10 +444,18 @@ def build_plan(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", pe
         ex_final = mapper.final(op.sheet, op.exemplar_row) if op.exemplar_row else None
         key_field = next(f for f in reg.fields if f.role == "key")
         ops.append(_setv(reg.sheet, frow, key_field.col, str(m.raw_key), "text", "label of new record"))
+        if src_reg is not None and not {r.key for r in reg.rows} & {r.key for r in src_reg.rows}:
+            excs.append(PlanException(f"code-line-{reg.sheet}-{frow}", "review", "new_unmapped",
+                                      f"new line on {reg.sheet} is labelled '{m.raw_key}', but its lines are names, "
+                                      f"not the codes of {src_reg.sheet}; name it by hand",
+                                      [f"{reg.sheet}!{cell_name(frow, key_field.col)}"],
+                                      region_id=reg.id))
         if src_reg is None:
             for f in reg.fields:
                 if f.role == "group" and m.group:
                     ops.append(_setv(reg.sheet, frow, f.col, m.group, "text", "category of new record"))
+                elif f.role == "label" and str(m.labels.get(f.id) or "").strip():
+                    ops.append(_setv(reg.sheet, frow, f.col, str(m.labels[f.id]).strip(), "text", "name of new record"))
                 elif f.role == "input" and rm_has(f.id, mappings, reg):
                     v = m.values.get(f.id)
                     cell = f"{reg.sheet}!{cell_name(frow, f.col)}"
@@ -393,6 +495,19 @@ def build_plan(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", pe
                                 "from_row": ex_final, "reason": f"repeat pattern {f.pattern}"})
                 elif f.role == "historical":
                     new_hist_rows.append((reg, f, frow, m, src_reg))
+    pattern = {(c.sheet, c.row, c.col): c.pattern for c in bp.cells if c.pattern}
+    for o in struct_ops:          # the row after rows inserted mid-region: its pattern re-applied ('=F{r-1}+E{r}')
+        reg = regions.get(o.region_id)
+        nxt = fin(o.sheet, o.at) if o.kind == "insert" and reg and reg.first_row < o.at <= reg.last_row else None
+        for f in reg.fields if nxt and o.exemplar_row else ():
+            if f.role == "formula" and pattern.get((o.sheet, o.at, f.col)) == f.pattern:
+                ops.append({"op": "fill_formula", "sheet": o.sheet, "row": nxt, "col": f.col,
+                            "from_row": mapper.final(o.sheet, o.exemplar_row), "reason": f"repeat pattern {f.pattern}"})
+            elif f.role == "formula":
+                excs.append(PlanException(f"after-insert-{o.sheet}-{o.at}-{f.col}", "review", "uncovered_insert",
+                                          f"{o.sheet}!{cell_name(nxt, f.col)}, below rows inserted mid-region, does "
+                                          f"not repeat its column's pattern; check what it reads",
+                                          [f"{o.sheet}!{cell_name(nxt, f.col)}"], region_id=reg.id))
 
     # ---- 4. comparative (historical) columns ----------------------------------------------------------
     # A comparative column labelled FY(Y) must hold FY(Y) data, and nothing else. After relabelling, a column
@@ -400,7 +515,9 @@ def build_plan(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", pe
     # a reference column whose learned period equals it, or a history dataset supplied for it.
     ref_period = int(bp.period.reference) if (bp.period.reference or "").isdigit() else None
     target = int(period) if period and str(period).isdigit() else ref_period
-    delta = (target - ref_period) if (target is not None and ref_period is not None) else 0
+    # no relabel (section 5), no roll-forward: a column keeps its label, so it keeps its data
+    delta = (target - ref_period) if (target is not None and ref_period is not None
+                                      and bp.period.confidence >= 0.9) else 0
     hist_headers_frozen: set[str] = set()
     expected["historical"] = []
     for reg in bp.regions:
@@ -444,6 +561,7 @@ def build_plan(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", pe
                 expected["historical"].append(_hist_expect(reg, f, fin, header_cell, fy, fy, "reference-retained", pol))
                 continue
             src = _hist_source(reg, f, label, regions, hist_values)
+            alt = _hist_source(reg, f, label, regions, {}) if src and src["kind"] == "dataset" else None
             written = 0
             if src is None:
                 excs.append(PlanException(f"hist-missing-{reg.id}-{f.id}", "review", "historical_unavailable",
@@ -458,13 +576,21 @@ def build_plan(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", pe
                 if frow is None:
                     continue
                 cell = f"{reg.sheet}!{cell_name(frow, f.col)}"
-                val, prov = (None, None) if src is None else _hist_value(src, reg, rr, ref_eval, ref_model, regions)
+                val, prov = (None, None) if src is None else _hist_value(bp, src, reg, rr, ref_eval, ref_model, regions)
+                rv = alt and _hist_value(bp, alt, reg, rr, ref_eval, ref_model, regions)[0]
+                if val is not None and rv is not None and Decimal(val) != Decimal(rv):     # two FY(label)s disagree
+                    excs.append(PlanException(f"hist-conflict-{cell}", "review", "historical_conflict",
+                                              f"FY{label} '{rr.key}': {src['label']} gives {val} but the reference "
+                                              f"workbook {rv}; left blank", [cell], region_id=reg.id))
+                    val, src_note = None, False
+                else:
+                    src_note = src is not None
                 if val is None:
                     ops.append(_setv(reg.sheet, frow, f.col, None, "blank",
                                      f"FY{label} comparative unavailable" + (f" for '{rr.key}'" if src else "")))
                     missing_seeds.add((reg.sheet, rr.row, f.col))
                     missing_final.append(cell)
-                    if src is not None:
+                    if src_note:
                         excs.append(PlanException(f"hist-gap-{cell}", "review", "historical_unavailable",
                                                   f"no FY{label} value for '{rr.key}' in {src['label']}; left blank",
                                                   [cell], region_id=reg.id))
@@ -480,7 +606,7 @@ def build_plan(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", pe
                 cell = f"{reg.sheet}!{cell_name(frow, f.col)}"
                 val, prov = (None, None)
                 if src is not None and src["kind"] == "dataset":
-                    val, prov = _hist_lookup(src, norm_key(m.raw_key), mreg, regions)
+                    val, prov = _hist_lookup(src, keyers(bp, mreg, period)[1](m.raw_key), mreg, regions)
                 if val is None:
                     excs.append(PlanException(f"nohist-{reg.id}-{m.key}-{f.id}", "info", "no_comparative",
                                               f"no FY{label} comparative for new line '{m.raw_key}'"
@@ -507,9 +633,24 @@ def build_plan(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", pe
             excs.append(PlanException("period-unknown", "review", "period",
                                       f"cannot relabel to period {period!r}: reference period not detected or new "
                                       "period not a year"))
+        elif str(period) != ref_p and bp.period.confidence < 0.9:
+            excs.append(PlanException("period-unclear", "review", "period",
+                                      f"cannot relabel {ref_p} to {period}: the workbook's period labels "
+                                      f"({bp.period.confidence:.0%} confidence) do not name one year (and the one "
+                                      "before) unambiguously; labels unchanged", list(bp.period.cells)))
         elif str(period) != ref_p:
             delta = int(period) - int(ref_p)
+            shift = {y: str(int(y) + delta) for y in bp.period.years or (ref_p, bp.period.prior) if y}  # only labels
             recs = {f"{c.sheet}!{c.ref}": c for c in bp.cells}
+            dated = [f"{c.sheet}!{c.ref}" for c in bp.cells if c.kind == "d" and (
+                f"{c.sheet}!{c.ref}" in bp.period.cells or any(c.sheet == g.sheet and c.row == (
+                    g.header_row or g.first_row - 1) for g in bp.regions))]
+            if dated:
+                excs.append(PlanException("period-dates", "review", "period", f"{len(dated)} header/period cells are "
+                                          f"dates ({dated[0]}, ...); dates are not rolled to {period}", dated[:20]))
+            mapped = {b.region_id for b in plan.bindings}       # the verifier's rule (historical_provenance)
+            may = {(g.sheet, g.header_row, f.col) for g in bp.regions for f in g.fields
+                   if f.role == "historical" or g.id in mapped and f.role in ("input", "link", "formula")}
             for ref in bp.period.cells:
                 if ref in hist_headers_frozen:
                     continue
@@ -522,9 +663,18 @@ def build_plan(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", pe
                 if frow is None:
                     continue
                 if rec.kind == "n":
-                    ops.append(_setv(sheet, frow, c, str(int(rec.value) + delta), "number", f"period {ref_p}->{period}"))
+                    y = str(int(rec.value))
+                    ops.append(_setv(sheet, frow, c, shift.get(y, y), "number", f"period {ref_p}->{period}"))
                 else:
-                    new = YEAR_RE.sub(lambda mm: str(int(mm.group(1)) + delta), str(rec.value))
+                    new = _shift_years(str(rec.value), shift)
+                    new = SHORT_YEAR.sub(lambda mm: mm.group(1) + shift.get("20" + mm.group(2), mm.group(2))[-2:], new)
+                    below = ref_model.get(sheet, r + 1, c)
+                    if rec.kind == "s" and YEAR_RE.search(str(rec.value)) and below is not None and \
+                            below.kind == "n" and new != rec.value and (sheet, r, c) not in may:
+                        excs.append(PlanException(f"relabel-{ref}", "review", "historical_period",
+                                                  f"{ref} ({rec.value!r}) labels typed values that are neither "
+                                                  "rolled forward nor mapped; label left unchanged", [ref]))
+                        continue
                     ops.append(_setv(sheet, frow, c, new, "text", f"period {ref_p}->{period}"))
     else:
         excs.append(PlanException("period-none", "info", "period", "no period supplied; period labels unchanged"))
@@ -557,18 +707,42 @@ def build_plan(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", pe
     plan.expected = expected
     plan.operations = ops
     plan.exceptions = _dedupe(excs)
-    sev = {e.severity for e in plan.exceptions}
-    plan.status = "blocked" if "blocking" in sev else ("review" if "review" in sev else "ready")
     plan.row_maps = {s: [[o["at"], o["count"] if o["op"] == "insert_rows" else -o["count"]]
                          for o in ops if o["op"] in ("insert_rows", "delete_rows") and o["sheet"] == s]
                      for s in struct_sheets}
-    return seal(plan)
+    return plan
+
+
+_PREFLIGHT: tuple[str, list[str]] = ("", [])     # the last (reference + operations digest, refusals): one entry
+
+
+def _preflight(reference: bytes, ops: list[dict]) -> list[str]:
+    """``writer.recreate.preflight``, memoised: a plan is re-derived (recreate, verify) with the same edits."""
+    global _PREFLIGHT
+    from ..writer.recreate import preflight
+    key = hashlib.sha256(reference).hexdigest() + hashlib.sha256(json.dumps(ops, sort_keys=True, default=str)
+                                                                  .encode()).hexdigest()
+    k, refusals = _PREFLIGHT                       # one read: plans run in threads (batch, UI)
+    if k != key:
+        refusals = preflight(reference, ops)
+        _PREFLIGHT = (key, refusals)
+    return list(refusals)
 
 
 def _hist_policy(bp, reg: Region, f) -> str | None:
     return (bp.rules.historical.get(f"{reg.id}:{f.id}") or bp.rules.region_policies.get(reg.id, {})
             .get("fields", {}).get(f.id, {}) or {}).get("policy") or \
         bp.rules.region_policies.get(reg.id, {}).get("historical")
+
+
+def _shift_years(text: str, shift: dict) -> str:
+    def one(m):
+        end = split_end(m)
+        if end:      # 'FY2025/26' is FY2026, shifted as a whole by that year: 'FY2026/27'
+            new = int(shift.get(end, end))
+            return f"{new - 1}{m[2]}{str(new)[-len(m[3]):]}"
+        return shift.get(m[1], m[1]) + YEAR_RE.sub(lambda y: shift.get(y[1], y[1]), m[0][4:])
+    return SPLIT_YEAR.sub(one, text)
 
 
 def _ref_periods(reg: Region) -> str:
@@ -614,7 +788,7 @@ def _hist_source(reg: Region, f, label: int, regions: dict, hist_values: dict) -
     return None
 
 
-def _hist_value(src: dict, reg: Region, rr, ref_eval, ref_model, regions) -> tuple:
+def _hist_value(bp, src: dict, reg: Region, rr, ref_eval, ref_model, regions) -> tuple:
     if src["kind"] == "reference":
         g = src["field_spec"]
         try:
@@ -626,7 +800,7 @@ def _hist_value(src: dict, reg: Region, rr, ref_eval, ref_model, regions) -> tup
         d = Decimal(repr(val)) if isinstance(val, float) else Decimal(val)
         d = d.normalize() if d == d.to_integral_value() else d
         return _dec_str(d), {"source": "reference", "cell": f"{reg.sheet}!{cell_name(rr.row, g.col)}"}
-    key = rr.key
+    key, kreg = rr.key, reg
     if reg.kind == "mirror":
         from ..infer.regions import link_target
         lf = src["link_field"]
@@ -635,8 +809,8 @@ def _hist_value(src: dict, reg: Region, rr, ref_eval, ref_model, regions) -> tup
         sreg = regions[src["source_region"]]
         if lt:
             srow = next((x for x in sreg.rows if x.row == lt[1]), None)
-            key = srow.key if srow else key
-    return _hist_lookup(src, norm_key(key), reg, regions)
+            key, kreg = (srow.key, sreg) if srow else (key, reg)
+    return _hist_lookup(src, keyers(bp, kreg, None)[0](key), reg, regions)
 
 
 def _hist_lookup(src: dict, nkey: str | None, reg, regions) -> tuple:
@@ -678,9 +852,10 @@ def _history_values(bp, history: dict, policy: str, model=None):
             if rm.binding is None:
                 continue
             by_key = {}
+            wk, sk = keyers(bp, rm.region, year)
             for m in rm.matches:
                 if m.status in ("mapped", "new"):
-                    k = norm_key(m.target.key) if m.target else norm_key(m.raw_key)
+                    k = wk(m.target.key) if m.target else sk(m.raw_key)
                     by_key[k] = {"values": dict(m.values), "table": m.table, "line": m.line,
                                  "raw_key": None if m.raw_key is None else str(m.raw_key)}
             per_region[rm.region.id] = {"table": rm.binding.table, "by_key": by_key}
@@ -703,6 +878,8 @@ def _column_dispositions(bp, tables: list[Table], bindings) -> tuple[dict, list[
             uses[b.key_column] = "key"
             if b.group_column:
                 uses[b.group_column] = "group"
+            uses.update((c, "period") for c in b.period_columns)
+            uses.update((c, f"label:{fid}") for fid, c in b.label_columns.items())
             for fid, c in b.key_columns.items():
                 uses.setdefault(c, f"identity:{fid}")
             for fid, c in b.field_map.items():
@@ -776,26 +953,50 @@ def _add_insert(inserts, reg: Region, pos: int, reason: str) -> None:
                             region_id=reg.id)
 
 
-def _mirror_rows_linking(model, mir: Region, src_sheet: str, src_row: int) -> list[int]:
+def _linked(model, mir: Region, src_sheet: str) -> set[int]:
+    """The rows of ``src_sheet`` that the mirror section links."""
+    return {_link_row(model, mir, rr.row, src_sheet) for rr in mir.rows} - {None}
+
+
+def _link_row(model, mir: Region, row: int, src_sheet: str) -> int | None:
     from ..infer.regions import link_target
-    out = []
     lf = next((f for f in mir.fields if f.role == "link"), None)
-    if lf is None:
-        return out
-    for rr in mir.rows:
-        ci = model.get(mir.sheet, rr.row, lf.col)
-        lt = link_target(ci.formula, mir.sheet) if ci is not None and ci.formula else None
-        if lt and lt[0] == src_sheet and lt[1] == src_row:
-            out.append(rr.row)
+    ci = model.get(mir.sheet, row, lf.col) if lf else None
+    lt = link_target(ci.formula, mir.sheet) if ci is not None and ci.formula else None
+    return lt[1] if lt and lt[0] == src_sheet else None
+
+
+def _mirror_rows_linking(model, mir: Region, src_sheet: str, src_row: int) -> list[int]:
+    return [rr.row for rr in mir.rows if _link_row(model, mir, rr.row, src_sheet) == src_row]
+
+
+def _readers(pkg: SafePackage, model) -> list[tuple[str, str, str]]:
+    """(home sheet, where, text) of every reference held outside cell formulas: defined names, chart series,
+    validation and conditional-format ranges and rules, table ranges."""
+    out = [(scope or "", f"name {n}", text) for (n, scope), text in model.names.items()]
+    for sp in pkg.sheet_parts():
+        if sp["kind"] != "worksheet":
+            continue
+        for el in pkg.xml(sp["part"]).iter():
+            tag = el.tag.rsplit("}", 1)[-1] if isinstance(el.tag, str) else ""
+            if tag in ("dataValidation", "conditionalFormatting") and el.get("sqref"):
+                out.append((sp["name"], f"{sp['name']} {tag} {el.get('sqref')}", ",".join(el.get("sqref").split())))
+            elif tag in ("formula", "formula1", "formula2") and el.text:
+                out.append((sp["name"], f"{sp['name']} rule {el.text}", el.text))
+        out += [(sp["name"], f"table {rel['part']}", pkg.xml(rel["part"]).get("ref") or "")
+                for rel in pkg.rels(sp["part"]) if rel["type"].endswith("/table") and rel["part"]]
+    out += [("", f"chart {part}", f.text) for part in pkg.order if (pkg.content_type(part) or "").endswith(
+        "chart+xml") for f in pkg.xml(part).iter() if isinstance(f.tag, str) and f.tag.endswith("}f") and f.text]
     return out
 
 
-def _runs(rows: list[int]):
+def _runs(rows: list[int], cuts=frozenset()):
+    """Runs of consecutive rows; a run also breaks where a row is inserted, so no insert lands inside a deletion."""
     start = prev = None
     for r in rows:
         if start is None:
             start = prev = r
-        elif r == prev + 1:
+        elif r == prev + 1 and r not in cuts:
             prev = r
         else:
             yield start, prev - start + 1
@@ -823,4 +1024,4 @@ def _dedupe(excs: list[PlanException]) -> list[PlanException]:
     return sorted(out, key=lambda e: (order.get(e.severity, 3), e.kind, e.id))
 
 
-__all__ = ["build_plan", "RowMapper", "decimal_to_cell", "ExcelError"]
+__all__ = ["build_plan", "RowMapper", "ExcelError"]

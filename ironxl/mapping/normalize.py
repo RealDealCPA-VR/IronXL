@@ -2,22 +2,41 @@
 
 Numbers are parsed to :class:`decimal.Decimal` (never float) so that source-to-output
 reconciliation is exact. Keys are canonicalised (case, punctuation, whitespace, ``&``/``and``,
-month names and ISO-like dates -> ``month:MM``) so that matching is robust but deterministic.
+month names -> ``month:MM``; a month that carries a year -> ``month:YYYY-MM``) so that matching is robust
+but deterministic.
 """
 from __future__ import annotations
 
 import datetime as dt
 import re
 from functools import lru_cache
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 
 _MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september",
            "october", "november", "december"]
 _MONTH_RE = re.compile(r"^(?:(\d{4})[-/.](\d{1,2})(?:[-/.]\d{1,2})?|(\d{1,2})[-/.](\d{4}))$")
-_CURRENCY = re.compile(r"^[\$€£¥]|[\$€£¥]$|\b(usd|eur|gbp|jpy)\b", re.I)
+CURRENCIES = {"us$": "USD", "$": "USD", "a$": "AUD", "c$": "CAD", "nz$": "NZD", "hk$": "HKD", "s$": "SGD",
+              "r$": "BRL", "mx$": "MXN", "€": "EUR", "£": "GBP", "¥": "JPY", "usd": "USD", "eur": "EUR",
+              "gbp": "GBP", "jpy": "JPY", "cad": "CAD", "aud": "AUD", "chf": "CHF", "inr": "INR", "mxn": "MXN"}
+# codes must stand alone ('_' separates: 'balance_eur'); symbols may touch digits ('$1', '1€'); any other
+# '<letters>$' ('Z$') is a dollar of its own, never USD
+_CURRENCY = re.compile("|".join(rf"(?<![a-z]){re.escape(c)}" + "(?![a-z])" * c.isalpha()
+                                for c in sorted(CURRENCIES, key=len)[::-1]) + r"|(?<![a-z])[a-z]{1,3}\$", re.I)
+# a period label, whose year folds to a placeholder: 'Q1 2025', 'FY2025', 'H2 2024', 'Week 12 2025', '2025 Q1'
+_PERIOD_LABEL = re.compile(r"(?:(?:fy|cy|q[1-4]|h[12]|w(?:ee)?k? ?\d{1,2}) ?)+(?:19|20)\d\d"
+                           r"|(?:19|20)\d\d (?:q[1-4]|h[12])|(?:(?:q[1-4]|h[12]) ?)?(?:fy|cy) ?\d\d")    # 'Q1 FY25'
+SHORT_YEAR = re.compile(r"(?<![a-z])((?:fy|cy)\s?'?|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*[-'])"
+                        r"(\d{2})(?!\s*[\d,/:])", re.I)     # 'FY25', 'Jan-25', "Jan'25"; not 'December 31, 2025'
+_ASCII_NUMBER = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?", re.A | re.I)     # not '1_0_0', '١٠٠'
+_GROUPED = re.compile(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?")   # the only accepted use of ',': thousands groups
+_DOT_GROUPS = re.compile(r"\d{1,3}(?:\.\d{3})+")          # '1.100': thousands or decimals?
+_PLAIN = re.compile(r"-?\d+(?:\.\d+)?", re.A)
+_WORD = re.compile(r"[^\W\d_]{4,}")                    # longer than any currency code
+_COMMA_GROUPS = re.compile(r"\d{1,3}(?:,\d{3})+")
+EXCEL_MAX = Decimal("9.99999999999999E+307")
 
 SYNONYMS = {
-    "amount": {"amount", "amt", "balance", "value", "total", "sum", "net", "ytd"},
+    "amount": {"amount", "amt", "balance", "value", "total", "sum", "net"},
     "account": {"account", "acct", "account name", "name", "description", "line item", "gl account", "item"},
     "type": {"type", "category", "class", "classification", "group", "kind"},
     "month": {"month", "period", "date", "mo"},
@@ -27,24 +46,21 @@ SYNONYMS = {
 
 
 def month_token(text) -> str | None:
+    """'Jan' -> 'month:01'; a month with a year ('2023-01', 'Jan 2025', 'Jan-25', a date) keeps it:
+    'month:2023-01'."""
     if isinstance(text, (dt.date, dt.datetime)):
-        return f"month:{text.month:02d}"
-    s = str(text).strip().lower()
-    if not s:
-        return None
-    parts = [x for x in re.split(r"[\s,.-]+", s) if x]
-    if not parts or len(parts) > 2 or (len(parts) == 2 and not re.fullmatch(r"\d{4}", parts[1])):
-        parts = None
-    word = parts[0] if parts else ""
-    for i, m in enumerate(_MONTHS):
-        if word == m or (len(word) >= 3 and m.startswith(word) and word.isalpha()):
-            return f"month:{i + 1:02d}"
-    mm = _MONTH_RE.match(s)
-    if mm:
-        month = int(mm.group(2) or mm.group(3))
-        if 1 <= month <= 12:
-            return f"month:{month:02d}"
-    return None
+        return f"month:{text.year}-{text.month:02d}"
+    s = str(text).strip().casefold()
+    w = re.fullmatch(r"([a-z]+)\.?(?:[\s,.-]+(\d{4})|[-'](\d{2}))?", s)    # 'Jan-25', "Jan'25": 20YY; 'Jan 25' is not
+    year = w and (w.group(2) or w.group(3) and "20" + w.group(3))
+    month = next((i + 1 for i, m in enumerate(_MONTHS) if len(w.group(1)) >= 3 and m.startswith(w.group(1))),
+                 None) if w else None
+    if month is None:
+        mm = _MONTH_RE.match(s)
+        if not mm or not 1 <= int(mm.group(2) or mm.group(3)) <= 12:
+            return None
+        year, month = mm.group(1) or mm.group(4), int(mm.group(2) or mm.group(3))
+    return f"month:{year}-{month:02d}" if year else f"month:{month:02d}"
 
 
 def norm_text(s) -> str:
@@ -53,12 +69,48 @@ def norm_text(s) -> str:
     return re.sub(r"\s+", " ", t).strip()
 
 
-def norm_key(s) -> str | None:
+def norm_key(s, year: str | None = None, start: int = 1) -> str | None:
+    """``year``: the period of this side's labels (the reference year for workbook keys, the target period for
+    source data). Its months compare as ``month:MM`` like a yearless 'Jan', the prior year's as ``month:@p-MM``;
+    months of other years stay ``month:YYYY-MM`` and never match. Period labels ('Q1 2025', not 'Loan 2025') fold
+    the two years to '@y' / '@p' alike. ``start``: first month of a fiscal month axis; its months from ``start``
+    through December belong to the year before (fiscal years are named by their end year)."""
     if s is None:
         return None
-    if type(s) is str:          # exact str only: 1, 1.0 and True hash alike and must not share an entry
-        return _norm_key_str(s)
-    return _norm_key(s)
+    # exact str only: 1, 1.0 and True hash alike and must not share a cache entry
+    k = _norm_key_str(s) if type(s) is str else _norm_key(s)
+    if k and str(year).isdigit():
+        y = int(year)
+        if len(k) == 13 and k.startswith("month:"):    # this side's year: 'month:01'; the prior one: 'month:@p-01'
+            mm = int(k[-2:])
+            fy = int(k[6:10]) + (1 < start <= mm)
+            return f"month:{mm:02d}" if fy == y else f"month:@p-{mm:02d}" if fy == y - 1 else k
+        if _PERIOD_LABEL.fullmatch(k):                  # 'q1 2025' -> 'q1 @y', 'q1 2024' -> 'q1 @p'; not 'loan 2024'
+            return fold_years(k, y)
+    return k
+
+
+def fold_years(text: str, year) -> str:
+    """``year`` written as '@y' and the year before as '@p' ('FY2025' -> 'FY@y' for 2025), so labels of two
+    periods compare: a workbook's with its reference year, the source's with the target period."""
+    if not str(year).isdigit():
+        return text
+    y, t = int(year), str(text)
+    t = SHORT_YEAR.sub(lambda m: m[1] + {y % 100: "@y", (y - 1) % 100: "@p"}.get(int(m[2]), m[2]), t)  # 'Jan-25'
+    return re.sub(rf"(?<!\d){y - 1}(?!\d)", "@p", re.sub(rf"(?<!\d){y}(?!\d)", "@y", t))
+
+
+def period_label(s) -> bool:
+    """A key that names a period ('Q1 2025', 'FY2025', 'Jan 2025', 'Jan-25'), so its year is a period label."""
+    return len(month_token(s) or "") == 13 or bool(_PERIOD_LABEL.fullmatch(norm_text(s)))
+
+
+def fiscal_start(months: list[int]) -> int:
+    """First month of a fiscal axis: consecutive ascending months that wrap from December to January
+    (Jul..Jun -> 7). Anything else (Apr..Dec, Dec..Jan) is a calendar axis: 1."""
+    s = months[0] if months else 1
+    wraps = s > 1 and len(months) > 13 - s and months == [(s - 1 + i) % 12 + 1 for i in range(len(months))]
+    return s if wraps else 1
 
 
 @lru_cache(maxsize=1 << 18)
@@ -98,42 +150,87 @@ def header_similarity(a: str | None, b: str | None) -> float:
     return round(0.6 * SequenceMatcher(None, na, nb).ratio(), 3)
 
 
-def parse_number(raw) -> tuple[Decimal | None, str]:
-    """Return (value, status) with status in ok | null | invalid."""
+def currencies(text) -> set[str]:
+    """Currency codes named or symbolised in a value or a header."""
+    return {CURRENCIES.get(m.lower(), m.upper()) for m in _CURRENCY.findall(str(text))}
+
+
+def decimal_mark(values, semicolon: bool = False) -> str | None:
+    """The decimal mark a source column uses: ',' if the file is ';'-delimited or a value has a decimal comma
+    ('1,5'); '.' if a value shows a decimal point ('950.5') or ',' thousands ('1,234'); else None (unknown)."""
+    strs = [v.strip() for v in values if isinstance(v, str)]
+    if semicolon or any(re.search(r"\d,\d", v) and parse_number(v)[1] == "invalid" for v in strs):
+        return ","
+    dot = any(parse_number(v)[1] == "ok" and (_COMMA_GROUPS.search(v) or re.search(r"\d\.(\d{1,2}|\d{4,})(?!\d)", v))
+              for v in strs)
+    return "." if dot else None
+
+
+def parse_number(raw, mark: str | None = ".") -> tuple[Decimal | None, str, str | None]:
+    """Return (value, status, currency) with status in ok | null | invalid; currency is the code of a symbol or
+    code written on the value (None if unmarked). Ambiguous text is invalid: '1,5', '1.234,56', two currencies;
+    '1.100' unless ``mark`` (the column's decimal mark, see ``decimal_mark``) is '.'; '1,100' if it is ','.
+    So is anything beyond Excel's range or, unless already a float, its 15 significant digits."""
     if raw is None:
-        return None, "null"
+        return None, "null", None
     if isinstance(raw, bool):
-        return None, "invalid"
-    if isinstance(raw, int):
-        return Decimal(raw), "ok"
-    if isinstance(raw, float):
-        if raw != raw:
-            return None, "null"
-        return Decimal(repr(raw)), "ok"
-    if isinstance(raw, Decimal):
-        return raw, "ok"
-    s = str(raw).strip()
-    if s == "" or s.lower() in ("null", "none", "n/a", "na", "-", "—"):
-        return None, "null"
-    neg = False
-    if s.startswith("(") and s.endswith(")"):
-        neg, s = True, s[1:-1].strip()
-    if s.endswith("-") and s[:-1].replace(",", "").replace(".", "").isdigit():
-        neg, s = True, s[:-1]
-    s = _CURRENCY.sub("", s).strip()
-    pct = s.endswith("%")
-    if pct:
-        s = s[:-1]
-    s = s.replace(",", "").replace(" ", "").replace("\u00a0", "")
-    try:
+        return None, "invalid", None
+    if isinstance(raw, float) and raw != raw:
+        return None, "null", None
+    cur = None
+    if isinstance(raw, (int, float, Decimal)):
+        v = Decimal(repr(raw)) if isinstance(raw, float) else Decimal(raw)
+    elif _PLAIN.fullmatch(raw if isinstance(raw, str) else "") and not (mark != "." and _DOT_GROUPS.fullmatch(raw)):
+        v = Decimal(raw)                                  # the common case: '-1234.5', nothing else to decide
+    else:
+        s = str(raw).strip()
+        if s == "" or s.lower() in ("null", "none", "n/a", "na", "-", "—"):
+            return None, "null", None
+        if not any(c.isdigit() for c in s) or _WORD.search(s):     # 'Rent', 'Account 0042': not a number
+            return None, "invalid", None
+        curs = currencies(s)
+        if len(curs) > 1:
+            return None, "invalid", None
+        cur = next(iter(curs), None)
+        s = _CURRENCY.sub("", s).strip()
+        neg = s.startswith("(") and s.endswith(")")
+        s = s[1:-1].strip() if neg else s
+        if neg and not re.match(r"[\d.]", s):           # '(-5)', '(+5)': which sign?
+            return None, "invalid", cur
+        if not neg and s.endswith("-") and s[:-1].replace(",", "").replace(".", "").isdigit():
+            neg, s = True, s[:-1]
+        pct = s.endswith("%")
+        if pct:
+            s = s[:-1].strip()
+        body = s.lstrip("+-")
+        if (mark != "." and _DOT_GROUPS.fullmatch(body)) or (mark == "," and _COMMA_GROUPS.fullmatch(body)):
+            return None, "invalid", cur
+        if "," in s:
+            if not _GROUPED.fullmatch(s.lstrip("+-")):
+                return None, "invalid", cur
+            s = s.replace(",", "")
+        if not _ASCII_NUMBER.fullmatch(s):
+            return None, "invalid", cur
         v = Decimal(s)
-    except InvalidOperation:
-        return None, "invalid"
-    if not v.is_finite():
-        return None, "invalid"
-    if pct:
-        v = v / Decimal(100)
-    return (-v if neg else v), "ok"
+        if pct:
+            v = v / Decimal(100)
+        v = -v if neg else v
+    if not v.is_finite() or abs(v) > EXCEL_MAX or (not isinstance(raw, float)
+                                                    and len(v.normalize().as_tuple().digits) > 15):
+        return None, "invalid", cur
+    return v, "ok", cur
+
+
+def column_rules(region_cur: str | None, values, semicolon: bool = False, percent: bool = False) -> tuple:
+    """(currency, mark) to read one source column's values with: currency the region's, else the one marked on
+    the values (None if unmarked); False (no value is readable) if they mix currencies, mix '12%' with bare
+    numbers, or give a ``percent`` field bare numbers above 1. Mark: see ``decimal_mark``."""
+    vals = [v for v in values if v not in (None, "")]
+    marked = {c for v in vals if isinstance(v, str) for c in currencies(v)}
+    pct = [isinstance(v, str) and "%" in v for v in vals]
+    unclear = len(marked) > 1 or (any(pct) and not all(pct)) or (
+        percent and not any(pct) and any(abs(parse_number(v)[0] or 0) > 1 for v in vals))
+    return (False if unclear else region_cur or next(iter(marked), None)), decimal_mark(vals, semicolon)
 
 
 def is_numeric_column(values: list) -> bool:
@@ -142,13 +239,7 @@ def is_numeric_column(values: list) -> bool:
         if v is None:
             continue
         seen += 1
-        _, st = parse_number(v)
+        st = parse_number(v)[1]
         ok += st == "ok"
     return seen > 0 and ok / seen >= 0.8
 
-
-def decimal_to_cell(v: Decimal):
-    """Decimal -> int or float for writing into a cell (exact text is kept in the ledger)."""
-    if v == v.to_integral_value():
-        return int(v)
-    return float(v)

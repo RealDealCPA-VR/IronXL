@@ -1,6 +1,4 @@
 """Seeded-corruption (mutation) tests for the verifier, and preservation tests for the writer."""
-import io
-import json
 import zipfile
 
 import generator as G

@@ -12,7 +12,7 @@ import threading
 
 _LOCK = threading.Lock()
 _SAFE_KEYS = {"blueprint_id", "plan_id", "run_id", "status", "regions", "cells", "ops", "exceptions", "partial",
-              "checks", "version", "tool", "duration_ms", "exit_code"}
+              "checks", "version"}
 
 
 def emit(event: str, payload: dict) -> None:
