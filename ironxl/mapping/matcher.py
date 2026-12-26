@@ -31,9 +31,9 @@ from ..adapters.data import Table, _blank
 from ..infer.regions import YEAR_RE, name_years, years_in
 from ..infer.roles import unit_from_format
 from ..ir.schema import Binding, Blueprint, LedgerEntry, PlanException, Region, RegionRow
-from .normalize import (CURRENCIES, ISO4217, MONTHS, column_rules, currencies, fiscal_start, fold_years,
-                        header_similarity, is_numeric_column, mixed_percent, month_token, norm_header, norm_key,
-                        norm_text, parse_number, parse_period, unclear)
+from .normalize import (CURRENCIES, ISO4217, MONTHS, column_rules, currencies, date_form, date_order, fiscal_start,
+                        fold_years, header_similarity, is_numeric_column, mixed_percent, month_token, norm_header,
+                        norm_key, norm_text, parse_number, parse_period, read_date, unclear)
 
 FUZZY_PROPOSAL = 0.78
 MIN_TABLE_OVERLAP = 0.25
@@ -74,6 +74,7 @@ class RecordMatch:
     raw_values: dict[str, object] = field(default_factory=dict)
     labels: dict[str, object] = field(default_factory=dict)        # label field -> source text (the record's name)
     raw_group: object = None        # the category as the source writes it ('Harbor Co.'; group: 'Harbor Co')
+    dates: dict[str, object] = field(default_factory=dict)        # date field -> calendar date/datetime (rule D)
     note: str = ""
 
 
@@ -236,6 +237,8 @@ def column_dtype(values: list) -> str:
     if is_numeric_column(vals) or sum(dated) < len(vals) / 2 and is_numeric_column(     # a parameter/value column:
             [v for v, d in zip(vals, dated) if not d]):          # its date rows stay unreadable, each on its own
         return "number"
+    if 2 * sum(date_form(v) is not None for v in vals) > len(vals):     # rule D3: mostly dates; the rest unreadable
+        return "date"
     return "text"
 
 
@@ -270,9 +273,12 @@ def region_context(reg: Region) -> dict:
 
 
 def compatible(f, col: str, dtype: str, ctx: dict, period: str | None) -> tuple[bool, str]:
-    """Only numeric input fields are bound (see ``_bind_fields``)."""
+    """Numeric and date input fields are bound (see ``_bind_fields``): a date field only to a date column (rule D3),
+    a numeric field never to one."""
     if dtype == "empty":
         return False, "column is empty"
+    if getattr(f, "dtype", "number") == "date":
+        return (True, "") if dtype in ("date", "none") else (False, f"field is a date, column is {dtype}")
     if dtype not in ("number", "none"):         # none: the table has no records, only its headers
         return False, f"field is numeric, column is {dtype}"
     said = ctx.get("stated", "")       # the table's file name, title lines, metadata: for columns that say nothing
@@ -631,11 +637,12 @@ def _bind_fields(bp: Blueprint, reg: Region, t: Table, b: Binding, period: str |
             taken.add(b.group_column)
     inputs = [f for f in reg.fields if f.role == "input"]
     for f in inputs:
-        if f.dtype != "number":
+        if f.dtype not in ("number", "date"):
             excs.append(PlanException(f"unsupported-field-{reg.id}-{f.id}", "review", "unsupported",
                                       f"input field '{f.header or f.id}' of {reg.id} holds {f.dtype} values; only "
-                                      "numeric inputs are filled from data, so it is not bound", region_id=reg.id))
-    inputs = [f for f in inputs if f.dtype == "number"]
+                                      "numeric and date inputs are filled from data, so it is not bound",
+                                      region_id=reg.id))
+    inputs = [f for f in inputs if f.dtype in ("number", "date")]
     ign = bp.rules.ignore_columns
     free = [c for c in t.columns if c not in taken and dtypes[c] in ("text", "none") and c not in ign.get("*", [])
             + ign.get(t.name.split("@FY")[0], [])]
@@ -880,6 +887,8 @@ def match_records(bp: Blueprint, tables: list[Table], bindings: list[Binding], p
                 for fid, col in b.field_map.items()}         # (currency|False, mark); '20%' beside '0.4' by value
         mixed = {(fid, line) for fid, col in b.field_map.items() if mixed_percent([r.get(col) for r in t.rows])
                  for line in t.lines}           # (field, line) of a column mixing '20%' with bare numbers
+        dated = {fid for fid in b.field_map if fields[fid].dtype == "date"}
+        order = _date_order(bp, reg, t, b, dated, excs) if dated else None
         ident = b.identity or ["key"]
         extra_vals = {}
         if model is not None:
@@ -957,6 +966,11 @@ def match_records(bp: Blueprint, tables: list[Table], bindings: list[Binding], p
             ident_key = None if any(p is None for p in parts) else " | ".join(parts)
             m = RecordMatch(t.name, line, raw_key, ident_key)
             for fid, col in b.field_map.items():
+                if fid in dated:            # rule D: the calendar date; as a serial number in values
+                    d, st = read_date(row.get(col), order)
+                    m.values[fid], m.value_status[fid] = (None if d is None else _serial(d, model)), st
+                    m.dates[fid], m.raw_values[fid] = d, row.get(col)
+                    continue
                 cur_want, mark = by_row.get((fid, line), want[fid])
                 v, st, cur = parse_number(row.get(col), mark)
                 v = v.scaleb(2) if fid in pts and v is not None and "%" in str(row.get(col)) else v    # 7.5% -> 7.5
@@ -1286,7 +1300,7 @@ def _named_categories(model, reg: Region, col: int | None, readers: list[str], w
         fr, fc = split_cell(a1)
         cells.setdefault(fs, []).append((fr, fc))
         text = (model.get(fs, fr, fc).formula or "")
-        text = engine_formula(text, fs, fr, getattr(model, "tables", None) or {}) or text if "[" in text else text
+        text = engine_formula(text, fs, fr, getattr(model, "tables", None) or {}, fc) or text if "[" in text else text
         try:
             toks = [t for t in T.tokenize(text) if t.kind != T.WS]
         except T.TokenizeError:
@@ -1325,6 +1339,47 @@ def _named_categories(model, reg: Region, col: int | None, readers: list[str], w
         "" if len(set(rc)) == 1 else ":" + cell_name(max(r for r, _ in rc), max(c for _, c in rc)))) for sh, rc in
         cells.items())
     return names, span
+
+
+def _serial(d, model) -> Decimal:
+    """An Excel serial number of a date or datetime, in the workbook's date system (1900, or 1904)."""
+    import datetime as dt
+    base = dt.datetime(1904, 1, 1) if getattr(model, "date1904", False) else dt.datetime(1899, 12, 30)
+    x = (d if isinstance(d, dt.datetime) else dt.datetime(d.year, d.month, d.day)) - base
+    return Decimal(x.days) + (Decimal(x.seconds) / Decimal(86400)).quantize(Decimal("1e-10")) if x.seconds else \
+        Decimal(x.days)
+
+
+def _date_order(bp: Blueprint, reg: Region, t: Table, b: Binding, dated: set, excs) -> str | None:
+    """Rule D2: the day/month order numeric dates of ``t`` are read in, from every date value of the table ('30/06'
+    decides day-first), else the region's approved ``date_order``; None (numeric dates unread) when contradictory
+    or undecided, with one review saying so."""
+    cols = [c for c in t.columns if column_dtype([r.get(c) for r in t.rows]) == "date"]
+    shown = date_order([r.get(c) for c in cols for r in t.rows])
+    numeric = [v for fid in b.field_map if fid in dated for r in t.rows if (f := date_form(v := r.get(
+        b.field_map[fid]))) and f[0] == "numeric"]
+    if shown in ("dmy", "mdy") or not numeric:
+        return shown
+    if shown == "conflict":
+        firsts = next(v for c in cols for r in t.rows if (f := date_form(v := r.get(c))) and f[0] == "numeric"
+                      and f[1][0] > 12)
+        seconds = next(v for c in cols for r in t.rows if (f := date_form(v := r.get(c))) and f[0] == "numeric"
+                       and f[1][1] > 12)
+        excs.append(PlanException(f"date-conflict-{t.name}", "review", "invalid_value",
+                                  f"data table '{t.name}' writes dates day first ('{firsts}') and month first "
+                                  f"('{seconds}'); none of its numeric dates ('{numeric[0]}') can be read",
+                                  [t.name], region_id=reg.id))
+        return None
+    approved = bp.rules.region_policies.get(reg.id, {}).get("date_order")
+    if approved in ("dmy", "mdy"):
+        return approved
+    excs.append(PlanException(f"date-order-{reg.id}", "review", "invalid_value",
+                              f"no date in '{t.name}' tells whether '{numeric[0]}' is day/month/year or "
+                              "month/day/year (no day above 12); its numeric dates are unread until a date order is "
+                              "approved", [t.name], region_id=reg.id,
+                              proposal={"rule": "region_policies.date_order", "region": reg.id,
+                                        "options": ["dmy", "mdy"]}))
+    return None
 
 
 def _respelt(bp: Blueprint, reg: Region, rm: RegionMapping, model, t: Table, excs) -> None:
@@ -1416,7 +1471,7 @@ def _column_readers(model, reg: Region, col: int | None, pattern: re.Pattern = _
         if (fs, fr) in skip or (fs == reg.sheet and reg.first_row <= fr <= reg.last_row) or not pattern.search(text):
             continue
         if "[" in text and getattr(model, "tables", None):      # Orders[Customer]: the A1 range it denotes
-            text = engine_formula(text, fs, fr, model.tables) or text
+            text = engine_formula(text, fs, fr, model.tables, fc) or text
         if any(ref.resolved_sheet(fs) == reg.sheet and (ref.start.col or 1) <= col <= ((ref.end or ref.start).col
                                                                                          or 16384)
                and (ref.start.row or 1) <= reg.last_row and ((ref.end or ref.start).row or 1 << 20) >= reg.first_row

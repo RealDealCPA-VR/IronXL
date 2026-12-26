@@ -884,3 +884,95 @@ def test_a_new_category_needs_a_line_only_where_readers_list_every_category_by_n
         else:
             assert p.status == "ready", [e.message for e in p.exceptions]
             assert ironxl.verify(ironxl.recreate(p, tmp_path / "c.xlsx")).status == "verified"
+
+
+def _prepay(tmp_path, name="pp"):
+    import datetime as dt
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Prepayments"
+    ws.append(["Prepayments schedule FY2025"])
+    ws.append([])
+    ws.append(["Supplier", "Description", "Invoice Amount", "Start Date", "End Date", "Days"])
+    for i, (sup, d, a, s, e) in enumerate((("Aviva", "Insurance", 12000, dt.date(2025, 7, 1), dt.date(2026, 6, 30)),
+                                           ("Microsoft", "Licences", 6000, dt.date(2025, 10, 1), dt.date(2026, 9, 30)),
+                                           ("Landlord", "Rent", 15000, dt.date(2025, 12, 1), dt.date(2026, 2, 28)))):
+        r = 4 + i
+        ws.append([sup, d, a, s, e, f"=E{r}-D{r}"])
+        ws[f"D{r}"].number_format = ws[f"E{r}"].number_format = "dd/mm/yyyy"
+    ws.append(["Total", None, "=SUM(C4:C6)", None, None, "=SUM(F4:F6)"])
+    wb.save(tmp_path / f"{name}.xlsx")
+    ixl = tmp_path / f"{name}.ixl"
+    ironxl.learn(tmp_path / f"{name}.xlsx", out=ixl)
+    return ixl, _rid(ixl, "Prepayments")
+
+
+def _serials(p, cells):
+    import datetime as dt
+    got = _values(p, "Prepayments")           # a date op's ISO date, as its 1900-system serial
+    return [None if got.get(c) is None else (dt.date.fromisoformat(got[c]) - dt.date(1899, 12, 30)).days
+            for c in cells]
+
+
+def _day(y, m, d):
+    import datetime as dt
+    return (dt.date(y, m, d) - dt.date(1899, 12, 30)).days
+
+
+def test_numeric_dates_are_read_day_first_when_a_day_above_twelve_says_so(tmp_path):
+    ixl, rid = _prepay(tmp_path)
+    src = _csv(tmp_path / "pp.csv", "Supplier,Description,Invoice Amount,Start Date,End Date\n"
+                                    "Aviva,Insurance,13200,01/07/2026,30/06/2027\n"
+                                    "Microsoft,Licences,6600,2026-10-01,2027-09-30\n"
+                                    "Landlord,Rent,15000,1 Dec 2026,28/02/2027\n")
+    p = ironxl.plan(ixl, [src], period="2026")
+    fm = {f: c for b in p.bindings for f, c in b.field_map.items()}
+    assert fm.get(_fid(ixl, "Prepayments", "Start Date")) == "Start Date", p.bindings
+    assert _serials(p, ["D4", "E4", "D5", "E5", "D6", "E6"]) == [
+        _day(2026, 7, 1), _day(2027, 6, 30), _day(2026, 10, 1), _day(2027, 9, 30), _day(2026, 12, 1), _day(2027, 2, 28)]
+    assert not any(e.id.startswith(("date-", "unsupported-field-")) or e.kind == "invalid_value" for e in p.exceptions), \
+        [e.message for e in p.exceptions]
+
+
+def test_numeric_dates_nothing_orders_are_unread_until_an_order_is_approved(tmp_path):
+    ixl, rid = _prepay(tmp_path)
+    src = _csv(tmp_path / "pp.csv", "Supplier,Description,Invoice Amount,Start Date,End Date\n"
+                                    "Aviva,Insurance,13200,01/07/2026,2027-06-30\n"
+                                    "Microsoft,Licences,6600,01/10/2026,2027-09-30\n"
+                                    "Landlord,Rent,15000,1 Dec 2026,02/03/2027\n")
+    p = ironxl.plan(ixl, [src], period="2026")
+    es = [e for e in p.exceptions if e.id.startswith("date-")]
+    assert [(e.id, e.kind, e.proposal) for e in es] == [(f"date-order-{rid}", "invalid_value", {
+        "rule": "region_policies.date_order", "region": rid, "options": ["dmy", "mdy"]})], [e.message for e in es]
+    assert p.status != "ready" and _serials(p, ["D4", "E4", "D6", "E6"]) == [None, _day(2027, 6, 30), _day(2026, 12, 1),
+                                                                             None]
+    ironxl.amend(ixl, {"region_policies": {rid: {"date_order": "mdy"}}})
+    p = ironxl.plan(ixl, [src], period="2026")
+    assert not any(e.id.startswith("date-") or e.kind == "invalid_value" for e in p.exceptions)
+    assert _serials(p, ["D4", "D5", "E6"]) == [_day(2026, 1, 7), _day(2026, 1, 10), _day(2027, 2, 3)]
+
+
+def test_a_table_writing_dates_both_day_first_and_month_first_reads_none_of_its_numeric_dates(tmp_path):
+    ixl, rid = _prepay(tmp_path)
+    ironxl.amend(ixl, {"region_policies": {rid: {"date_order": "dmy"}}})         # no approval overrides the data
+    src = _csv(tmp_path / "pp.csv", "Supplier,Description,Invoice Amount,Start Date,End Date\n"
+                                    "Aviva,Insurance,13200,13/07/2026,2027-06-30\n"
+                                    "Microsoft,Licences,6600,10/13/2026,2027-09-30\n"
+                                    "Landlord,Rent,15000,1 Dec 2026,02/03/2027\n")
+    p = ironxl.plan(ixl, [src], period="2026")
+    es = [e for e in p.exceptions if e.id.startswith("date-")]
+    assert [e.id for e in es] == ["date-conflict-pp"] and "'13/07/2026'" in es[0].message and \
+        "'10/13/2026'" in es[0].message and es[0].proposal is None, [e.message for e in es]
+    assert _serials(p, ["D4", "D5", "E6", "E4", "D6"]) == [None, None, None, _day(2027, 6, 30), _day(2026, 12, 1)]
+
+
+def test_a_two_digit_year_and_a_day_the_calendar_lacks_are_no_dates(tmp_path):
+    ixl, rid = _prepay(tmp_path)
+    src = _csv(tmp_path / "pp.csv", "Supplier,Description,Invoice Amount,Start Date,End Date\n"
+                                    "Aviva,Insurance,13200,01/07/26,30/06/2027\n"
+                                    "Microsoft,Licences,6600,31/02/2026,2027-09-30\n"
+                                    "Landlord,Rent,15000,01/12/2026,28/02/2027\n")
+    p = ironxl.plan(ixl, [src], period="2026")
+    assert _serials(p, ["D4", "D5", "D6", "E4"]) == [None, None, _day(2026, 12, 1), _day(2027, 6, 30)]
+    bad = sorted(c for e in p.exceptions if e.kind == "invalid_value" for c in e.refs)
+    assert bad == ["Prepayments!D4", "Prepayments!D5"], [e.message for e in p.exceptions]

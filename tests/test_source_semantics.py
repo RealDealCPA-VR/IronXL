@@ -128,7 +128,7 @@ def test_years_in_notes_neither_set_nor_follow_the_period(tmp_path, note, kept):
 
 
 # --- field types ----------------------------------------------------------------------------------------------
-def test_date_input_fields_are_refused_not_blanked_as_invalid(tmp_path):
+def test_date_input_fields_take_the_source_dates(tmp_path):
     wb = Workbook()
     ws = wb.active
     ws.title = "TB"
@@ -142,9 +142,20 @@ def test_date_input_fields_are_refused_not_blanked_as_invalid(tmp_path):
     src = G.write_csv(tmp_path / "d.csv", ["Account", "Date", "Balance"],
                       [["Cash", "2026-01-03", "10"], ["Bank", "2026-01-04", "20"], ["AR", "2026-01-05", "30"]])
     p = ironxl.plan(tmp_path / "r.ixl", [src], period="2026")
-    assert p.bindings[0].field_map == {"balance": "Balance"}
-    assert any(e.kind == "unsupported" and "Date" in e.message for e in p.exceptions)
-    assert not any(e.kind == "invalid_value" for e in p.exceptions)
+    assert p.bindings[0].field_map == {"date": "Date", "balance": "Balance"}
+    assert not any(e.kind in ("unsupported", "invalid_value") for e in p.exceptions)
+    from ironxl.writer.recreate import execute
+    execute(p, p._bundle, tmp_path / "o.xlsx", overwrite=True, allow_partial=True)
+    assert [(o["value"], o["type"]) for o in p.operations if o["op"] == "set_value" and o["col"] == 2] == [
+        (f"2026-01-0{d}", "date") for d in (3, 4, 5)]
+    assert [r[0].value for r in openpyxl.load_workbook(tmp_path / "o.xlsx")["TB"]["B3:B5"]] == [
+        dt.datetime(2026, 1, d) for d in (3, 4, 5)]
+
+    def shift(ops, pl):             # a date written a day out: the independent reading says so
+        _ready(pl)
+        next(o for o in ops if o["op"] == "set_value" and o["cell"] == "B4")["value"] = "2026-01-05"
+    rec = _forged(tmp_path, p, shift)
+    assert rec.status == "fail" and any("TB!B4" in i and "2026-01-04" in i for i in rec.items), rec.items
 
 
 # --- source files ---------------------------------------------------------------------------------------------
@@ -2273,3 +2284,103 @@ def test_a_series_shifts_by_the_plans_delta_in_each_labels_own_unit(tmp_path):
     assert got == {"Nov": "Accounts Feb 2026", "Dec": "Accounts Mar 2026"}, [e.message for e in p.exceptions]
     p, got = book([("Q3", "Sales Q3 2025"), ("Q4", "Sales Q4 2025")], "Jan 2026")
     assert got == {} and {e.id for e in p.exceptions if e.kind == "period"} >= {"relabel-Q3!A1", "relabel-Q4!A1"}
+
+
+def _dated(tmp_path, title, b2, period):
+    """A title, an 'As at' date in B2 and a records region fed by a CSV, planned for ``period``: (plan, {cell: op})."""
+    wb = Workbook()
+    for r in [[title], ["As at", b2], [], ["Supplier", "Amount"], ["Aviva", 100], ["Sage", 50], ["Total", "=SUM(B5:B6)"]]:
+        wb.active.append(r)
+    wb.active["B2"].number_format = "dd/mm/yyyy"
+    wb.save(tmp_path / "w.xlsx")
+    ironxl.learn(tmp_path / "w.xlsx", out=tmp_path / "w.ixl")
+    p = ironxl.plan(tmp_path / "w.ixl", [G.write_csv(tmp_path / "p.csv", ["Supplier", "Amount"],
+                                                       [["Aviva", 110], ["Sage", 55]])], period=period)
+    return p, {o["cell"]: (o["value"], o["type"]) for o in p.operations if o["op"] == "set_value" and o["row"] < 3}
+
+
+def test_a_period_end_date_cell_rolls_once_approved_and_is_written_as_a_date_in_its_own_format(tmp_path):
+    from ironxl.writer.recreate import execute
+    p, got = _dated(tmp_path, "Prepayments schedule", dt.date(2025, 12, 31), "2026")    # no year but the date's
+    e = next(e for e in p.exceptions if e.kind == "stale_constant")
+    assert p.status == "review" and got == {} and e.proposal == {
+        "rule": "role_overrides", "role_overrides": {"Sheet!B2": "assumption"},
+        "options": {"Sheet!B2": ["assumption", "period_date"]}}, [x.message for x in p.exceptions]
+    ironxl.amend(tmp_path / "w.ixl", {"role_overrides": {"Sheet!B2": "period_date"}})
+    p = ironxl.plan(tmp_path / "w.ixl", [tmp_path / "p.csv"], period="2026")
+    got = {o["cell"]: (o["value"], o["type"]) for o in p.operations if o["op"] == "set_value" and o["row"] < 3}
+    assert p.status == "ready" and got == {"B2": ("2026-12-31", "date")}, [e.message for e in p.exceptions]
+    execute(p, p._bundle, tmp_path / "o.xlsx", overwrite=True)
+    cell = openpyxl.load_workbook(tmp_path / "o.xlsx")["Sheet"]["B2"]
+    assert (cell.value, cell.number_format) == (dt.datetime(2026, 12, 31), "dd/mm/yyyy")
+    with pytest.raises(Exception, match="not in \\['assumption', 'period_date'\\]"):
+        ironxl.amend(tmp_path / "w.ixl", {"role_overrides": {"Sheet!B2": "input"}})
+
+
+def test_a_loan_start_on_the_first_of_january_is_kept_for_review_not_rolled(tmp_path):
+    p, got = _dated(tmp_path, "Loan schedule FY2025", dt.date(2025, 1, 1), "2026")
+    e = next(e for e in p.exceptions if e.kind == "stale_constant")
+    assert p.status == "review" and "B2" not in got and e.refs == ["Sheet!B2"] and e.proposal["options"] == {
+        "Sheet!B2": ["assumption", "period_date"]}, [x.message for x in p.exceptions]
+
+
+@pytest.mark.parametrize("period,a1,b2", [
+    ("Dec 2026", "Aged creditors report as at 31 December 2026", "2026-12-31"),      # a month-end: the period's end
+    ("Nov2026", "Aged creditors report as at 30 November 2026", "2026-11-30"),
+    ("2026", "Aged creditors report as at 30 November 2026", "2026-11-30")])
+def test_a_dated_title_and_its_as_at_cell_move_to_the_period_given(tmp_path, period, a1, b2):
+    p, got = _dated(tmp_path, "Aged creditors report as at 30 November 2025", dt.date(2025, 11, 30), period)
+    assert p.status == "ready" and got == {"A1": (a1, "text"), "B2": (b2, "date")}, [e.message for e in p.exceptions]
+
+
+def test_a_mid_month_date_marking_the_period_is_review_under_a_month_plan(tmp_path):
+    p, got = _dated(tmp_path, "Report as at 15 November 2025", dt.date(2025, 11, 15), "Dec 2026")
+    assert got == {} and {e.id for e in p.exceptions if e.severity == "review"} >= {
+        "relabel-Sheet!A1", "period-date-Sheet!B2"}, [e.message for e in p.exceptions]
+    p, got = _dated(tmp_path, "Report as at 15 November 2025", dt.date(2025, 11, 15), "2026")    # a year: exact
+    assert got == {"A1": ("Report as at 15 November 2026", "text"), "B2": ("2026-11-15", "date")}
+
+
+@pytest.mark.parametrize("label,period,want", [("Balance at 28 Feb 2025", "2026", "Balance at 28 Feb 2026"),
+                                               ("Balance at 29 February 2024", "2025", "Balance at 28 February 2025"),
+                                               ("Balance at 28-Feb-2027", "2028", "Balance at 29-Feb-2028"),
+                                               ("Balance at 2027-02-28", "2028", "Balance at 2028-02-29")])
+def test_a_month_end_in_a_label_stays_a_month_end(tmp_path, label, period, want):
+    p, vals = _book(tmp_path, [[label], [], ["Account", "Amount"], ["Rent", 10], ["Travel", 20]],
+                    [["Account", "Amount"], ["Rent", 11], ["Travel", 21]], period=period)
+    assert vals["A1"] == want, [e.message for e in p.exceptions]
+
+
+def test_dates_the_region_keeps_are_compared_as_calendar_dates(tmp_path):
+    wb = Workbook()
+    for r in [["Trial balance FY2025"], [], ["Account", "Amount"], ["Rent", 10], ["Travel", 20]]:
+        wb.active.append(r)
+    inv = wb.create_sheet("Invoices")
+    for r in [["Open invoices FY2025"], [], ["Invoice", "Invoice Date", "Amount"],
+              ["INV-1", dt.date(2025, 11, 12), 40], ["INV-2", dt.date(2025, 10, 15), 30], ["Total", None, "=SUM(C4:C5)"]]:
+        inv.append(r)
+    for r in (4, 5):
+        inv.cell(r, 2).number_format = "dd/mm/yyyy"
+    wb.save(tmp_path / "w.xlsx")
+    ironxl.learn(tmp_path / "w.xlsx", out=tmp_path / "w.ixl")
+    rid = next(g["id"] for g in ironxl.inspect(tmp_path / "w.ixl")["regions"] if g["sheet"] == "Invoices")
+    ironxl.amend(tmp_path / "w.ixl", {"region_policies": {rid: {"source": "none"}}})
+    p = ironxl.plan(tmp_path / "w.ixl", [G.write_csv(tmp_path / "tb_2026.csv", ["Account", "Amount"],
+                                                       [["Rent", 11], ["Travel", 21]])], period="2026")
+    rec = _forged(tmp_path, p, lambda ops, pl: _ready(pl))       # its kept values are review; their dates stay
+    assert not any("values stay" in i for i in rec.items), rec.items
+
+
+def test_the_independent_reading_of_dates(tmp_path):
+    from ironxl.verify.sources import date_order, to_date
+    assert date_order(["14/11/2026", "05/08/2026", "2026-10-02"]) == "dmy" and date_order(["11/14/2026"]) == "mdy"
+    assert date_order(["13/01/2026", "01/13/2026"]) is False and date_order(["01/02/2026", "1 Nov 2026"]) is None
+    when = dt.datetime(2026, 11, 1)
+    assert {to_date(v)[0] for v in ("2026-11-01", "1 Nov 2026", "01-Nov-2026", "1 November 2026", "Nov 1, 2026",
+                                     "November 1 2026", dt.date(2026, 11, 1))} == {when}
+    assert to_date("01/11/2026", "dmy")[0] == when == to_date("11/01/2026", "mdy")[0]
+    assert to_date("2026-11-01T13:30:00")[0] == dt.datetime(2026, 11, 1, 13, 30)
+    for bad, order in (("01/11/2026", None), ("01/11/26", "dmy"), ("31/02/2026", "dmy"), ("1 Nov 26", None),
+                       ("45231", None), (45231, None)):
+        assert to_date(bad, order) == (None, False), bad
+    assert to_date("") == (None, True)

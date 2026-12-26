@@ -77,6 +77,9 @@ def detect_period(model: WorkbookModel, regions: list[Region]) -> PeriodInfo:
                 found[f"{sd.name}!{cell_name(r, c)}"] = ys
                 if label:
                     years.update(ys)
+            elif ci.kind == "d" and label and (sd.name, r) not in header_rows and hasattr(ci.value, "month") and \
+                    (ci.value.month, ci.value.day) in ((1, 1), (12, 31)):     # 'Period end' 31/12/2025: FY2025
+                years.update([str(ci.value.year)])
     if not years:
         return PeriodInfo()
     top = max(years)

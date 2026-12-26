@@ -1412,7 +1412,8 @@ def test_a_roll_within_the_year_leaves_kept_constants_and_unfed_inputs_for_revie
     c = _checks(_forge(tmp_path, plan, "q2", lambda ops: None))["historical_provenance"]
     # the opening balance: a region's input no data feeds; the limit: a typed number outside every region
     assert sorted(i.split(":")[0] for i in c.items if "kept from the reference" in i) == ["CF!B10", "CF!B4"], c.items
-    assert any("CF!B2: a 'd' period cell is not rolled to Q2 2026" in i for i in c.items) == dated, c.items
+    assert any("CF!B2: period date 2026-01-05 where 2026-01-05 does not mark the start or end of a period: left for "
+               "review" in i for i in c.items) == dated, c.items
 
 
 def test_an_error_over_an_input_the_plan_declares_missing_is_left_for_review(tmp_path):
@@ -1719,3 +1720,129 @@ def test_a_new_category_needs_a_line_where_the_readers_break_down_every_category
     c = _checks(_forge(tmp_path, plan, "nw", northwind))["placement"]
     hit = [i for i in c.items if "new category 'Northwind'" in i]
     assert len(hit) == (0 if readers == "some" else 1), c.items
+
+
+def _aged(d, title, as_at, period, label="As at"):
+    """An aged-creditors sheet titled with the date it is as at, that date typed in B2; the new period's invoices."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "AP"
+    ws["A1"], ws["A2"], ws["B2"] = title, label, as_at
+    ws["B2"].number_format = "dd/mm/yyyy"
+    ws.append([])
+    ws.append(["Invoice", "Supplier", "Amount"])
+    for r in [("INV-1", "Acme", 5100), ("INV-2", "Brightline", 2040), ("INV-3", "Cobalt", 960)]:
+        ws.append(list(r))
+    ws.append(["Total", None, "=SUM(C5:C7)"])
+    wb.save(d / "ref.xlsx")
+    ironxl.learn(d / "ref.xlsx", out=d / "b.ixl")
+    (d / "d.csv").write_text("Invoice,Supplier,Amount\nINV-1,Acme,5200\nINV-2,Brightline,2140\nINV-3,Cobalt,860\n")
+    plan = ironxl.plan(d / "b.ixl", [d / "d.csv"], period=period)
+    _ready(plan)
+    return plan
+
+
+def _dating(title, as_at):
+    """Write A1 and B2 as given (None: left as the reference has it)."""
+    def mutate(ops):
+        ops[:] = [o for o in ops if (o.get("sheet"), o.get("cell")) not in (("AP", "A1"), ("AP", "B2"))]
+        if title:
+            ops.append({"op": "set_value", "sheet": "AP", "row": 1, "col": 1, "cell": "A1", "value": title,
+                        "type": "text", "reason": "period"})
+        if as_at:
+            ops.append({"op": "set_value", "sheet": "AP", "row": 2, "col": 2, "cell": "B2", "value": as_at,
+                        "type": "date", "reason": "period"})
+    return mutate
+
+
+@pytest.mark.parametrize("title,as_at,status", [
+    ("Aged creditors report as at 30 November 2026", "2026-12-31T00:00:00", "fail"),    # the month moved, not the day
+    ("Aged creditors report as at 31 December 2026", "2026-12-31T00:00:00", "pass"),
+    ("Aged creditors report as at 31 December 2026", None, "fail"),                      # B2 left at last year's
+    ("Aged creditors report as at 31 December 2026", "2026-11-30T00:00:00", "fail"),
+    ("Aged creditors report as at 2026-12-31", "2026-12-31T00:00:00", "fail"),           # the date's form changed
+    ("Aged creditors report as at 31 Dec 2026", "2026-12-31T00:00:00", "fail")])
+def test_a_month_end_in_a_title_becomes_the_month_end_of_the_plans_month(tmp_path, title, as_at, status):
+    import datetime as dt
+    plan = _aged(tmp_path, "Aged creditors report as at 30 November 2025", dt.date(2025, 11, 30), "Dec 2026")
+    rep = _forge(tmp_path, plan, "dec", _dating(title, as_at))
+    c = _checks(rep)["historical_provenance"]
+    assert c.status == status, c.items
+    assert status == "fail" or _sound(rep), [(x.id, x.items) for x in rep.checks if x.status != "pass"]
+
+
+@pytest.mark.parametrize("label,b2,approved,as_at,status", [
+    ("Period end", (2025, 12, 31), False, None, "warn"),                     # may mark the period: not established
+    ("Period end", (2025, 12, 31), True, "2026-12-31T00:00:00", "pass"),     # approved a period date: rolled
+    ("Period end", (2025, 12, 31), True, None, "fail"),                      # approved, last year's date kept
+    ("Period end", (2025, 12, 31), True, "2026-12-30T00:00:00", "fail"),
+    ("Period end", (2025, 12, 31), False, "2026-12-31T00:00:00", "fail"),    # rolled with no approval
+    ("Loan start", (2025, 1, 1), False, None, "warn"),                       # a loan's start: kept, for review
+    ("Loan start", (2025, 1, 1), False, "2026-01-01T00:00:00", "fail"),
+    ("Loan start", (2025, 1, 1), "assumption", None, "pass")])                # approved to carry over
+def test_a_year_end_date_cell_rolls_only_when_approved_as_a_period_date(tmp_path, label, b2, approved, as_at,
+                                                                         status):
+    import datetime as dt
+    plan = _aged(tmp_path, "Prepayments schedule", dt.date(*b2), "2026", label=label)
+    assert plan._bundle.blueprint.period.reference == "2025"
+    if approved:
+        plan._bundle.blueprint.rules.role_overrides["AP!B2"] = "period_date" if approved is True else approved
+    rep = _forge(tmp_path, plan, "y", _dating(None, as_at))
+    c = _checks(rep)["historical_provenance"]
+    assert c.status == status, c.items
+    assert status != "pass" or _sound(rep), [(x.id, x.items) for x in rep.checks if x.status != "pass"]
+    if status == "warn":
+        assert any(i.startswith("AP!B2:") and "may mark the period: left for review" in i for i in c.items), c.items
+
+
+@pytest.mark.parametrize("title,status", [(None, "warn"), ("Cash position at 15 December 2025", "fail")])
+def test_a_mid_month_date_under_a_month_plan_is_not_established(tmp_path, title, status):
+    import datetime as dt
+    plan = _aged(tmp_path, "Cash position at 15 November 2025", dt.date(2025, 11, 15), "Dec 2025")
+    c = _checks(_forge(tmp_path, plan, "m", _dating(title, None)))["historical_provenance"]
+    assert c.status == status, c.items
+    if status == "warn":
+        assert any("does not mark the start or end of a period" in i for i in c.items), c.items
+
+
+@pytest.mark.parametrize("was,period,right,wrong", [
+    ("29 February 2024", "2025", "28 February 2025", "1 March 2025"),
+    ("28 February 2025", "2026", "28 February 2026", "27 February 2026"),
+    ("28 February 2027", "2028", "29 February 2028", "28 February 2028")])     # a month-end stays a month-end
+def test_a_february_month_end_rolls_to_the_months_last_day(tmp_path, was, period, right, wrong):
+    import datetime as dt
+    d0 = dt.datetime.strptime(was, "%d %B %Y").date()
+    for name, title, ok in (("right", right, True), ("wrong", wrong, False)):
+        sub = tmp_path / name
+        sub.mkdir()
+        plan = _aged(sub, f"Balance sheet as at {was}", d0, period)
+        as_at = dt.datetime.strptime(right, "%d %B %Y").isoformat()
+        rep = _forge(sub, plan, "feb", _dating(f"Balance sheet as at {title}", as_at))
+        c = _checks(rep)["historical_provenance"]
+        assert c.status == ("pass" if ok else "fail"), (name, c.items)
+
+
+def test_a_date_read_from_data_is_written_as_a_date_and_verifies(tmp_path):
+    import datetime as dt
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Prepayments"
+    ws["A1"] = "Prepayments 2025"
+    ws.append([])
+    ws.append(["Supplier", "Amount", "Start Date"])
+    for r in [("Aviva", 12000, dt.date(2025, 7, 1)), ("Microsoft", 6000, dt.date(2025, 10, 1)),
+              ("Sage", 2400, dt.date(2025, 4, 1))]:
+        ws.append(list(r))
+        ws.cell(ws.max_row, 3).number_format = "dd/mm/yyyy"
+    ws.append(["Total", "=SUM(B4:B6)"])
+    wb.save(tmp_path / "ref.xlsx")
+    ironxl.learn(tmp_path / "ref.xlsx", out=tmp_path / "b.ixl")
+    (tmp_path / "d.csv").write_text("Supplier,Amount,Start Date\nAviva,13200,01/07/2026\nMicrosoft,6000,01/10/2026\n"
+                                    "Sage,2400,15/04/2026\n")       # day first: 15 is no month
+    plan = ironxl.plan(tmp_path / "b.ixl", [tmp_path / "d.csv"], period="2026")
+    _ready(plan)
+    rep = _forge(tmp_path, plan, "dates", lambda ops: None)
+    out = openpyxl.load_workbook(tmp_path / "dates.xlsx")["Prepayments"]
+    assert out["C4"].value == dt.datetime(2026, 7, 1)          # the data's date, kept a date
+    assert _checks(rep)["planned_values"].status == "pass", _checks(rep)["planned_values"].items
+    assert _sound(rep), [(x.id, x.items) for x in rep.checks if x.status != "pass"]    # nor a stale or period date

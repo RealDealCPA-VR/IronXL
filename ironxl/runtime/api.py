@@ -33,7 +33,8 @@ from .trace import emit
 
 ALLOWED = {"expansion": {"none", "proposed", "authorized"}, "absence": {"flag", "zero", "remove", "carryforward"},
            "historical": {"rollforward", "retain", "clear"}, "null_policy": {"flag", "zero", "default"},
-           "duplicates": {"conflict", "sum"}, "source": {"none"}, "empty": {"allowed"}}
+           "duplicates": {"conflict", "sum"}, "source": {"none"}, "empty": {"allowed"},
+           "date_order": {"dmy", "mdy"}}
 
 
 # --- learn ---------------------------------------------------------------------------------------
@@ -413,9 +414,11 @@ def validate_rules(bp: Blueprint, rules: Rules) -> None:
             problems.append(f"key_fields: unknown region {rid}" if rid not in ids else
                             f"key_fields.{rid}: expected a list of the region's field ids")
     cells = {f"{c.sheet}!{c.ref}" for c in bp.cells} if rules.role_overrides else set()
-    for cell in rules.role_overrides:
+    for cell, role in rules.role_overrides.items():
         if cell not in cells:
             problems.append(f"role_overrides: {cell} is not a cell of this blueprint (write it as Sheet!A1)")
+        elif role not in ("assumption", "period_date"):
+            problems.append(f"role_overrides.{cell}: {role!r} not in ['assumption', 'period_date']")
     for rid, fb in rules.field_bindings.items():
         if rid not in ids or not isinstance(fb, dict):
             problems.append(f"field_bindings: unknown region {rid}" if rid not in ids else

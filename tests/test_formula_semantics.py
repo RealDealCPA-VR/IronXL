@@ -373,8 +373,8 @@ def test_structured_references_become_the_tables_a1_ranges():
     from ironxl.formulas.engine_form import TableDef, engine_formula
     t = {"ORDERS": TableDef("Orders", "O's", 2, 1, 8, 4, 1, 1, ("Order", "Qty", "Unit Price", "A]b"))}
 
-    def a1(f, sheet="O's", row=4):
-        return engine_formula(f, sheet, row, t)
+    def a1(f, sheet="O's", row=4, col=4):
+        return engine_formula(f, sheet, row, t, col)
 
     assert a1("Orders[[#This Row],[Qty]]*[@[Unit Price]]") == "'O''s'!$B$4*'O''s'!$C$4"
     assert a1("SUM(Orders[Qty])+COUNTA(Orders[#All])+SUM(Orders[[Qty]:[Unit Price]])") == \
@@ -406,3 +406,14 @@ def test_the_evaluator_reads_structured_references_through_the_sources_tables():
     assert Evaluator(Book()).value("S", 3, 3) == (2 + 3 + 4) * 3
     with pytest.raises(Unverifiable):           # without the tables: refused, never guessed
         Evaluator(type("NoTables", (Book,), {"table_defs": None})()).value("S", 3, 3)
+
+
+def test_an_unqualified_this_row_reference_belongs_to_the_table_holding_the_cell():
+    # two tables on the same rows: [@Qty] in I3 is Actual's G3, not Budget's B3
+    from ironxl.formulas.engine_form import TableDef, engine_formula
+    t = {"BUDGET": TableDef("Budget", "S", 2, 1, 5, 4, 1, 0, ("Item", "Qty", "Price", "Amount")),
+         "ACTUAL": TableDef("Actual", "S", 2, 6, 5, 9, 1, 0, ("Item", "Qty", "Price", "Amount"))}
+    assert engine_formula("[@Qty]*[@Price]", "S", 3, t, 9) == "'S'!$G$3*'S'!$H$3"
+    assert engine_formula("[@Qty]*[@Price]", "S", 3, t, 4) == "'S'!$B$3*'S'!$C$3"
+    for col in (5, None):                     # between the tables; the cell's column unknown
+        assert engine_formula("[@Qty]", "S", 3, t, col) is None

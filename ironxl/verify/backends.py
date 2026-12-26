@@ -466,8 +466,8 @@ def _engine_copy(path: Path, tmp: Path) -> Path:
             if not f.text:
                 continue
             at = f.getparent().get("r")
-            row = split_cell(at)[0] if at and f.get("t") != "shared" else None    # a shared formula has no one row
-            new = engine_formula(f.text, name, row, tables)
+            row, col = split_cell(at) if at and f.get("t") != "shared" else (None, None)    # a shared formula: no one cell
+            new = engine_formula(f.text, name, row, tables, col)
             if new is None and double_negation(f.text):
                 raise ValueError(f"{name}!{at}: a double negation the engine would read wrongly")
             if new is not None and new != f.text:

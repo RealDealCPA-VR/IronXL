@@ -14,6 +14,7 @@ the exact operations executed. Three layers enforce that:
 from __future__ import annotations
 
 import json
+from datetime import datetime
 import re
 from pathlib import Path
 
@@ -51,7 +52,8 @@ _OP_REQUIRED = {
     "fill_formula": {"sheet", "row", "col"},
     "link_formula": {"sheet", "row", "col", "from_row", "target_row"},
 }
-VALUE_TYPES = {"number", "text", "blank", "bool"}
+VALUE_TYPES = {"number", "text", "blank", "bool", "date"}
+_ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?)?")    # a date op's value
 _TOP: dict[str, tuple] = {
     "schema_version": _STR, "plan_id": _STR, "created": _STR, "engine": _STR, "policy": _STR, "status": _STR,
     "blueprint_path": _STR, "blueprint_id": _STR, "blueprint_version": _INT, "blueprint_sha256": _STR,
@@ -136,7 +138,16 @@ def _validate_op(op) -> list[str]:
         out.append(f"set_value.type {op.get('type')!r} not in {sorted(VALUE_TYPES)}")
     if kind == "set_value" and op.get("type") == "blank" and op.get("value") is not None:
         out.append("set_value: blank with a value")
+    if kind == "set_value" and op.get("type") == "date" and not _valid_date(op.get("value")):
+        out.append(f"set_value: date value {op.get('value')!r} is not an ISO date 'YYYY-MM-DD[THH:MM:SS]'")
     return out
+
+
+def _valid_date(v) -> bool:
+    try:
+        return isinstance(v, str) and bool(_ISO_DATE.fullmatch(v)) and bool(datetime.fromisoformat(v))
+    except ValueError:
+        return False
 
 
 def load_plan_json(path: str | Path) -> Plan:

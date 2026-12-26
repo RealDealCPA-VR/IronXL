@@ -794,3 +794,13 @@ def test_amend_accepts_and_merges_an_empty_region_approval_and_refuses_a_bad_val
     api.amend(bp, {"region_policies": {rid: {"empty": "allowed"}}})
     b = api.amend(bp, {"region_policies": {rid: {"duplicates": "sum"}}})          # merged, not replaced
     assert b.blueprint.rules.region_policies[rid] == {"empty": "allowed", "duplicates": "sum"}
+
+
+def test_amend_accepts_a_date_order_of_dmy_or_mdy_only(tmp_path):
+    bp, rid, _f = _two_input_fields(tmp_path)
+    for bad in ("ymd", "DMY", 1):
+        with pytest.raises(InvalidInputError, match="date_order"):
+            api.amend(bp, {"region_policies": {rid: {"date_order": bad}}})
+    for ok in ("dmy", "mdy"):
+        b = api.amend(bp, {"region_policies": {rid: {"date_order": ok}}})
+        assert b.blueprint.rules.region_policies[rid]["date_order"] == ok

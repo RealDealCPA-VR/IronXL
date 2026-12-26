@@ -15,6 +15,7 @@ Anything that cannot be remapped with certified semantics raises UnsupportedOper
 from __future__ import annotations
 
 import bisect
+import datetime as dt
 import functools
 import io
 import re
@@ -230,6 +231,8 @@ class Patcher:
         elif vtype == "bool":
             cel.set("t", "b")
             etree.SubElement(cel, q("v")).text = "1" if value else "0"
+        elif vtype == "date":           # 'YYYY-MM-DD' (or with 'THH:MM:SS'): a serial in the cell's own format
+            etree.SubElement(cel, q("v")).text = self._serial(value)
         elif vtype == "text":
             _inline_text(cel, str(value))
         else:
@@ -237,6 +240,18 @@ class Patcher:
         self.touch(self.sheets[sheet]["part"])
         self.log.cells_written += 1
         self.log.changed_cells.add((sheet, r, c))
+
+    def _serial(self, value: str) -> str:
+        """An ISO date (and time) as this workbook's date serial (its 1900 or 1904 date system)."""
+        when = dt.datetime.fromisoformat(value)
+        pr = self.tree(self.wb_part).find(q("workbookPr"))
+        base = dt.datetime(1904, 1, 1) if pr is not None and pr.get("date1904") in ("1", "true") else \
+            dt.datetime(1899, 12, 30)
+        if when < dt.datetime(1900, 3, 1) or when.tzinfo is not None:      # Excel's 1900 leap year; no time zones
+            raise UnsupportedOperationError(f"date {value!r} cannot be written exactly")
+        d = when - base
+        return str(d.days) if not d.seconds and not d.microseconds else repr(d.days + d.seconds / 86400 +
+                                                                              d.microseconds / 864e8)
 
     @_refuse_unparsed
     def set_formula(self, sheet: str, r: int, c: int, formula: str, style_from: tuple[int, int] | None = None):

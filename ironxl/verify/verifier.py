@@ -19,6 +19,7 @@ A run is ``verified`` only if all three are verified. Anything not independently
 """
 from __future__ import annotations
 
+import calendar
 import datetime as dt
 import functools
 import io
@@ -39,7 +40,7 @@ from ..formulas.engine_form import engine_formula
 from ..formulas.evaluator import ENGINE_NAME, ENGINE_VERSION, CircularReference, Evaluator, Unverifiable
 from ..formulas.graph import UNREPEATABLE_FUNCS, DependencyGraph, analyse_formula
 from ..formulas.references import cell_name, split_cell
-from ..inventory.cells import _style_key, load_model
+from ..inventory.cells import _style_key, load_model, to_serial
 from ..inventory.package import inventory_package
 from ..ir.bundle import Bundle
 from ..ir.plan_integrity import PlanIntegrityError, check_seal
@@ -362,6 +363,8 @@ def verify(output_path: str | Path, plan: Plan, bundle: Bundle, *, run_id: str |
         sheet, a1 = ref.rsplit("!", 1)
         pr, pc = split_cell(a1)
         may_set.add((sheet, fmap(sheet, pr), pc))
+    if plan.params.get("period"):      # a date marking the period (rule E3; its value checked in historical)
+        may_set |= {(sheet, fmap(sheet, r), c) for sheet, r, c in _period_marks(bundle.blueprint, ref_model)}
     for k, rs in inserted.items():     # a new row: where its region's records hold data (keys, labels, inputs...)
         reg = regions.get(struct_ops[k].get("region_id") or "")
         may_set |= {(struct_ops[k]["sheet"], r, f.col) for r in rs for f in (reg.fields if reg else ())
@@ -389,6 +392,7 @@ def verify(output_path: str | Path, plan: Plan, bundle: Bundle, *, run_id: str |
     def replaced(reg) -> bool:         # a list replaced whole: none of the region's reference rows survives
         return reg is not None and all(fmap(reg.sheet, rr.row) is None for rr in reg.rows)
     record_rows = {(reg.sheet, rr.row) for reg in regions.values() if reg.kind == "records" for rr in reg.rows}
+    date_cols = {(reg.sheet, f.col) for reg in regions.values() for f in reg.fields if f.dtype == "date"}
     for (sheet, r, c), o in planned.items():
         oc = out_model.get(sheet, r, c)
         loc = f"{sheet}!{cell_name(r, c)}"
@@ -397,8 +401,9 @@ def verify(output_path: str | Path, plan: Plan, bundle: Bundle, *, run_id: str |
             if t == "blank":
                 if oc is not None and oc.kind != "blank":
                     value_fail.append(f"{loc}: expected blank (unknown), found {oc.value!r}")
-            elif t == "number":
-                if oc is None or oc.kind != "n" or _dec(oc.value) != Decimal(o["value"]):
+            elif t == "number":         # a date field's date: its serial number, written as a date (rule D)
+                if oc is None or (_dec(oc.value) if oc.kind == "n" else _dec(to_serial(oc.value, out_model.date1904))
+                                  if oc.kind == "d" and (sheet, c) in date_cols else None) != Decimal(o["value"]):
                     value_fail.append(f"{loc}: expected {o['value']}, found {None if oc is None else oc.value!r}")
             elif t == "text":
                 if oc is None or oc.kind == "f":
@@ -409,6 +414,14 @@ def verify(output_path: str | Path, plan: Plan, bundle: Bundle, *, run_id: str |
             elif t == "bool":
                 if oc is None or oc.value is not (o["value"] == "true"):
                     value_fail.append(f"{loc}: expected {o['value']}, found {None if oc is None else oc.value!r}")
+            elif t == "date":
+                want = dt.datetime.fromisoformat(str(o["value"]))
+                if oc is None or oc.kind != "d" or not isinstance(oc.value, dt.date) or \
+                        (oc.value if isinstance(oc.value, dt.datetime) else dt.datetime.combine(oc.value, dt.time())) \
+                        != want:
+                    value_fail.append(f"{loc}: expected date {o['value']}, found {None if oc is None else oc.value!r}")
+            else:
+                value_fail.append(f"{loc}: a planned value of unknown type {t!r}")
             continue
         ex = out_model.get(sheet, o["from_row"], c) if "from_row" in o else None
         if oc is None or oc.kind != "f":
@@ -1358,7 +1371,7 @@ def _lookup_lines(bp, ref_model, out_model, fmap, region_rows):
         for fs, fr, fc, ci in model.formula_cells():
             if not _READERS.search(ci.formula or "") or _key(fs) == _key(reg.sheet) and fr in skip:
                 continue
-            for crit, rng, rule in lookups(_a1(model, fs, fr, ci.formula)):
+            for crit, rng, rule in lookups(_a1(model, fs, fr, fc, ci.formula)):
                 x = range_box(rng, fs)
                 if not x or _key(x[0]) != _key(reg.sheet) or x[1] > rows[0] or x[2] < rows[-1] or \
                         x[3] != reg.key_col or rule == "row" or rule == "one" and x[4] != x[3]:
@@ -1396,11 +1409,11 @@ def _lookup_lines(bp, ref_model, out_model, fmap, region_rows):
 _READERS = re.compile(r"\b(?:(?:SUM|COUNT|AVERAGE)IFS?|MAXIFS|MINIFS|[VHX]?LOOKUP|MATCH)\s*\(", re.I)  # by name
 
 
-def _a1(model, sheet, row, formula) -> str:
+def _a1(model, sheet, row, col, formula) -> str:
     """``formula`` with its Excel Table structured references as the A1 ranges they denote (as the engines read
     it), so a reader through ``Orders[Account]`` is found like one through ``B4:B9``."""
     f = formula or ""
-    return (engine_formula(f, sheet, row, model.table_defs()) or f) if "[" in f else f
+    return (engine_formula(f, sheet, row, model.table_defs(), col) or f) if "[" in f else f
 
 
 def _respelled(bp, plan, tables, out_model, region_rows, planned) -> list[str]:
@@ -1435,7 +1448,7 @@ def _respelled(bp, plan, tables, out_model, region_rows, planned) -> list[str]:
     for fs, fr, fc, ci in out_model.formula_cells() if cells else ():
         if not _READERS.search(ci.formula or ""):
             continue
-        for _crit, rng, rule in lookups(_a1(out_model, fs, fr, ci.formula)):
+        for _crit, rng, rule in lookups(_a1(out_model, fs, fr, fc, ci.formula)):
             x = range_box(rng, fs)
             for s, r, c, have, text in (it for (sk, col), its in cells.items() if x and _key(x[0]) == sk and
                                         x[3] <= col <= (x[3] if rule == "first" else x[4]) for it in its):
@@ -1453,7 +1466,7 @@ def _named(model, sheet, col, rows) -> tuple[set, bool]:
     for fs, fr, fc, ci in model.formula_cells():
         if not _READERS.search(ci.formula or "") or _key(fs) == _key(sheet) and fr in rows:
             continue
-        for crit, rng, rule in lookups(_a1(model, fs, fr, ci.formula)):
+        for crit, rng, rule in lookups(_a1(model, fs, fr, fc, ci.formula)):
             x = range_box(rng, fs)
             if not x or _key(x[0]) != _key(sheet) or not x[3] <= col <= (x[3] if rule == "first" else x[4]) or \
                     rule == "row" or not any(x[1] <= r <= x[2] for r in rows):
@@ -1510,7 +1523,7 @@ def _renamed_labels(bp, ref_model, out_model, fmap, region_rows):
             return v
         return re.sub(r"\s+", " ", re.sub(r"[^\w]+", " ", v.strip().casefold().replace("&", " and "))).strip()
     for fs, fr, fc, ci in ref_model.formula_cells() if regs else ():
-        for crit, rng, rule in lookups(_a1(ref_model, fs, fr, ci.formula)) if _READERS.search(ci.formula or "") else ():
+        for crit, rng, rule in lookups(_a1(ref_model, fs, fr, fc, ci.formula)) if _READERS.search(ci.formula or "") else ():
             x, c = range_box(rng, fs), row_span(crit[1], fs) if crit[0] == "cell" else None
             cc = ref_model.get(c[0], c[1], c[3]) if c and c[1] == c[2] and c[3] == c[4] else None
             v = name(crit[1]) if crit[0] != "cell" else ... if cc is None or cc.kind == "f" else name(cc.value)
@@ -1518,7 +1531,7 @@ def _renamed_labels(bp, ref_model, out_model, fmap, region_rows):
                 if _key(x[0]) == _key(reg.sheet) and not (_key(fs) == _key(reg.sheet) and fr in rows) and \
                         x[3] <= col <= (x[3] if rule == "first" else x[4]) and \
                         (x[1] in rows if rule == "row" else x[1] <= max(rows) and x[2] >= min(rows)) and \
-                        not (cc is not None and _col_rows(_a1(ref_model, c[0], c[1], cc.formula), c[0], reg.sheet,
+                        not (cc is not None and _col_rows(_a1(ref_model, c[0], c[1], c[3], cc.formula), c[0], reg.sheet,
                                                           col) & rows):
                     looked[(reg.id, col)].add(v)
     for reg, col, rows in regs:
@@ -1552,7 +1565,7 @@ def _cell_readers(model, regs, reg, one, own) -> list[str]:
     cols = (min(f.col for f in reg.fields), max(f.col for f in reg.fields))
     out = []
     for fs, fr, fc, ci in model.formula_cells():
-        text = _a1(model, fs, fr, ci.formula)
+        text = _a1(model, fs, fr, fc, ci.formula)
         if (fs, fr, fc) in links or _key(fs) == _key(reg.sheet) and fr in own or not any(str(r) in text for r in one):
             continue
         for _a, _b, v in _safe_spans(text):
@@ -1794,6 +1807,11 @@ def _historical(plan, bundle, out_model, ref_model, fmap, region_rows, tables) -
                 last = max(last, y * 4 + (v - 1 if k == "Q" else (v - 1) // 3) if tp[0] == "Q" else y * 12 + v - 1)
     unit = {"Q": 4, "M": 12}.get(tp[0]) if tp else None
     step = tp[1] * unit + tp[2] - 1 - last if unit and last >= 0 else None     # periods from the reference's latest
+    axis = not tp or any(len(v) > 1 for v in series.values())
+    dated = {}                       # a date a period label names -> that date for the plan's period (None: untold)
+
+    def roll(d):
+        return _period_date(d, tp, delta, step, axis)
     for ref in bp.period.cells:
         sheet, a1 = ref.rsplit("!", 1)
         r, c = split_cell(a1)
@@ -1802,16 +1820,30 @@ def _historical(plan, bundle, out_model, ref_model, fmap, region_rows, tables) -
             continue            # gone with its row; a comparative header: checked with its data above
         oc = out_model.get(sheet, fr, c)
         got = oc.value if oc is not None else None
+        if ci.kind == "d" and moved and isinstance(ci.value, dt.date):
+            n += 1                          # a period date: the plan's period's own (rule E)
+            old, e = _day(ci.value), roll(_day(ci.value))
+            if e is None or _day(got) != e:
+                (notes if e is None and _day(got) == old else fail).append(
+                    f"{sheet}!{cell_name(fr, c)}: period date {_day(got)} where {old} " + (
+                        "does not mark the start or end of a period: left for review" if e is None else
+                        f"should read {e} for period {tgt}"))
+            else:
+                rolled.append((sheet, r, c))
+            continue
         if ci.kind not in ("s", "n"):
             if moved:
                 notes.append(f"{ref}: a {ci.kind!r} period cell is not rolled to {tgt}: left for review")
             continue
-        was = _periods(ci.value) if ci.kind == "s" else [int(ci.value)] if float(ci.value).is_integer() else []
-        if not any(y in years for y in was):
+        if not any(y in years for y in (_periods(ci.value) if ci.kind == "s" else
+                                        [int(ci.value)] if float(ci.value).is_integer() else [])):
             continue
+        # the dates a label names are checked as dates; its other years, quarters and months as periods
         n += 1
+        dates = [d for *_s, d in _dates(ci.value)] if ci.kind == "s" else []
+        was = _periods(_undate(ci.value)) if ci.kind == "s" else [int(ci.value)]
         want = [y + delta if y in years else y for y in was]
-        have = _periods(got) if ci.kind == "s" and isinstance(got, str) else \
+        have = _periods(_undate(got)) if ci.kind == "s" and isinstance(got, str) else \
             [int(got)] if isinstance(got, (int, float)) and not isinstance(got, bool) and float(got).is_integer() \
             else None
         below = ref_model.get(sheet, r + 1, c)
@@ -1825,7 +1857,21 @@ def _historical(plan, bundle, out_model, ref_model, fmap, region_rows, tables) -
         # axis, a sheet per month, a range 'Jul 2024 - Jun 2025'), whose labels all move by the plan's step from
         # the latest period they name (under a year plan, by its years)
         subs = _subs(ci.value) if ci.kind == "s" else []
-        axis = not tp or any(len(v) > 1 for v in series.values())
+        exp = [roll(d) for d in dates] if moved else dates
+        dated.update(zip(dates, exp))
+        gdates = [d for *_s, d in _dates(got if isinstance(got, str) else "")]
+        if None in exp:                  # a date neither a month's first nor last day under a quarter or month plan
+            if got == ci.value:
+                notes.append(f"{ref}: period label {ci.value!r} names a date that does not mark the start or end of a "
+                             f"period: left for review")
+            else:
+                fail.append(f"{sheet}!{cell_name(fr, c)}: {got!r} where the date in the period label {ci.value!r} "
+                            f"does not mark the start or end of a period: it may not be changed")
+            continue
+        if gdates != exp:
+            fail.append(f"{sheet}!{cell_name(fr, c)}: {got!r} where the period label {ci.value!r} should name "
+                        f"{', '.join(map(str, exp))} for period {tgt}")
+            continue
         if axis and tp and tp[0] != "Y":
             shifted = _shift_subs(subs, step, tp[0])
             if shifted is None or Counter(was) - Counter(y for *_k, y in subs):    # a year outside its periods
@@ -1837,7 +1883,7 @@ def _historical(plan, bundle, out_model, ref_model, fmap, region_rows, tables) -
                     fail.append(f"{sheet}!{cell_name(fr, c)}: {got!r} where the series label {ci.value!r} has no "
                                 f"exact step to {tgt}: it may not be relabelled")
             elif _subs(got if isinstance(got, str) else "") == shifted:
-                rolled += [(sheet, r, c)] if shifted != subs else []
+                rolled += [(sheet, r, c)] if (shifted, exp) != (subs, dates) else []
             else:
                 fail.append(f"{sheet}!{cell_name(fr, c)}: {got!r} where the series label {ci.value!r} should name "
                             + ", ".join(f"{k}{v} {y}" for k, v, y in shifted) + f" for period {tgt}")
@@ -1855,7 +1901,7 @@ def _historical(plan, bundle, out_model, ref_model, fmap, region_rows, tables) -
             continue
         want_subs = subs if axis else [(k, tp[2] if k == tp[0] else (tp[2] - 1) // 3 + 1) for k, _v in subs]
         if have == want and [(k, v) for k, v, _y in _subs(got if isinstance(got, str) else "")] == want_subs:
-            rolled += [(sheet, r, c)] if (want, want_subs) != (was, subs) else []
+            rolled += [(sheet, r, c)] if (want, want_subs, exp) != (was, subs, dates) else []
             continue
         if bp.period.confidence < 0.9 or ci.kind == "s" and below is not None and below.kind == "n" and \
                 (sheet, r, c) not in may and got == ci.value:
@@ -1864,7 +1910,36 @@ def _historical(plan, bundle, out_model, ref_model, fmap, region_rows, tables) -
             continue
         fail.append(f"{sheet}!{cell_name(fr, c)}: {got!r} where the period label {ci.value!r} should name "
                     f"{'/'.join(map(str, want))}" + "".join(f" {k}{v}" for k, v in want_subs) + f" for period {tgt}")
-    notes += _kept_constants(bp, ref_model, out_model, fmap, sv, rolled, mapped)
+    # a typed date outside every region marking the period (a date a period label names; under a year plan the
+    # reference year's first or last day) must hold the plan's period's: left as it was, last period's stands
+    # a reference year's first or last day not approved either way may mark the period or not (a period end, a
+    # loan's start): kept, it is left for review; it may not be changed (cell_parity: no data role)
+    marks, ends = _period_marks(bp, ref_model), set()
+    for (sheet, r, c), d in _loose_dates(bp, ref_model).items() if moved and rp else ():
+        loc, fr = f"{sheet}!{cell_name(r, c)}", fmap(sheet, r)
+        if (sheet, r, c) in marks or d not in (dt.date(rp[1], 1, 1), dt.date(rp[1], 12, 31)) or fr is None or \
+                bp.rules.role_overrides.get(loc) == "assumption":
+            continue
+        got = _day(_value(out_model.get(sheet, fr, c)))
+        (notes if got == d else fail).append(
+            f"{sheet}!{cell_name(fr, c)}: {got} where {d}, the first or last day of {rp[1]}, may mark the period: "
+            + ("left for review (approve it with role_overrides as 'period_date' to roll it, or 'assumption' to keep "
+               "it)" if got == d else "changed without its role approved"))
+        ends.add((sheet, r, c))
+    for (sheet, r, c), d in marks.items():
+        n, fr = n + 1, fmap(sheet, r)
+        e = d if not moved else dated[d] if d in dated else roll(d)
+        got = _day(_value(out_model.get(sheet, fr, c))) if fr else None
+        if fr is None or e == got:
+            continue
+        if e is None:           # its label's date cannot be told for the plan's period
+            (notes if got == d else fail).append(
+                f"{sheet}!{cell_name(fr, c)}: period date {got} where {d} does not mark the start or end of a "
+                "period: " + ("left for review" if got == d else "it may not be changed"))
+        else:
+            fail.append(f"{sheet}!{cell_name(fr, c)}: {got} where the period date {d} should read {e} for "
+                        f"period {tgt}" + (" (last period's date kept)" if got == d else ""))
+    notes += _kept_constants(bp, ref_model, out_model, fmap, sv, rolled, mapped, set(marks) | ends)
     return Check("historical_provenance", "Comparative columns hold data for the period they are labelled with",
                  "fail" if fail else ("warn" if notes else "pass"),
                  f"{n} comparative values checked against their labelled period" +
@@ -1879,7 +1954,7 @@ _SHORT = re.compile(r"(?<![a-z])(?:fy|cy|q[1-4][-']|(?:jan|feb|mar|apr|may|jun|j
 _NUMBERS = re.compile(r"^=?[\d\s.+\-*/^()%]+$")
 
 
-def _kept_constants(bp, ref_model, out_model, fmap, sv, rolled, fed) -> list[str]:
+def _kept_constants(bp, ref_model, out_model, fmap, sv, rolled, fed, marks=()) -> list[str]:
     """Typed numbers and dates outside every region row (or the inputs of a region no data feeds, directly or as
     the mirror of one), under a period label that now names the new period: kept as they were, last period's value
     stands for this one, which nothing establishes unless an approved rule says the cell is an assumption. A label
@@ -1903,7 +1978,8 @@ def _kept_constants(bp, ref_model, out_model, fmap, sv, rolled, fed) -> list[str
         for rr, cc, ci in scope:
             loc, fr = f"{sheet}!{cell_name(rr, cc)}", fmap(sheet, rr)
             oc = out_model.get(sheet, fr, cc) if fr else None
-            if loc in seen or (_key(sheet), rr) in rows and (_key(sheet), rr, cc) not in unfed or loc in labels or (sheet, fr, cc) in sv or oc is None or \
+            if loc in seen or (sheet, rr, cc) in marks or (_key(sheet), rr) in rows and \
+                    (_key(sheet), rr, cc) not in unfed or loc in labels or (sheet, fr, cc) in sv or oc is None or \
                     _numbering(sd, rr, cc) or \
                     oc.kind != ci.kind or text(oc) != text(ci) or bp.rules.role_overrides.get(loc) == "assumption":
                 continue
@@ -1940,6 +2016,12 @@ def _unyear(text) -> str:
             chars[m.start():m.end()] = ["#" if x.isdigit() else x for x in chars[m.start():m.end()]]
             if rx is _SUBS and m.group(2):
                 chars[m.start(2):m.end(2)] = ["@"] + [""] * (m.end(2) - m.start(2) - 1)
+    for a, _b, _d in _dates(text):      # a date's day and year; its month, named in full or short as it was
+        for p in re.finditer(r"\d+(?:st|nd|rd|th)?|[a-z]+", text[a:_b], re.I):
+            w = p.group(0)
+            if w[0].isdigit() or re.fullmatch(_MONTH, w, re.I):
+                chars[a + p.start():a + p.end()] = ["#" if w[0].isdigit() else "@@" if w.lower() in (
+                    m.lower() for m in calendar.month_name) else "@"] + [""] * (p.end() - p.start() - 1)
     return "".join(chars)
 
 
@@ -1971,6 +2053,91 @@ def _subs(text) -> list[tuple[str, int, int | None]]:
         elif m.group(5):
             out.append(("M", int(m.group(5)), int(m.group(0).split("/")[1])))
     return out
+
+
+_DATES = re.compile(
+    rf"(?<![\d/.-])(\d{{1,2}})(?:st|nd|rd|th)?[\s./-]*({_MONTH})\.?[\s./,-]*((?:19|20)\d\d)(?!\d)"
+    rf"|(?<![a-z])({_MONTH})\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?,?\s+((?:19|20)\d\d)(?!\d)"
+    r"|(?<!\d)((?:19|20)\d\d)-(\d{1,2})-(\d{1,2})(?!\d)"
+    r"|(?<![\d/.])(\d{1,2})[/.](\d{1,2})[/.]((?:19|20)\d\d)(?!\d)", re.I)
+
+
+def _loose_dates(bp, ref_model) -> dict[tuple, dt.date]:
+    """The typed dates outside every region's rows and every period label: (sheet, row, col) -> the date."""
+    in_rows = {(_key(rg.sheet), rr.row) for rg in bp.regions for rr in rg.rows}
+    return {(sd.name, r, c): d for sd in ref_model.sheets for (r, c), ci in sd.cells.items()
+            if ci.kind == "d" and (d := _day(ci.value)) and (_key(sd.name), r) not in in_rows
+            and f"{sd.name}!{cell_name(r, c)}" not in bp.period.cells}
+
+
+def _period_marks(bp, ref_model) -> dict[tuple, dt.date]:
+    """Rule E3: the typed dates outside every region that mark the period: a date a period label names, or one
+    approved as a period date (role_overrides 'period_date'). (sheet, row, col) -> the date."""
+    named = set()
+    for ref in bp.period.cells:
+        sheet, a1 = ref.rsplit("!", 1)
+        ci = ref_model.get(sheet, *split_cell(a1))
+        named |= {d for *_s, d in _dates(ci.value)} if ci is not None and ci.kind == "s" else set()
+    return {k: d for k, d in _loose_dates(bp, ref_model).items() if d in named or
+            bp.rules.role_overrides.get(f"{k[0]}!{cell_name(k[1], k[2])}") == "period_date"}
+
+
+def _dates(text) -> list[tuple[int, int, dt.date]]:
+    """The full dates a label names, in order, with their spans: '30 November 2025', '30th Nov 2025', 'November 30,
+    2025', '2025-11-30', '30/11/2025' (day first unless the numbers say otherwise)."""
+    out = []
+    for m in _DATES.finditer(str(text or "")):
+        g = m.groups()
+        try:
+            if g[0]:
+                d = dt.date(int(g[2]), _MONTHS.index(g[1][:3].lower()) + 1, int(g[0]))
+            elif g[3]:
+                d = dt.date(int(g[5]), _MONTHS.index(g[3][:3].lower()) + 1, int(g[4]))
+            elif g[6]:
+                d = dt.date(int(g[6]), int(g[7]), int(g[8]))
+            else:
+                a, b = int(g[9]), int(g[10])
+                d = dt.date(int(g[11]), a, b) if b > 12 else dt.date(int(g[11]), b, a)
+        except ValueError:
+            continue
+        out.append((m.start(), m.end(), d))
+    return out
+
+
+def _undate(text) -> str:
+    """``text`` without the full dates it names."""
+    text = str(text or "")
+    for a, b, _d in reversed(_dates(text)):
+        text = text[:a] + " " + text[b:]
+    return text
+
+
+def _day(v) -> dt.date | None:
+    return v.date() if isinstance(v, dt.datetime) else v if isinstance(v, dt.date) else None
+
+
+def _roll_date(d: dt.date, months: int) -> dt.date | None:
+    """``d`` moved ``months`` months; a month's last day stays its month's last (28 Feb 2027 -> 29 Feb 2028)."""
+    y, m = divmod(d.year * 12 + d.month - 1 + months, 12)
+    last = calendar.monthrange(y, m + 1)[1]
+    if d.day == calendar.monthrange(d.year, d.month)[1]:
+        return dt.date(y, m + 1, last)
+    return dt.date(y, m + 1, d.day) if d.day <= last else None
+
+
+def _period_date(d: dt.date, tp, delta: int, step, series: bool) -> dt.date | None:
+    """A date marking the period, for the plan's period ``tp``. A year plan moves it by the years (rule E1); under a
+    quarter or month plan a month's last day becomes the period's last day and a first day its first day, or, in a
+    series, both move by the plan's step (E2). Any other date cannot be told: None."""
+    if not tp or tp[0] == "Y":
+        return _roll_date(d, 12 * delta)
+    end, first = d.day == calendar.monthrange(d.year, d.month)[1], d.day == 1
+    if not (end or first):
+        return None
+    if series:
+        return _roll_date(d, step * (3 if tp[0] == "Q" else 1)) if step is not None else None
+    m1, m2 = ((tp[2] - 1) * 3 + 1, tp[2] * 3) if tp[0] == "Q" else (tp[2], tp[2])
+    return dt.date(tp[1], m2, calendar.monthrange(tp[1], m2)[1]) if end else dt.date(tp[1], m1, 1)
 
 
 def _shift_subs(subs, step, grain):

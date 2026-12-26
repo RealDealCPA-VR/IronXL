@@ -144,7 +144,7 @@ def build_jobs(model, keys, arrays: bool = False):
         if _DYNAMIC.search(f):
             uncovered[key] = "reference known only at run time"
             continue
-        g = engine_formula(f, s, None if arrays else r, tables)     # as the engine must read it (engine_form)
+        g = engine_formula(f, s, None if arrays else r, tables, c)     # as the engine must read it (engine_form)
         if g is None and double_negation(f):
             uncovered[key] = "double negation (--) the engine would read wrongly"
             continue

@@ -264,7 +264,7 @@ class Evaluator:
         self._stack.add(key)
         f, tables = c.formula, getattr(self.src, "table_defs", None)
         if tables and "[" in f:         # structured references, as the workbook's own tables define them
-            f = engine_formula(f, sheet, row, tables()) or f
+            f = engine_formula(f, sheet, row, tables(), col) or f
         try:
             v = _scalar(self.evaluate(f, sheet))    # a multi-cell result needs implicit intersection
         except RecursionError:

@@ -81,14 +81,17 @@ def _items(spec: str) -> list[str] | None:
     return out
 
 
-def structured_to_a1(text: str, tables: dict[str, TableDef], sheet: str, row: int | None) -> str | None:
+def structured_to_a1(text: str, tables: dict[str, TableDef], sheet: str, row: int | None,
+                     col: int | None = None) -> str | None:
     """The A1 range a structured reference denotes, or None when it cannot be told exactly."""
     name, _, spec = text.partition("[")
     if not spec.endswith("]") or "!" in name:
         return None
     spec = spec[:-1]
-    if not name:                                   # [@Col]: the table holding the formula's own cell
-        t = next((t for t in tables.values() if t.sheet == sheet and row and t.r1 <= row <= t.r2), None)
+    if not name:                                   # [@Col]: the one table holding the formula's own cell
+        own = [t for t in tables.values() if t.sheet == sheet and row and col and t.r1 <= row <= t.r2
+               and t.c1 <= col <= t.c2]
+        t = own[0] if len(own) == 1 else None
     else:
         t = tables.get(name.upper())
     items = _items(spec.strip()) if spec.strip() else []
@@ -119,9 +122,11 @@ def structured_to_a1(text: str, tables: dict[str, TableDef], sheet: str, row: in
     return "'" + t.sheet.replace("'", "''") + "'!" + (a if a == b else f"{a}:{b}")
 
 
-def engine_formula(formula: str, sheet: str, row: int | None, tables: dict[str, TableDef]) -> str | None:
+def engine_formula(formula: str, sheet: str, row: int | None, tables: dict[str, TableDef],
+                   col: int | None = None) -> str | None:
     """``formula`` rewritten for the engine (see the module docstring); None when it cannot be done exactly.
-    ``row`` is the formula's own row (None where a structured "this row" has no single row: a shared formula)."""
+    ``row`` and ``col`` are the formula's own cell (None where a structured "this row" has no single row: a shared
+    formula); an unqualified ``[@Col]`` needs both."""
     try:
         toks = T.tokenize(formula)
     except T.TokenizeError:
@@ -131,7 +136,7 @@ def engine_formula(formula: str, sheet: str, row: int | None, tables: dict[str, 
     while i < len(toks):
         t = toks[i]
         if t.kind == T.OPERAND and (t.sub == "structured" or t.text.startswith("[@")):
-            a1 = structured_to_a1(t.text, tables, sheet, row)
+            a1 = structured_to_a1(t.text, tables, sheet, row, col)
             if a1 is None:
                 return None
             out.append(a1)
@@ -147,7 +152,7 @@ def engine_formula(formula: str, sheet: str, row: int | None, tables: dict[str, 
             end = _operand_end(toks, j)
             if end is None:
                 return None
-            inner = engine_formula("".join(x.text for x in toks[j:end]), sheet, row, tables)
+            inner = engine_formula("".join(x.text for x in toks[j:end]), sheet, row, tables, col)
             if inner is None:
                 return None
             out.append("-(" * run.count("-") + inner + ")" * run.count("-"))

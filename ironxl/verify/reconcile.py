@@ -21,7 +21,7 @@ from decimal import Decimal, InvalidOperation
 from ..formulas.references import cell_name
 from ..formulas.translate import references_in
 from ..ir.schema import Check
-from .sources import (_MONTHS, as_period, column_rules, file_sha256, is_date, key_text, month_axis_start,
+from .sources import (_MONTHS, as_period, column_rules, date_order, same_when, to_date, file_sha256, is_date, key_text, month_axis_start,
                       other_period, period_columns, period_text, points, read_source, region_currency, said_percent, same_header, source_years,
                       sub_periods, to_decimal, years_named)
 
@@ -160,7 +160,8 @@ def reconcile(plan, bundle, out_model, final_rows, inputs) -> tuple[Check, dict]
             for f in reg.fields:
                 ci = out_model.get(reg.sheet, row, f.col)
                 got, want = None if ci is None else ci.value, ref.get((rr.row, f.col))
-                if f.role == "input" and fixed and got != want and (_dec(got) is None or _dec(got) != _dec(want)):
+                if f.role == "input" and fixed and got != want and (_dec(got) is None or _dec(got) != _dec(want)) \
+                        and not same_when(got, want):
                     problems.append(f"{reg.sheet}!{cell_name(row, f.col)}: {got!r}, but the region's values stay "
                                     f"({want!r})")
                 elif f.role == "input" and not fixed:
@@ -506,6 +507,8 @@ def _reconcile_region(bp, reg, b, recs, ledger, out_model, rows, problems, unres
             2 * len({v for v, _ok in same if v}) >= len(same) or not unmatched and set(ref_rows) <= present):
         unresolved.append(f"{b.table}: every value for {reg.sheet} equals the reference workbook's ({len(same)})")
     pol = bp.rules.region_policies.get(reg.id, {})
+    order = date_order([v for _l, r in recs for v in r.values()])      # day/month: the table's own, else approved
+    order = pol.get("date_order") if order is None else order
     by_row = {}         # (field, line) -> rule, where the field's reference cells differ by row in being percents
     for fid, col in b.field_map.items():
         fmt = {rr.row: _pct_format(ref_fmt.get((rr.row, fields[fid].col))) for rr in reg.rows if fid in fields}
@@ -538,6 +541,17 @@ def _reconcile_region(bp, reg, b, recs, ledger, out_model, rows, problems, unres
             bad = False
             ci = out_model.get(reg.sheet, row, f.col)
             loc = f"{reg.sheet}!{cell_name(row, f.col)}"
+            if f.unit == "date":            # the calendar date (and time) the source gives, exactly
+                whens = {to_date(rec.get(col), order) for _l, rec, _s in items}
+                want = next(iter(whens))[0] if len(whens) == 1 and next(iter(whens))[1] else None
+                if want is None and not _blank(ci):
+                    problems.append(f"{loc}: holds {ci.value!r} although its source date is "
+                                    f"{'null' if whens == {(None, True)} else 'invalid, unclear or conflicting'}")
+                elif want is not None and (ci is None or ci.kind != "d" or ci.value != want):
+                    problems.append(f"{loc}: output {None if ci is None else ci.value!r} != source date {want}")
+                else:
+                    stats["values_ok" if want is not None else "blank_unknown"] += len(items) if want else 1
+                continue
             for line, rec, _st in items:
                 v, ok = to_decimal(rec.get(col), *by_row.get((fid, line), rules[fid]))
                 if not ok:

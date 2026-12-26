@@ -80,6 +80,84 @@ def parse_period(text) -> tuple[str, str, int | None] | None:
     return None
 
 
+_ISO_DATE = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})(?:[t ](\d{1,2}):(\d\d)(?::(\d\d)(?:\.\d+)?)?)?")
+_NUM_DATE = re.compile(r"(\d{1,2})([/.-])(\d{1,2})\2(\d{4}|\d\d)(?: (\d{1,2}):(\d\d)(?::(\d\d))?)?")
+_DAY_NAME = re.compile(r"(\d{1,2})(?:st|nd|rd|th)?[ -]([a-z]+)\.?,?[ -](\d{4}|\d\d)")         # '1 Nov 2026', '01-Nov-2026'
+_NAME_DAY = re.compile(r"([a-z]+)\.? (\d{1,2})(?:st|nd|rd|th)?,? (\d{4}|\d\d)")                # 'Nov 1, 2026'
+
+
+def _month_word(w: str) -> int | None:
+    return next((i + 1 for i, m in enumerate(_MONTHS) if w == m or w == m[:3] or w == "sept" and i == 8), None)
+
+
+def _calendar(y, mo, d, hh=None, mm=None, ss=None):
+    try:
+        return dt.datetime(int(y), int(mo), int(d), int(hh), int(mm), int(ss or 0)) if hh is not None else \
+            dt.date(int(y), int(mo), int(d))
+    except ValueError:
+        return None
+
+
+def date_form(v) -> tuple[str, object] | None:
+    """Rule D1: what a source value is as a date. ('date', a date or datetime) for a native date, ISO 'YYYY-MM-DD'
+    (a time after 'T' or a space) or a month-name form ('1 Nov 2026', '01-Nov-2026', '1 November 2026', 'Nov 1,
+    2026', 'November 1 2026'); ('numeric', (first, second, year, time)) for d/m/yyyy or m/d/yyyy with '/', '-' or
+    '.', its order to be decided (``date_order``); ('invalid', why) for a date-shaped value that is no date (a
+    two-digit year, 31/02/2026); None for anything else."""
+    if isinstance(v, dt.datetime):
+        return "date", (v if v.time() != dt.time() else v.date())
+    if isinstance(v, dt.date):
+        return "date", v
+    if not isinstance(v, str):
+        return None
+    t = re.sub(r"\s+", " ", v.strip().lower())
+    if m := _ISO_DATE.fullmatch(t):
+        d = _calendar(*m.groups()[:3], *m.groups()[3:])
+        return ("date", d) if d else ("invalid", "no such date")
+    if m := _NUM_DATE.fullmatch(t):
+        a, b, y = int(m[1]), int(m[3]), m[4]
+        if len(y) == 2:
+            return "invalid", "a two-digit year"
+        return "numeric", (a, b, int(y), m.groups()[4:] if m[5] else None)
+    for rx, day, mon, year in ((_DAY_NAME, 1, 2, 3), (_NAME_DAY, 2, 1, 3)):
+        if (m := rx.fullmatch(t)) and (mo := _month_word(m[mon])):
+            if len(m[year]) == 2:
+                return "invalid", "a two-digit year"
+            d = _calendar(m[year], mo, m[day])
+            return ("date", d) if d else ("invalid", "no such date")
+    return None
+
+
+def date_order(values) -> str | None:
+    """Rule D2: the day/month order the numeric dates among ``values`` (all of a table's date values) show: 'dmy'
+    when some first part is above 12, 'mdy' when some second part is, 'conflict' when both, None when nothing
+    decides (or no value is numeric)."""
+    firsts = seconds = False
+    for v in values:
+        f = date_form(v)
+        if f and f[0] == "numeric":
+            firsts, seconds = firsts or f[1][0] > 12, seconds or f[1][1] > 12
+    return "conflict" if firsts and seconds else "dmy" if firsts else "mdy" if seconds else None
+
+
+def read_date(v, order: str | None) -> tuple[object, str]:
+    """(the calendar date or datetime, 'ok') of a source value under day/month ``order`` ('dmy', 'mdy', or None
+    when undecided); (None, 'null') when blank; (None, 'invalid') when it is no date, or numeric while the order is
+    undecided or contradictory."""
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return None, "null"
+    f = date_form(v)
+    if f is None or f[0] == "invalid":
+        return None, "invalid"
+    if f[0] == "date":
+        return f[1], "ok"
+    a, b, y, time = f[1]
+    if order not in ("dmy", "mdy"):
+        return None, "invalid"
+    d = _calendar(y, b, a, *(time or ())) if order == "dmy" else _calendar(y, a, b, *(time or ()))
+    return (d, "ok") if d else (None, "invalid")
+
+
 def month_token(text) -> str | None:
     """'Jan' -> 'month:01'; a month with a year ('2023-01', 'Jan 2025', 'Jan-25', a date) keeps it:
     'month:2023-01'."""

@@ -345,3 +345,28 @@ def test_local_mode_catches_a_wrong_double_negation_cache_and_reads_tables(tmp_p
     res = B.run_formulas_local(model, [(s, r, c) for s, r, c, _ in model.formula_cells()])
     want[("Summary", 1, 1)] += 1                      # local consistency: computed from the cached (wrong) 49
     assert not res.uncovered and all(_same(res.values[k], v) for k, v in want.items()), res.values
+
+
+def test_a_this_row_reference_reads_its_own_table_beside_another(tmp_path):
+    from openpyxl.worksheet.table import Table
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "S"
+    ws.append(["Budget", None, None, None, None, "Actual"])
+    ws.append(["Item", "Qty", "Price", "Amount", None, "Item", "Qty", "Price", "Amount"])
+    for r, (b, a) in enumerate([((6, 13), (6, 11)), ((4, 10), (5, 9)), ((2, 50), (2, 50))], start=3):
+        ws.append(["x", *b, "=[@Qty]*[@Price]", None, "x", *a, "=[@Qty]*[@Price]"])
+    ws.add_table(Table(displayName="Budget", ref="A2:D5"))
+    ws.add_table(Table(displayName="Actual", ref="F2:I5"))
+    ws["K1"] = "=SUM(Actual[Amount])"
+    p = tmp_path / "two.xlsx"
+    wb.save(p)
+    want = {("S", 3, 4): 78.0, ("S", 4, 4): 40.0, ("S", 5, 4): 100.0, ("S", 3, 9): 66.0, ("S", 4, 9): 45.0,
+            ("S", 5, 9): 100.0, ("S", 1, 11): 211.0}
+    p.write_bytes(_inject_caches(p.read_bytes(), {**want, ("S", 3, 9): 78.0}))    # Budget's B3*C3 in Actual's I3
+    whole = B.run_formulas(p, ["S"])
+    model = load_model(SafePackage(p.read_bytes(), name="two.xlsx"))
+    local = B.run_formulas_local(model, [(s, r, c) for s, r, c, _ in model.formula_cells()])
+    for res in (whole, local):
+        assert not res.failed and _same(res.values.get(("S", 3, 9)), 66.0), (res.failed, res.values)
+        assert not _same(res.values[("S", 3, 9)], model.get("S", 3, 9).cached)          # the wrong cache is caught

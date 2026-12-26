@@ -22,7 +22,7 @@ from ..formulas.evaluator import Evaluator, ExcelError
 from ..formulas.graph import DependencyGraph, analyse_formula
 from ..formulas.references import cell_name, split_cell
 from ..formulas.translate import _shift_index, references_in
-from ..infer.periods import name, parse_period, roll_token, tokens
+from ..infer.periods import label_dates, name, parse_period, roll_date, roll_token, tokens, write_date
 from ..infer.regions import SHORT_YEAR, SPLIT_YEAR, YEAR_RE, split_end
 from ..inventory.capability import blocks_structural
 from ..inventory.cells import load_model
@@ -398,20 +398,29 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
                 if ms and f.id in (rm.binding.field_map if rm.binding else {}):
                     vals = [m.values.get(f.id) for m in ms]
                     stats = [m.value_status.get(f.id) for m in ms]
+                    dates = {m.dates.get(f.id) for m in ms} if f.unit == "date" else set()
+                    if len(dates) > 1:          # records of one row giving different dates: no one date to write
+                        stats = ["invalid"]
                     if any(s == "invalid" for s in stats):
-                        if f"unclear-{reg.id}-{f.id}" not in unclear:   # the column's one review says why
+                        folded = f"unclear-{reg.id}-{f.id}" in unclear or f.unit == "date" and bool(
+                            {f"date-order-{reg.id}", f"date-conflict-{rm.binding.table}"} & unclear)
+                        if not folded:          # the column's (or the table's dates') one review says why
                             excs.append(PlanException(f"invalid-{cell}", "review", "invalid_value",
                                                       f"unreadable source value "
                                                       f"{[m.raw_values.get(f.id) for m in ms]} for {rr.key} / "
-                                                      f"{f.header or f.id}: not one number this field can take (its "
-                                                      "currency, scale, percent or decimal mark is unclear, or "
-                                                      "differs from the field's)", [cell], region_id=reg.id))
+                                                      f"{f.header or f.id}: " + (
+                                                          "not a date this field can take" if f.unit == "date" else
+                                                          "not one number this field can take (its currency, "
+                                                          "scale, percent or decimal mark is unclear, or differs "
+                                                          "from the field's)"), [cell], region_id=reg.id))
                         ops.append(_setv(reg.sheet, frow, f.col, None, "blank", "invalid source value"))
                         missing_seeds.add((reg.sheet, rr.row, f.col))
                         missing_final.append(cell)
                         continue
                     if all(v is None for v in vals):
-                        if f.null_policy == "zero":
+                        if f.unit == "date":
+                            pass            # no zero or default date: an explicit null is review
+                        elif f.null_policy == "zero":
                             vals = [Decimal(0)]
                         elif f.null_policy == "default" and f.default is not None:
                             vals = [Decimal(str(f.default))]
@@ -425,6 +434,23 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
                             missing_seeds.add((reg.sheet, rr.row, f.col))
                             missing_final.append(cell)
                             continue
+                    if dates and None not in dates:         # rule D4: the calendar date, written as a date
+                        guard_cell(reg.sheet, rr.row, f.col)
+                        iso = dates.pop().isoformat()
+                        ops.append(_setv(reg.sheet, frow, f.col, iso, "date", f"{ms[0].via} match of '{ms[0].raw_key}'",
+                                         lineage=[{"table": m.table, "line": m.line, "field": f.id,
+                                                   "raw": None if m.raw_values.get(f.id) is None else
+                                                   str(m.raw_values.get(f.id))} for m in ms]))
+                        expected["written"][cell] = iso
+                        continue
+                    if all(v is None for v in vals) and f.unit == "date":
+                        excs.append(PlanException(f"null-{cell}", "review", "missing_input",
+                                                  f"explicit null for {rr.key} / {f.header or f.id}", [cell],
+                                                  region_id=reg.id))
+                        ops.append(_setv(reg.sheet, frow, f.col, None, "blank", "explicit null"))
+                        missing_seeds.add((reg.sheet, rr.row, f.col))
+                        missing_final.append(cell)
+                        continue
                     if len(vals) > 1 and any(v is None for v in vals):
                         excs.append(PlanException(f"partial-agg-{cell}", "review", "incomplete_aggregate",
                                                   f"{rr.key} / {f.header or f.id}: {len(vals)} source records are "
@@ -503,7 +529,13 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
                 elif f.role == "input" and rm_has(f.id, mappings, reg):
                     v = m.values.get(f.id)
                     cell = f"{reg.sheet}!{cell_name(frow, f.col)}"
-                    if v is None and (f.null_policy == "zero" or f.null_policy == "default" and f.default is not None):
+                    if f.unit == "date" and m.dates.get(f.id) is not None:      # rule D4: written as a date
+                        ops.append(_setv(reg.sheet, frow, f.col, m.dates[f.id].isoformat(), "date", "new record",
+                                         lineage=[{"table": m.table, "line": m.line, "field": f.id,
+                                                   "raw": None if m.raw_values.get(f.id) is None else
+                                                   str(m.raw_values.get(f.id))}]))
+                        continue
+                    if v is None and f.unit != "date" and (f.null_policy == "zero" or f.null_policy == "default" and f.default is not None):
                         v = Decimal(0) if f.null_policy == "zero" else Decimal(str(f.default))     # approved
                     if v is None:
                         ops.append(_setv(reg.sheet, frow, f.col, None, "blank", "new record without value"))
@@ -570,7 +602,8 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
     named = {(k, i) for t in texts.values() for _m, _y, k, i in tokens(t)}
     series = any(len({i for k, i in named if k == kind}) > 1 for kind in ("quarter", "month"))
     step = _series_step(texts.values(), tgt) if series and tgt and tgt[1] != "year" else None
-    relabels = {ref: _roll_label(t, shift, tgt, series, step) for ref, t in texts.items()} if shift else {}
+    relabels = {ref: _roll_label(t, shift, tgt, series, step, tgt[0] - ref_period) for ref, t in texts.items()} \
+        if shift else {}
     rolls = bool(shift) and (tgt[0] != ref_period or any(v not in (None, texts[r]) for r, v in relabels.items()))
     # a roll to a quarter or month: comparatives are not shifted (only years are), so they are review
     sub_roll = rolls and tgt[1] != "year" and bp.period.confidence >= 0.9
@@ -712,7 +745,10 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
                                       "period is not a year, quarter or month ('2026', 'Q1 2026', 'Dec 2026')"))
         for ref_cell in sorted(r for r, v in relabels.items() if v is None):     # finer, or not shifted exactly
             excs.append(PlanException(f"relabel-{ref_cell}", "review", "period", f"{ref_cell} ({texts[ref_cell]!r}) " + (
-                f"is one of a series of quarters or months that cannot be shifted exactly to {period!r} (the "
+                f"names a date that cannot be moved to {period!r} exactly (under a quarter or month, only the first "
+                "or last day of a month moves; a numeric date read two ways must agree)" if any(
+                    _moved_date(m, ds, tgt, tgt[0] - ref_period) is None for m, ds in label_dates(texts[ref_cell]))
+                else f"is one of a series of quarters or months that cannot be shifted exactly to {period!r} (the "
                 "latest month it names is not known, a part of a quarter, or a year beside them)" if series else
                 f"names a quarter or month, finer than the period {period!r}: give the period as e.g. "
                 f"'{name((tgt[0], tokens(texts[ref_cell])[0][2], 1))}'") + "; label left unchanged", [ref_cell]))
@@ -757,7 +793,46 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
                         continue
                     ops.append(_setv(sheet, frow, c, new, "text", why))
                 rolled.append((sheet, r, c))
+            # period date cells: a typed date outside every region naming a date of a period label, or approved as
+            # one (role_overrides 'period_date'); moved as the labels' dates are (roll_date). Others are kept
+            # constants (a loan's start on 1 Jan is no period's)
+            named = {d for t in texts.values() for _m, ds in label_dates(t) if len(ds) == 1 for d in ds}
+            inside = {(g.sheet, r) for g in bp.regions for r in range(
+                min(g.first_row, g.header_row or g.first_row), g.last_row + 1)}
+            for c in bp.cells:
+                when = dt.datetime.fromisoformat(str(c.value)) if c.kind == "d" else None
+                if when is None or (c.sheet, c.row) in inside or when.date() not in named and \
+                        bp.rules.role_overrides.get(f"{c.sheet}!{c.ref}") != "period_date" or \
+                        (frow := fin(c.sheet, c.row)) is None:
+                    continue
+                new = roll_date(when.date(), tgt, tgt[0] - ref_period)
+                if new is None:
+                    dated.append(f"{c.sheet}!{c.ref}")
+                    excs.append(PlanException(f"period-date-{c.sheet}!{c.ref}", "review", "period",
+                                              f"{c.sheet}!{c.ref} ({when.date()}) marks the period, but is neither the "
+                                              f"first nor the last day of its month: it cannot be moved to {period} "
+                                              "exactly; left unchanged", [f"{c.sheet}!{c.ref}"]))
+                    continue
+                new = dt.datetime.combine(new, when.time())
+                ops.append(_setv(c.sheet, frow, c.col, new.isoformat() if when.time() != dt.time() else new.date().isoformat(),
+                                 "date", why))
             excs += _kept_constants(bp, ref_model, ops, fin, rolled, set(dated), mapped)
+            # a title row's year-start or year-end date that gave the period's year (no label names it): kept too
+            kept = {r for e in excs if e.kind == "stale_constant" for r in e.refs} | set(dated)
+            written = {(o["sheet"], o["row"], o["col"]) for o in ops if o["op"] == "set_value"}
+            for c in bp.cells:
+                when, loc = dt.datetime.fromisoformat(str(c.value)) if c.kind == "d" else None, f"{c.sheet}!{c.ref}"
+                if when is None or c.row > 4 or (c.sheet, c.row) in inside or (when.month, when.day) not in (
+                        (1, 1), (12, 31)) or str(when.year) not in shift or loc in kept or (
+                        c.sheet, fin(c.sheet, c.row), c.col) in written or bp.rules.role_overrides.get(loc):
+                    continue
+                excs.append(PlanException(f"kept-{loc}", "review", "stale_constant",
+                                          f"{loc} ({when.date()}) gave the period's year and nothing writes it: last "
+                                          "period's date would stand for this one. Supply it, approve it as the "
+                                          "period's date ('period_date'), which rolls it, or as an assumption that "
+                                          "carries over", [loc], proposal={
+                                              "rule": "role_overrides", "role_overrides": {loc: "assumption"},
+                                              "options": {loc: ["assumption", "period_date"]}}))
     else:
         excs.append(PlanException("period-none", "info", "period", "no period supplied; period labels unchanged"))
 
@@ -847,7 +922,29 @@ def _series_step(texts, tgt: tuple) -> int | None:
     return tgt[0] * 12 + tgt[2] - 1 - max(months) if months else None
 
 
-def _roll_label(text: str, shift: dict, tgt: tuple, series: bool, step: int | None = None) -> str | None:
+def _roll_label(text: str, shift: dict, tgt: tuple, series: bool, step: int | None = None,
+                years: int = 0) -> str | None:
+    """A period label rolled to period ``tgt``: each full date in it by ``roll_date`` (``years``: the year delta of
+    a year plan), its other text by ``_roll_text``. None if a date cannot be moved exactly (a numeric date read
+    two ways that roll apart, a day neither first nor last of its month under a quarter or month plan)."""
+    out, pos = [], 0
+    for m, ds in label_dates(text):
+        new, seg = _moved_date(m, ds, tgt, years), _roll_text(text[pos:m.start()], shift, tgt, series, step)
+        if new is None or seg is None:
+            return None
+        out += [seg, new]
+        pos = m.end()
+    tail = _roll_text(text[pos:], shift, tgt, series, step)
+    return None if tail is None else "".join(out) + tail
+
+
+def _moved_date(m, ds, tgt: tuple, years: int) -> str | None:
+    """Date ``m`` of a label (the dates ``ds`` it can be) written moved to ``tgt``; None unless exactly one."""
+    new = {write_date(m, d, r) if (r := roll_date(d, tgt, years)) else None for d in ds}
+    return new.pop() if len(new) == 1 and None not in new else None
+
+
+def _roll_text(text: str, shift: dict, tgt: tuple, series: bool, step: int | None = None) -> str | None:
     """A period label rolled to period ``tgt`` (year, kind, index): its years by the year delta (``shift``); a
     quarter becomes the target's quarter (a month target's quarter), a month the target's month, in their own style
     ('Q4 2025' -> 'Q1 2026', 'Dec-25' -> 'Jan-26'). None if it names a quarter or month finer than ``tgt`` (a
@@ -1058,13 +1155,17 @@ def _kept_constants(bp, ref_model, ops, fin, rolled, dated, fed) -> list[PlanExc
                 (sheet, fr, cc) not in sv and bp.rules.role_overrides.get(loc) != "assumption"]
         seen.update(kept)
         if kept:
+            dates = [loc for loc in kept if sd.cells[split_cell(loc.rsplit("!", 1)[1])].kind == "d"]
             out.append(PlanException(f"kept-{sheet}!{cell_name(r, c)}", "review", "stale_constant",
                                      f"{len(kept)} typed value(s) ({', '.join(kept[:4])}{', ...' if len(kept) > 4 else ''})"
                                      f" sit under the period label {sheet}!{cell_name(r, c)}, now rolled, and nothing "
                                      "writes them: last period's values would stand for this one. Supply them, or "
-                                     "approve them as assumptions that carry over", kept,
-                                     proposal={"rule": "role_overrides", "role_overrides": dict.fromkeys(kept,
-                                                                                                          "assumption")}))
+                                     "approve them as assumptions that carry over" + (
+                                         f"; a date ({', '.join(dates[:4])}) may instead be approved as the period's "
+                                         "date ('period_date'), which rolls it" if dates else ""), kept,
+                                     proposal={"rule": "role_overrides", "role_overrides": dict.fromkeys(
+                                         kept, "assumption")} | ({"options": dict.fromkeys(
+                                             dates, ["assumption", "period_date"])} if dates else {})))
     return out
 
 

@@ -338,6 +338,56 @@ def other_period(given, subs) -> bool:
     return False
 
 
+# rule D, read here independently: a date is a date value; ISO 'YYYY-MM-DD' (a time after 'T' or a space); a day,
+# month name and year ('1 Nov 2026', '01-Nov-2026', '1 November 2026', 'Nov 1, 2026', 'November 1 2026'); or a
+# numeric day and month, in the table's order, with '/', '-' or '.' and a year of 4 digits
+_ISO_WHEN = re.compile(r"(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,6}))?)?)?")
+_NAMED_WHEN = re.compile(rf"(\d{{1,2}})[ \-]({_MON3})[ \-]+(\d+)|({_MON3}) (\d{{1,2}}),? (\d+)", re.I)
+_NUM_WHEN = re.compile(r"(\d{1,2})([/.\-])(\d{1,2})\2(\d+)")
+
+
+def date_order(values) -> str | bool | None:
+    """The day/month order of a table's numeric dates (all its values): 'dmy' if a first part is above 12, 'mdy'
+    if a second is; False if both (none can be read); None if nothing tells."""
+    parts = [(int(m[1]), int(m[3])) for v in values if isinstance(v, str) and (m := _NUM_WHEN.fullmatch(v.strip()))
+             and len(m[4]) == 4]
+    dmy, mdy = any(a > 12 for a, _b in parts), any(b > 12 for _a, b in parts)
+    return False if dmy and mdy else "dmy" if dmy else "mdy" if mdy else None
+
+
+def to_date(raw, order=None) -> tuple[dt.datetime | None, bool]:
+    """(the calendar date and time, ok): None/blank -> (None, True); a value no date, a 2-digit year, a day that
+    does not exist (31/02), or a numeric date of no known ``order`` -> (None, False)."""
+    if raw is None or isinstance(raw, str) and raw.strip().lower() in _BLANKS:
+        return None, True
+    if isinstance(raw, dt.datetime):
+        return raw, True
+    if isinstance(raw, dt.date):
+        return dt.datetime(raw.year, raw.month, raw.day), True
+    t = str(raw).strip() if isinstance(raw, str) else ""
+    try:
+        if m := _ISO_WHEN.fullmatch(t):
+            return dt.datetime(*(int(g) for g in m.groups()[:6] if g is not None),
+                               int((m[7] or "0").ljust(6, "0"))), True
+        if m := _NAMED_WHEN.fullmatch(t):
+            d, mon, y = (m[1], m[2], m[3]) if m[1] else (m[5], m[4], m[6])
+            if len(y) == 4:
+                return dt.datetime(int(y), [x[:3] for x in _MONTHS].index(mon[:3].lower()) + 1, int(d)), True
+        if (m := _NUM_WHEN.fullmatch(t)) and len(m[4]) == 4 and order in ("dmy", "mdy"):
+            d, mon = (m[1], m[3]) if order == "dmy" else (m[3], m[1])
+            return dt.datetime(int(m[4]), int(mon), int(d)), True
+    except ValueError:
+        pass
+    return None, False
+
+
+def same_when(a, b) -> bool:
+    """Two cell values naming the same calendar date and time (a date value, or ISO text as the blueprint keeps
+    it), when either is a date."""
+    wa, wb = (to_date(v)[0] if isinstance(v, (dt.date, str)) else None for v in (a, b))
+    return wa is not None and wa == wb
+
+
 def period_text(p) -> str:
     return str(p[0]) if p[1] == "year" else f"Q{p[2]} {p[0]}" if p[1] == "quarter" else \
         f"{_MONTHS[p[2] - 1][:3].title()} {p[0]}"

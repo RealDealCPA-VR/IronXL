@@ -55,6 +55,7 @@ out-of-workspace plan), `ReviewRequiredError` (2), `VerificationError` (4).
                                        "duplicates": "conflict|sum",
                                        "source": "none",
                                        "empty": "allowed",
+                                       "date_order": "dmy|mdy",
                                        "reclassify": {"<record key>": "<new group>"},
                                        "sections": {"<record key>": "<section region-id>"},
                                        "fields": {"balance": {"null_policy": "flag|zero|default", "default": 0}}}},
@@ -70,6 +71,9 @@ out-of-workspace plan), `ReviewRequiredError` (2), `VerificationError` (4).
 Rules are validated (unknown regions, fields, policies and policy values are rejected), merged, versioned and
 recorded in history. `"source": "none"` approves a fixed table (rates, tiers) that no data feeds: its values must
 stay unchanged. `"empty": "allowed"` approves a region fed by a data table with no records (all its records absent).
+`"date_order"` says how the region's data writes numeric dates ("01/07/2026"): `"dmy"` day first, `"mdy"` month
+first. It is needed only when no date in the data table settles it (a day above 12, as in "30/06/2027", does);
+ISO ("2026-07-01") and month-name ("1 Jul 2026") dates never need it.
 `reclassify` approves records moving to another group (a department transfer); it applies only to a group the
 region already has, in a region not laid out in group blocks. `sections` says which linked section (for example
 Revenue or Expenses) a new record goes into when several could take it.
@@ -83,7 +87,11 @@ workbook), provided no column of the data could be that field; the verifier re-r
 When the period rolls, a typed number or date outside every region that sits under a relabelled period label (below
 it, right of it, or anywhere on a sheet whose title names the period) and that nothing writes would carry last
 period's value into this one: the plan goes to review. Supply the value, or approve it as carrying over with
-`role_overrides` `{"Sheet!B7": "assumption"}`, which the plan proposes. A schedule's numbering (1, 2, 3 … down a
+`role_overrides` `{"Sheet!B7": "assumption"}`, which the plan proposes. A date may instead be approved as the period's
+date, `{"Sheet!B2": "period_date"}`: it then moves with the period (a year plan: by the years, a month-end staying a
+month-end; a quarter or month plan: a month's first or last day becomes the period's, any other day is review). A
+date that a period label names ('as at 30 November 2025' beside 30/11/2025) is one without approval. No other
+`role_overrides` value is accepted. A schedule's numbering (1, 2, 3 … down a
 column) is exempt. Units and currency a source states outside its columns (a title line, its file name, JSON
 metadata such as `{"units": "thousands"}`) apply to every column that states none; a mismatch is review.
 
