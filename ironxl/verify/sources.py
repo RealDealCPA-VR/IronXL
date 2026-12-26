@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import csv
 import functools
-import hashlib
 import io
 import json
 import re
+import unicodedata
 from decimal import Decimal
 from pathlib import Path
+
+from ..adapters.package import sha256_file as file_sha256
 
 _SYMBOLS = {"us$": "USD", "$": "USD", "a$": "AUD", "c$": "CAD", "nz$": "NZD", "hk$": "HKD", "s$": "SGD", "r$": "BRL",
             "mx$": "MXN", "€": "EUR", "£": "GBP", "¥": "JPY"}
@@ -30,10 +32,6 @@ _COMMAS = re.compile(r"[+-]?\d{1,3}(?:,\d{3})+")     # '1,100': ambiguous where 
 EXCEL_MAX = Decimal("9.99999999999999E+307")
 _MONTHS = ("january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
            "november", "december")
-
-
-def file_sha256(path: str | Path) -> str:
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
 class Records(list):
@@ -109,34 +107,42 @@ def _names(header) -> list[str]:
     return [f"col{j + 1}" if v is None or str(v).strip() == "" else str(v).strip() for j, v in enumerate(header)]
 
 
-def column_rules(region_cur: str | None, values, semicolon: bool = False, percent: bool = False) -> tuple:
-    """(currency, mark) for ``to_decimal`` over one source column. Currency: the region's, else the one marked on
-    the column's values (None if unmarked); False (no value is readable) if the values mix currencies, mix '12%'
-    with bare numbers, or give a ``percent`` field bare numbers above 1. Mark: ',' for a ';'-delimited file or a
-    decimal comma ('1,5'); '.' if a value shows a decimal point ('950.5') or ',' thousands; else None."""
+def points(f) -> bool:
+    """A field of percentage points: headed '%' (or 'percent', 'pct') but not %-formatted ('Rate (%)' holding 7.5)."""
+    return f.unit != "percent" and bool(re.search(r"%|(?<![a-z])(?:per ?cent|pct)(?![a-z])", f.header or "", re.I))
+
+
+def column_rules(region_cur: str | None, values, semicolon: bool = False, percent: bool = False,
+                 pts: bool = False) -> tuple:
+    """(currency, mark, pts) for ``to_decimal`` over one source column. Currency: the region's, else the one marked
+    on the column's values (None if unmarked); False (no value is readable) if the values mix currencies, mix '12%'
+    with bare numbers, give a ``percent`` field bare numbers above 1, or a field of percentage points (``pts``) only
+    bare fractions (0.075: 7.5 points, or 0.075?). Mark: ',' for a ';'-delimited file or a decimal comma ('1,5');
+    '.' if a value shows a decimal point ('950.5') or ',' thousands; else None."""
     vals = [v.strip() if isinstance(v, str) else v for v in values if v not in (None, "")]
     strs = [v for v in vals if isinstance(v, str)]
     marked = {c for v in strs for c in _marks(v)}
     pct = [isinstance(v, str) and "%" in v for v in vals]
     unclear = len(marked) > 1 or (any(pct) and not all(pct)) or \
-        (percent and not any(pct) and any(abs(to_decimal(v)[0] or 0) > 1 for v in vals))
+        (percent and not any(pct) and any(abs(to_decimal(v)[0] or 0) > 1 for v in vals)) or \
+        (pts and vals and not any(pct) and all(abs(to_decimal(v)[0] or 0) <= 1 for v in vals))
     if semicolon or any(re.search(r"\d,\d", v) and not to_decimal(v)[1] for v in strs):
         mark = ","
     else:
         mark = "." if any(to_decimal(v)[1] and (_COMMAS.search(v) or re.search(r"\d\.(\d{1,2}|\d{4,})(?!\d)", v))
                           for v in strs) else None
-    return (False if unclear else region_cur or next(iter(marked), None)), mark
+    return (False if unclear else region_cur or next(iter(marked), None)), mark, pts
 
 
-def to_decimal(raw, currency=None, mark: str | None = ".") -> tuple[Decimal | None, bool]:
+def to_decimal(raw, currency=None, mark: str | None = ".", pts: bool = False) -> tuple[Decimal | None, bool]:
     """(value, ok). None/blank -> (None, True). Invalid -> (None, False): unparseable; ',' other than in
     thousands groups of three ('1,5', '1.234,56', '1 234'); '1.100' unless ``mark`` is '.'; '1,100' if it is ',';
     beyond Excel's range or (unless a float) its 15 significant digits; or marked with a currency other than
     ``currency`` (see ``column_rules``; False: no value of the column is valid)."""
     if raw is None or isinstance(raw, float) and raw != raw:
         return None, True
-    if isinstance(raw, bool) or currency is False and str(raw).strip() not in ("", "null", "none", "n/a", "na",
-                                                                                "-", "\u2014"):
+    if isinstance(raw, bool) or currency is False and str(raw).strip().lower() not in (
+            "", "null", "none", "n/a", "na", "-", "\u2014"):
         return None, False
     if isinstance(raw, (int, float)):
         v = Decimal(repr(raw)) if isinstance(raw, float) else Decimal(raw)
@@ -163,7 +169,7 @@ def to_decimal(raw, currency=None, mark: str | None = ".") -> tuple[Decimal | No
         if not re.fullmatch(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?", s.replace(",", ""), re.A | re.I):  # ASCII only
             return None, False
         v = Decimal(s.replace(",", ""))
-        v = (-v if neg else v) / (100 if pct else 1)
+        v = (-v if neg else v) / (100 if pct and not pts else 1)      # '7.5%' is 7.5 percentage points
     if not v.is_finite() or abs(v) > EXCEL_MAX or not isinstance(raw, float) and len(v.normalize().as_tuple()
                                                                                     .digits) > 15:
         return None, False
@@ -205,6 +211,25 @@ def years_named(text, file: bool = False) -> list[str]:
         split = m[2] and int(m[2]) % 100 == (int(m[1]) + 1) % 100
         out |= {str(int(m[1]) + 1)} if split else {m[1]} | ({m[2]} if m[2] and len(m[2]) == 4 else set())
     return sorted(out | {"20" + m[1] for m in _SHORT.finditer(t)})
+
+
+_KIN = ({"amount", "amt", "balance", "value", "total", "sum", "net"}, {"type", "category", "class", "group", "kind"},
+        {"account", "acct", "name", "description", "item", "line", "line item", "gl account", "account name"},
+        {"revenue", "sale", "income", "rev"}, {"expense", "cost", "spend", "opex"}, {"month", "period", "date", "mo"})
+_NOISE = re.compile(r"(?:fy|cy|q[1-4]|h[12])?(?:19|20)?\d\d|fy|cy|" + "|".join(_CODES) +
+                    r"|thousands?|millions?|billions?|000s?|k|m|mn|bn|in|of|the")
+
+
+def same_header(a, b) -> bool:
+    """Whether two headers name the same thing, read here and not with the matcher's rules: equal words once case,
+    accents, punctuation, plurals, years, period marks, currency and scale are left out, or words of one kind
+    ('Amount' / 'Balance'). Headers with no words left (a bare 'FY2025') say nothing against each other."""
+    def words(t):
+        t = unicodedata.normalize("NFKD", str(t or "")).encode("ascii", "ignore").decode().casefold()
+        return " ".join(re.sub(r"ies$", "y", w) if w.endswith("ies") else w[:-1] if len(w) > 3 and w.endswith("s")
+                        and not w.endswith("ss") else w for w in re.findall(r"[a-z0-9]+", t) if not _NOISE.fullmatch(w))
+    wa, wb = words(a), words(b)
+    return wa == wb or any(wa in k and wb in k for k in _KIN)
 
 
 def key_text(v, year: str | None = None, start: int = 1) -> str | None:

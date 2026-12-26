@@ -5,8 +5,9 @@ automation. Reads one JSON request on stdin, writes one JSON reply on stdout:
 
     request: {"path": <private copy of the workbook>, "cells": {sheet: [[row, col], ...]}, "pid_file": <path>,
               "arrays": {sheet: [[row, col], ...]}}                    (array formula anchors; optional)
-    reply:   {"values": {sheet: [[row, col, value], ...]}, "excel_version": "...", "opened_as": "...",
+    reply:   {"values": {sheet: [[row, col, value], ...]}, "excel_version": "...", "excel_peak_mb": <float>,
               "arrays": {sheet: [[row, col, kind, rows, cols, [[value, ...], ...]], ...]}}
+             or {"error": "...", "open_failed": true}         (Excel refused to open the file)
              or {"error": "..."}
 
 For an array anchor, ``kind`` is "spill" (a dynamic array and the range it spilled to), "array" (a legacy
@@ -141,7 +142,6 @@ def main() -> int:
                     sys.stdout.write(json.dumps({"error": f"Excel could not open the file: {exc}"[:500],
                                                  "open_failed": True}))
                     return 0
-        opened_as = str(wb.Name)
         xl.CalculateFullRebuild()
         values = {}
         names = {str(ws.Name): ws for ws in wb.Worksheets}
@@ -155,7 +155,7 @@ def main() -> int:
             ws = names.get(sheet)
             if ws is not None:
                 arrays[sheet] = [_array(ws, r, c) for r, c in keys]
-        reply = {"values": values, "arrays": arrays, "excel_version": str(xl.Version), "opened_as": opened_as,
+        reply = {"values": values, "arrays": arrays, "excel_version": str(xl.Version),
                  "excel_peak_mb": _peak_mb(pid)}
     except Exception as exc:          # nothing is verified by a run that did not complete
         reply = {"error": f"{type(exc).__name__}: {exc}"[:500]}

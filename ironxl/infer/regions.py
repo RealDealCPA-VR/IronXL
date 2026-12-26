@@ -238,14 +238,9 @@ def _detect_block(sd: SheetData, island: list[int], cols_by_row) -> list[Region]
         sig = _dominant_from(counters[ri])
         has_link = any(v and v.startswith("link:") for v in sig.values())
         has_num = any(v == "num" for v in sig.values())
-        if _is_summary_sig(sig):
+        # formula-only runs (e.g. a block of ratios) are "computed" regions only when repeating
+        if _is_summary_sig(sig) or not has_link and len(run) < (2 if has_num else 3):
             continue
-        if len(run) < 2 and not has_link:
-            continue
-        if not has_link and not has_num:
-            # formula-only runs (e.g. a block of ratios) are "computed" regions only when repeating
-            if len(run) < 3:
-                continue
         out.append(_build_region(sd, run, sig, cols_by_row))
     return out
 
@@ -276,26 +271,18 @@ def _year_number(ci: CellInfo) -> bool:
     return ci.kind == "n" and isinstance(ci.value, (int, float)) and 1900 <= ci.value <= 2100 and ci.value == int(ci.value)
 
 
-def _title_for(sd: SheetData, first_row: int, header_row: int | None, key_col: int, cols_by_row):
+def _title_for(sd: SheetData, first_row: int, header_row: int | None, cols_by_row) -> str | None:
     # a section label between the header and the first line wins over text above the header
-    if header_row and first_row - header_row > 1:
-        for r in range(first_row - 1, header_row, -1):
-            if r in cols_by_row:
-                cells = [sd.cells[(r, c)] for c in cols_by_row[r] if sd.cells[(r, c)].kind != "blank"]
-                if len(cells) == 1 and cells[0].kind == "s":
-                    return r, str(cells[0].value).strip()
-                if cells:
-                    break
     start = (header_row or first_row) - 1
-    for r in range(start, max(0, start - 3), -1):
-        if r not in cols_by_row:
-            continue
-        cells = [sd.cells[(r, c)] for c in cols_by_row[r] if sd.cells[(r, c)].kind != "blank"]
-        if len(cells) == 1 and cells[0].kind == "s":
-            return r, str(cells[0].value).strip()
-        if cells:
-            break
-    return None, None
+    spans = [range(first_row - 1, header_row, -1)] if header_row and first_row - header_row > 1 else []
+    for rows in spans + [range(start, max(0, start - 3), -1)]:
+        for r in (r for r in rows if r in cols_by_row):
+            cells = [sd.cells[(r, c)] for c in cols_by_row[r] if sd.cells[(r, c)].kind != "blank"]
+            if len(cells) == 1 and cells[0].kind == "s":
+                return str(cells[0].value).strip()
+            if cells:
+                break
+    return None
 
 
 def _build_region(sd: SheetData, run, sig, cols_by_row) -> Region:
@@ -303,7 +290,7 @@ def _build_region(sd: SheetData, run, sig, cols_by_row) -> Region:
     key_col = run[0][1]
     value_cols = sorted(c for c, v in sig.items() if v)
     header_row = _header_for(sd, first, key_col, value_cols, cols_by_row)
-    title_row, title = _title_for(sd, first, header_row, key_col, cols_by_row)
+    title = _title_for(sd, first, header_row, cols_by_row)
     evidence = [Evidence("repeating_signature", f"{len(run)} consecutive rows share signature "
                          f"{', '.join(f'{idx_to_col(c)}={v}' for c, v in sig.items() if v)}", 1.0)]
     fields: list[FieldSpec] = [FieldSpec(id="key", col=key_col, role="key", dtype="text",

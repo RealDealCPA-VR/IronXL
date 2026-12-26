@@ -326,21 +326,6 @@ _FORMULA_TAGS = {"f", "formula", "formula1", "formula2", "calculatedColumnFormul
 _VALUE_TAGS = {"v", "t", "text"} | _FORMULA_TAGS
 
 
-_STRUCT: list[str] = []
-
-
-def _strip_struct(s: str) -> str:
-    if not _STRUCT:
-        return s
-    global _STRUCT_RE
-    if _STRUCT_RE is None or _STRUCT_RE[0] is not _STRUCT:
-        _STRUCT_RE = (_STRUCT, re.compile("|".join(re.escape(n) for n in _STRUCT if n), re.I))
-    return _STRUCT_RE[1].sub("\x00", s)
-
-
-_STRUCT_RE = None
-
-
 def _as_float(s: str):
     try:
         return float(s.strip())
@@ -351,8 +336,11 @@ def _as_float(s: str):
 def leak_scan(bundle_bytes: bytes, nums: set[float], texts: set[str], structural=()) -> list[str]:
     """Structural identifiers (sheet, name and table names) are kept by design and are removed from each
     string before looking for labels inside it."""
-    global _STRUCT
-    _STRUCT = list(structural)
+    names = [n for n in structural if n]
+    rx = re.compile("|".join(map(re.escape, names)), re.I) if names else None
+
+    def strip(s: str) -> str:
+        return rx.sub("\x00", s) if rx else s
     hits = []
     with zipfile.ZipFile(io.BytesIO(bundle_bytes)) as zb:
         for name in zb.namelist():
@@ -361,16 +349,16 @@ def leak_scan(bundle_bytes: bytes, nums: set[float], texts: set[str], structural
                 with zipfile.ZipFile(io.BytesIO(data)) as zr:
                     for part in zr.namelist():
                         if part.endswith((".xml", ".rels", ".vml")):
-                            hits += _scan_xml(f"{name}:{part}", zr.read(part), nums, texts)
+                            hits += _scan_xml(f"{name}:{part}", zr.read(part), nums, texts, strip)
                         elif texts or nums:
                             hits += [f"{name}:{part}: binary part"] if not part.endswith(
                                 (".png", ".jpeg", ".jpg", ".gif", ".emf", ".wmf")) else []
             elif name.endswith(".json"):
-                hits += _scan_json(name, json.loads(data), nums, texts)
+                hits += _scan_json(name, json.loads(data), nums, texts, strip)
     return hits
 
 
-def _scan_xml(where, data, nums, texts):
+def _scan_xml(where, data, nums, texts, strip):
     hits = []
     root = etree.fromstring(data, parser=etree.XMLParser(resolve_entities=False, no_network=True))
     for el in root.iter():
@@ -385,26 +373,26 @@ def _scan_xml(where, data, nums, texts):
         for s in [el.text] + list(el.attrib.values()):
             if not s:
                 continue
-            s = _strip_struct(s)
+            s = strip(s)
             for t in texts:
                 if t in s:
                     hits.append(f"{where}: text {t[:20]!r}")
     return hits
 
 
-def _scan_json(where, obj, nums, texts, path=""):
+def _scan_json(where, obj, nums, texts, strip, path=""):
     hits = []
     if isinstance(obj, dict):
         for k, v in obj.items():
-            hits += _scan_json(where, v, nums, texts, f"{path}.{k}")
+            hits += _scan_json(where, v, nums, texts, strip, f"{path}.{k}")
     elif isinstance(obj, list):
         for i, v in enumerate(obj):
-            hits += _scan_json(where, v, nums, texts, f"{path}[{i}]")
+            hits += _scan_json(where, v, nums, texts, strip, f"{path}[{i}]")
     elif isinstance(obj, str):
         f = _as_float(obj)
         if f is not None and f in nums:
             hits.append(f"{where}{path}: number {obj}")
-        obj = _strip_struct(obj)
+        obj = strip(obj)
         for t in texts:
             if t in obj:
                 hits.append(f"{where}{path}: text {t[:20]!r}")

@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import uuid
 from collections import Counter
 from pathlib import Path
@@ -46,9 +47,7 @@ def learn(reference: str | Path, *, examples: list[str] | None = None, policy: s
     bundle = Bundle(bp, raw, Path(reference).name)
     if r is not None:
         validate_rules(bp, r)
-    if out:
-        save_bundle(bundle, out)
-        bundle.path = str(out)  # type: ignore[attr-defined]
+    _save(bundle, out)
     emit("learn", {"blueprint_id": bp.blueprint_id, "regions": len(bp.regions), "cells": len(bp.cells)})
     return bundle
 
@@ -102,6 +101,8 @@ def inspect(blueprint) -> dict:
 @bulk
 def explain_cell(blueprint, ref: str) -> dict:
     """Advanced inspection: role, evidence, region, dependencies of one cell ("Sheet!A1")."""
+    if "!" not in ref:
+        raise InvalidInputError(f"cell must be given with its sheet, e.g. 'TB!C5'; got {ref!r}")
     b, _ = _bundle(blueprint)
     sheet, a1 = ref.rsplit("!", 1)
     for c in b.blueprint.cells:
@@ -117,12 +118,16 @@ def _as_list(data) -> list:
     return list(data)
 
 
-def _load_history(history, limits) -> dict[str, list[Table]]:
+def _load_history(history, limits, period=None) -> dict[str, list[Table]]:
     out: dict[str, list[Table]] = {}
+    current = re.fullmatch(r"(?:FY)?(\d{4})", str(period or "").strip(), re.I)
     for year, srcs in (history or {}).items():
         y = str(year)
         if not y.isdigit():
             raise InvalidInputError(f"history period {year!r} must be a year such as 2026")
+        if current and int(y) >= int(current.group(1)):
+            raise InvalidInputError(f"history period {y} is not earlier than the plan period {period}: history "
+                                    "supplies earlier periods only")
         tabs = load_tables([str(d) if isinstance(d, Path) else d for d in _as_list(srcs)], limits=limits)
         for t in tabs:
             if "@FY" not in t.name:
@@ -141,7 +146,7 @@ def plan(blueprint, data, *, period: str | int | None = None, policy: str | None
                         *(f for srcs in (history or {}).values() for f in _as_list(srcs))])
     b, path = _bundle(blueprint)
     tables = load_tables([str(d) if isinstance(d, Path) else d for d in _as_list(data)], limits=limits)
-    hist = _load_history(history, limits)
+    hist = _load_history(history, limits, period)
     p = build_plan(b, tables, bundle_path=path, period=str(period) if period is not None else None,
                    policy=policy, options=options, history=hist)
     p._bundle, p._tables, p._history = b, tables, hist  # type: ignore[attr-defined]
@@ -206,7 +211,7 @@ def _plan_files(plan_obj, p: Plan, b: Bundle, workspace) -> list:
     return [f for f in files if f and f != "<python>"]
 
 
-def _reload_inputs(p: Plan, limits=None) -> tuple[list[Table], dict[str, list[Table]]]:
+def _reload_inputs(p: Plan) -> tuple[list[Table], dict[str, list[Table]]]:
     """Re-read every input named by the plan from disk, in the original order, and check its hash."""
     cur_srcs, hist_srcs = [], {}
     for inp in p.inputs:
@@ -218,17 +223,17 @@ def _reload_inputs(p: Plan, limits=None) -> tuple[list[Table], dict[str, list[Ta
         bucket = cur_srcs if role == "current" else hist_srcs.setdefault(role.split(":", 1)[1], [])
         if src not in bucket:
             bucket.append(src)
-    tables = load_tables(cur_srcs, limits=limits)
-    hist = _load_history(hist_srcs, limits)
+    tables = load_tables(cur_srcs)
+    hist = _load_history(hist_srcs, None, (p.params or {}).get("period"))
     return tables, hist
 
 
-def _revalidate(p: Plan, b: Bundle, path: str, *, limits=None) -> None:
+def _revalidate(p: Plan, b: Bundle, path: str) -> None:
     """Re-derive the plan from the bundle and hashed inputs; execution requires the identical seal."""
     tables = getattr(p, "_tables", None)
     hist = getattr(p, "_history", None)
     if tables is None:
-        tables, hist = _reload_inputs(p, limits)
+        tables, hist = _reload_inputs(p)
     by_name = {t.name: t for t in list(tables) + [t for ts in (hist or {}).values() for t in ts]}
     for inp in p.inputs:
         t = by_name.get(inp["name"])
@@ -429,6 +434,13 @@ def _merge_rules(base: Rules, new: Rules) -> Rules:
     return out
 
 
+def _save(bundle: Bundle, target) -> None:
+    """Write the bundle to ``target`` (if any) and remember where it lives."""
+    if target:
+        save_bundle(bundle, target)
+        bundle.path = str(target)  # type: ignore[attr-defined]
+
+
 @bulk
 def amend(blueprint, rules, *, out: str | Path | None = None, note: str = "rules amended") -> Bundle:
     """Fold approved corrections into a *new* blueprint version (old versions kept for rollback)."""
@@ -451,10 +463,7 @@ def amend(blueprint, rules, *, out: str | Path | None = None, note: str = "rules
     nb.semantic_hash = nb.compute_semantic_hash()
     nb.history = list(bp.history) + [VersionEntry(nb.version, nb.semantic_hash, note, nb.created)]
     bundle = Bundle(nb, b.reference, b.reference_name, history)
-    target = out or path
-    if target:
-        save_bundle(bundle, target)
-        bundle.path = str(target)  # type: ignore[attr-defined]
+    _save(bundle, out or path)
     emit("amend", {"blueprint_id": nb.blueprint_id, "version": nb.version})
     return bundle
 
@@ -473,10 +482,7 @@ def rollback(blueprint, version: int, *, out: str | Path | None = None) -> Bundl
     old.history = list(b.blueprint.history) + [VersionEntry(old.version, old.semantic_hash,
                                                             f"rollback to v{version}", old.created)]
     bundle = Bundle(old, b.reference, b.reference_name, history)
-    target = out or path
-    if target:
-        save_bundle(bundle, target)
-        bundle.path = str(target)  # type: ignore[attr-defined]
+    _save(bundle, out or path)
     return bundle
 
 

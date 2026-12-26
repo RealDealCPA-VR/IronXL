@@ -81,7 +81,6 @@ class RegionMapping:
     matches: list[RecordMatch] = field(default_factory=list)
     absent: list[RegionRow] = field(default_factory=list)
     conflicted: list[RegionRow] = field(default_factory=list)
-    unbound_fields: list[str] = field(default_factory=list)
     unaddressable: list[RegionRow] = field(default_factory=list)
 
 
@@ -415,7 +414,11 @@ def _bind_fields(bp: Blueprint, reg: Region, t: Table, b: Binding, period: str |
                                           region_id=reg.id))
                 continue
             ok, why = compatible(f, rules[f.id], dtypes[rules[f.id]], ctx, period or bp.period.reference)
-            if not ok:         # an approval settles the choice between candidates, not scale, unit or period
+            cy = _fold(rules[f.id], period or bp.period.reference)
+            hs = {g.id: header_similarity(_fold(g.header or g.id, bp.period.reference), cy) for g in inputs}
+            if ok and hs[f.id] < 1 and (crossed := next((g for g in inputs if hs[g.id] == 1), None)):
+                ok, why = False, f"the column is labelled like field '{crossed.header or crossed.id}'"
+            if not ok:         # an approval settles the choice between candidates, not scale, unit, period or label
                 excs.append(PlanException(f"binding-period-{reg.id}-{f.id}", "review",
                                           "period" if why.startswith("column is labelled") else "incompatible_binding",
                                           f"approved binding {f.id} <- '{rules[f.id]}', but {why}", region_id=reg.id))
@@ -438,8 +441,10 @@ def _bind_fields(bp: Blueprint, reg: Region, t: Table, b: Binding, period: str |
                 row.append(float("-inf"))
                 rrow.append(float("-inf"))
                 continue
-            ref, cy = bp.period.reference, fold_years(c, period or bp.period.reference)     # '2025' ~ '2026'
-            sc = max(header_similarity(fold_years(h or "", ref), cy) for h in (f.header, f.id))
+            ref, cy = bp.period.reference, _fold(c, period or bp.period.reference)     # 'FY2025' ~ '2026'
+            hs = [_fold(h or "", ref) for h in (f.header, f.id)]
+            hs = hs if re.search(r"@[yp]|\d\d", cy) else [h.replace("@y", "") for h in hs]   # 'Actual': this period's
+            sc = max(header_similarity(h, cy) for h in hs)
             rrow.append(sc)
             row.append(sc if sc >= cal["auto_accept"] else float("-inf"))
             if sc < cal["auto_accept"]:
@@ -561,9 +566,10 @@ def match_records(bp: Blueprint, tables: list[Table], bindings: list[Binding], p
         ctx = region_context(reg)
         fields = {f.id: f for f in reg.fields}
         pct = {f.id for f in reg.fields if f.unit == "percent"}
-        want = {fid: column_rules(ctx["currency"], [r.get(col) for r in t.rows], t.decimal_comma, fid in pct)
-                for fid, col in b.field_map.items()}        # field -> (currency or False: none readable, mark)
-        rm.unbound_fields = [f.id for f in reg.fields if f.role == "input" and f.id not in b.field_map]
+        pts = {f.id for f in reg.fields if f.unit != "percent" and re.search(           # 'Rate (%)' holding 7.5
+            r"%|(?<![a-z])(?:per ?cent|pct)(?![a-z])", f.header or "", re.I)}
+        want = {fid: column_rules(ctx["currency"], [r.get(col) for r in t.rows], t.decimal_comma, fid in pct,
+                                  fid in pts) for fid, col in b.field_map.items()}   # field -> (currency|False, mark)
         ident = b.identity or ["key"]
         extra_vals = {}
         if model is not None:
@@ -608,6 +614,7 @@ def match_records(bp: Blueprint, tables: list[Table], bindings: list[Binding], p
             for fid, col in b.field_map.items():
                 cur_want, mark = want[fid]
                 v, st, cur = parse_number(row.get(col), mark)
+                v = v.scaleb(2) if fid in pts and v is not None and "%" in str(row.get(col)) else v    # 7.5% -> 7.5
                 if st != "null" and (cur_want is False or (cur and cur != cur_want)):   # not the region's currency
                     v, st = None, "invalid"
                 m.values[fid], m.value_status[fid] = v, st
@@ -694,7 +701,8 @@ def match_records(bp: Blueprint, tables: list[Table], bindings: list[Binding], p
                                           f"{len(ms)} source records ({', '.join(str(x.raw_key) for x in ms)}) map to "
                                           f"'{ms[0].target.key}' in {reg.sheet}; not written until resolved",
                                           [f"{reg.sheet}!R{row}"], region_id=reg.id,
-                                          proposal={"rule": "region_policies.duplicates = 'sum'"}))
+                                          proposal={"rule": "region_policies.duplicates", "region": reg.id,
+                                                    "duplicates": "sum"}))
         same = []
         for fid, col in b.field_map.items():
             f = fields[fid]
@@ -772,8 +780,8 @@ def match_records(bp: Blueprint, tables: list[Table], bindings: list[Binding], p
                                           f"new record '{m.raw_key}'{f' ({m.group})' if m.group else ''} for "
                                           f"{reg.sheet}: region expansion is not authorized; quarantined",
                                           [f"{t.name}:{m.line}"], region_id=reg.id,
-                                          proposal={"rule": "region_policies.expansion = 'authorized'",
-                                                    "region": reg.id}))
+                                          proposal={"rule": "region_policies.expansion", "region": reg.id,
+                                                    "expansion": "authorized"}))
                 continue
             m.status, m.via = "new", "group" if m.group else "append"
             if any(not str(m.labels.get(f.id) or "").strip() for f in reg.fields if f.role == "label"):
@@ -820,6 +828,12 @@ def _subtotal(m: RecordMatch, totals: dict) -> bool:
         return True
     n, sums = totals[m.group]
     return any(v and n > 2 and v == sums[fid] - v for fid, v in m.values.items())
+
+
+def _fold(header: str, year) -> str:
+    """A header with its own period's year as '@y' (the year before as '@p'), however written: 'Budget FY2025' for
+    2025 and 'Budget 2026' for 2026 both read 'Budget @y'; 'Budget 2024' for 2026 stays itself."""
+    return re.sub(r"(?<![a-z])(?:fy|cy) ?'?(?=@[yp])", "", fold_years(header, year), flags=re.I)
 
 
 def _distinct_codes(a: str, b: str) -> bool:

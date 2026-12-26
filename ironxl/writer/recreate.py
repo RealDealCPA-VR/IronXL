@@ -178,14 +178,8 @@ def _fill_from_excel(p: Patcher) -> dict:
 
 
 def _formula_at(p: Patcher, sheet: str, row: int, col: int) -> str | None:
-    root = p.sheet_root(sheet)
-    r = p._row(root, row, create=False)
-    if r is None:
-        return None
-    c = p._cell(r, row, col, create=False)
-    if c is None:
-        return None
-    f = c.find(q("f"))
+    c = p.cell_at(p.sheet_root(sheet), row, col)
+    f = c.find(q("f")) if c is not None else None
     if f is not None and f.get("t") == "shared" and not f.text:
         p.deshare_all(sheet)                 # a shared formula's other cells take their text from its master
     return f.text if f is not None and f.text else None

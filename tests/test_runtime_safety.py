@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -642,3 +643,55 @@ def test_misspelt_or_malformed_region_policies_are_refused(tmp_path):
                   {"region_policies": {rid: {"sections": {"x": [rid]}}}}):     # (the proposal's shape: choose one)
         with pytest.raises(InvalidInputError):            # refused as invalid, never a crash of another type
             api.validate_rules(bp, api._rules(rules))
+
+
+def test_python_dash_m_ironxl_runs_the_command_line():
+    root = Path(__file__).resolve().parents[1]
+    r = subprocess.run([sys.executable, "-m", "ironxl", "capabilities"], cwd=root, capture_output=True, text=True,
+                       env=dict(os.environ, IRONXL_EXCEL="0"), timeout=120)
+    assert r.returncode == 0, r.stderr
+
+
+def test_inspect_of_a_cell_without_its_sheet_is_a_usage_error(tmp_path, capsys):
+    ref, _csv = _tb_inputs(tmp_path)
+    api.learn(ref, out=tmp_path / "bp.ixl")
+    assert cli.main(["inspect", str(tmp_path / "bp.ixl"), "--cell", "B5"]) == 5
+    err = json.loads(capsys.readouterr().err)
+    assert err["error"] == "invalid_input" and "TB!C5" in err["message"]
+
+
+def test_history_for_the_plan_period_or_later_is_refused(tmp_path, capsys):
+    ref, csv = _tb_inputs(tmp_path)
+    api.learn(ref, out=tmp_path / "bp.ixl")
+    for year in ("2026", "2027"):
+        args = ["plan", str(tmp_path / "bp.ixl"), "--data", str(csv), "--period", "2026", "--history",
+                f"{year}={csv}", "--out", str(tmp_path / f"p{year}.json")]
+        assert cli.main(args) == 5 and not (tmp_path / f"p{year}.json").exists()
+        assert "not earlier than the plan period" in json.loads(capsys.readouterr().err)["message"]
+    assert cli.main(["plan", str(tmp_path / "bp.ixl"), "--data", str(csv), "--period", "2026", "--history",
+                     f"2025={csv}", "--out", str(tmp_path / "ok.json")]) in (0, 2)
+
+
+def test_a_batch_job_lives_in_exactly_one_place(tmp_path):
+    out = tmp_path / "out"
+    for st in batch.STATES:
+        (out / st).mkdir(parents=True)
+    (out / "rejected" / "j1").mkdir()                       # an earlier run rejected j1, then one sent it to review
+    (out / "review" / "j1.xlsx").write_bytes(b"draft")
+    (out / "review" / "j1.report.json").write_text("{}")
+    staged = tmp_path / "stage"
+    staged.mkdir()
+    (staged / "o.xlsx").write_bytes(b"ok")
+    batch._publish(out, {"id": "j1", "status": "verified", "output": str(staged / "o.xlsx"), "report": None,
+                         "staging": str(staged)})
+    assert sorted(p.relative_to(out).as_posix() for p in out.rglob("*")) == [
+        "rejected", "review", "verified", "verified/j1.xlsx"]
+
+
+def test_diff_shows_every_formula_with_its_equals_sign(tmp_path):
+    a, b = tmp_path / "a.xlsx", tmp_path / "b.xlsx"
+    a.write_bytes(_book({"A1": 1, "B1": "=A1*2", "C1": "=A1+1"}))
+    b.write_bytes(_book({"A1": 1, "B1": "=A1*3", "D1": "=A1-1"}))
+    got = {c["cell"]: (c["change"], c.get("old"), c.get("new")) for c in api.diff(a, b)["cells"]}
+    assert got == {"S!B1": ("modified", "=A1*2", "=A1*3"), "S!C1": ("removed", "=A1+1", None),
+                   "S!D1": ("added", None, "=A1-1")}

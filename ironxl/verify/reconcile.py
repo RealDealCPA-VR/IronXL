@@ -19,8 +19,8 @@ from decimal import Decimal, InvalidOperation
 
 from ..formulas.references import cell_name
 from ..ir.schema import Check
-from .sources import (column_rules, file_sha256, key_text, month_axis_start, read_source, region_currency, to_decimal,
-                      years_named)
+from .sources import (column_rules, file_sha256, key_text, month_axis_start, points, read_source, region_currency,
+                      same_header, to_decimal, years_named)
 
 
 def _dec(v) -> Decimal | None:
@@ -162,7 +162,7 @@ def _vs_reference(bp, reg, b, recs, year, rules=None) -> list[bool]:
     out = []
     for fid, col in b.field_map.items():
         rule = rules[fid] if rules else column_rules(region_currency(reg), [r.get(col) for _l, r in recs], getattr(
-            recs, "decimal_comma", False), fields[fid].unit == "percent")
+            recs, "decimal_comma", False), fields[fid].unit == "percent", points(fields[fid]))
         for _l, rec in recs:
             at = (rowof.get(key_text(rec.get(b.key_column), year, start)), fields[fid].col)
             if (v := to_decimal(rec.get(col), *rule)[0]) is not None and at in cells:
@@ -254,8 +254,8 @@ def _reconcile_region(bp, reg, b, recs, ledger, out_model, rows, problems, unres
         c.sheet == reg.sheet and c.row == hr or f"{c.sheet}!{c.ref}" in bp.period.cells)]
     if dated and str(year) != bp.period.reference:
         unresolved.append(f"{dated[0]}: a date, not rolled from {bp.period.reference} to {year}")
-    rules = {fid: column_rules(cur, [r.get(col) for _l, r in recs], getattr(recs, "decimal_comma", False), fid in pct)
-             for fid, col in b.field_map.items()}
+    rules = {fid: column_rules(cur, [r.get(col) for _l, r in recs], getattr(recs, "decimal_comma", False), fid in pct,
+                               any(points(f) for f in reg.fields if f.id == fid)) for fid, col in b.field_map.items()}
     raws = defaultdict(set)
     for rr in reg.rows:
         raws[key_text(rr.key, bp.period.reference, start)].add(str(rr.key).strip().casefold())
@@ -265,20 +265,45 @@ def _reconcile_region(bp, reg, b, recs, ledger, out_model, rows, problems, unres
     groups = {key_text(rr.group) for rr in reg.rows}
     moved = {key_text(k): key_text(g) for k, g in bp.rules.region_policies.get(reg.id, {}).get("reclassify",
                                                                                               {}).items()}
+    approved = bp.rules.field_bindings.get(reg.id, {})
     for fid, col in b.field_map.items():
         f = next((x for x in reg.fields if x.id == fid), None)
+        other = f and next((x for x in reg.fields if x is not f and x.role == "input" and same_header(x.header, col)
+                            and not same_header(f.header, col)), None)
+        if f and (other or approved.get(fid) != col and not same_header(f.header, col) and
+                  not same_header(fid, col)):
+            (unresolved if approved.get(fid) == col else problems).append(
+                f"{b.table}: column '{col}' is bound to {f.header or fid!r}" + (
+                    f" but is labelled like {other.header!r}" if other else ", whose header it does not match"))
         want = (_scale_of(f.header) if f and _scale_of(f.header) != 1 else _scale_of(reg.title))
         if _scale_of(col) != want:
             problems.append(f"{b.table}: column '{col}' is in units of {_scale_of(col)}, the field of {want}")
         cc, fc = _ccy_of(col), _ccy_of(f and f.header) or _ccy_of(reg.title)
         if cc and fc and cc != fc:
             problems.append(f"{b.table}: column '{col}' is in {sorted(cc)}, the field in {sorted(fc)}")
+    problems += [f"{b.table}: column '{c}' is bound as a label of {fid!r}, not a label field of {reg.id}"
+                 for fid, c in b.label_columns.items() if fid not in {x.id for x in reg.fields if x.role == "label"}]
+    for c in {c for _l, r in recs for c in r} - set(b.field_map.values()):      # 'Currency: EUR', 'Units: 000s'
+        vals = {str(r.get(c)).strip().lower() for _l, r in recs if str(r.get(c) or "").strip()}
+        if vals and all(re.fullmatch(_CCY, v) for v in vals) and _ccy_of(cur) and set().union(
+                *map(_ccy_of, vals)) != _ccy_of(cur):
+            problems.append(f"{b.table}: column '{c}' puts the amounts in {sorted(vals)}, the region in {cur}")
+        if vals and all(re.fullmatch(r"\(?(?:thousands?|millions?|billions?|000s?|k|m|mn|bn)\)?", v) for v in vals) \
+                and {_scale_of(f"({v.strip('()')})") for v in vals} != {_scale_of(reg.title)}:
+            problems.append(f"{b.table}: column '{c}' puts the amounts in {sorted(vals)}, the region in units of "
+                            f"{_scale_of(reg.title)}")
     index: dict[str, list[int]] = defaultdict(list)
     for row in rows:
         k = _out_identity(reg, ident, row, out_model, year, start, clash)
         if k is not None:
             index[k].append(row)
     fields = {f.id: f for f in reg.fields}
+    ref_cells = {(c.row, c.col): c.value for c in bp.cells if c.sheet == reg.sheet}
+    ref_rows = {}                      # the reference's own record identities -> its row
+    for rr in reg.rows:
+        parts = [_kt(rr.key if fid == "key" else rr.group if fid == reg.group_field else ref_cells.get(
+            (rr.row, fields[fid].col)) if fid in fields else None, bp.period.reference, start, clash) for fid in ident]
+        ref_rows[None if None in parts else " | ".join(parts)] = rr.row
     consumed_rows: dict[int, list] = defaultdict(list)
     for line, rec in recs:
         stats["records"] += 1
@@ -317,7 +342,7 @@ def _reconcile_region(bp, reg, b, recs, ledger, out_model, rows, problems, unres
                         f"{where}: {f.header or f.id} is {rec.get(col)!r} in the data but {out!r} in the output")
                 elif f.role == "group" and out not in groups:
                     problems.append(f"{where}: category {ci and ci.value!r} is not one of {reg.sheet}'s")
-                elif f.role == "group" and status != "new" and ident == ["key"] and out != key_text(
+                elif f.role == "group" and k in ref_rows and ident == ["key"] and out != key_text(
                         was := ref_group.get(k)) and (
                         out is None or moved.get(key_text(rec.get(b.key_column))) != out):
                     problems.append(f"{where}: category {was!r} became {ci and ci.value!r} without an approved "
@@ -379,14 +404,20 @@ def _reconcile_region(bp, reg, b, recs, ledger, out_model, rows, problems, unres
             else:
                 stats["values_ok"] += len(items)
     for row in rows:
+        ref_row = ref_rows.get(_out_identity(reg, ident, row, out_model, year, start, clash))
+        if row not in consumed_rows and ref_row is None:
+            problems.append(f"{reg.sheet} row {row} is neither a source record nor a record of the reference")
+            continue
         for f in reg.fields:
             if f.role == "input" and (row not in consumed_rows or f.id not in b.field_map):
-                _explain_unsourced(reg, f, row, out_model, problems, stats, policy_ok=f.id in b.field_map)
+                _explain_unsourced(reg, f, row, out_model, problems, stats, policy_ok=f.id in b.field_map,
+                                   carried=None if row in consumed_rows else ref_cells.get((ref_row, f.col)))
 
 
-def _explain_unsourced(reg, f, row, out_model, problems, stats, policy_ok=False) -> None:
-    """A region input cell with no source record must be blank, or an approved zero / carried-forward value.
-    Absence policies apply only where a bound source genuinely lacks the record (``policy_ok``)."""
+def _explain_unsourced(reg, f, row, out_model, problems, stats, policy_ok=False, carried=None) -> None:
+    """A region input cell with no source record must be blank, or an approved zero / carried-forward value: the
+    reference's own value of that record (``carried``). Absence policies apply only where a bound source genuinely
+    lacks the record (``policy_ok``)."""
     ci = out_model.get(reg.sheet, row, f.col)
     loc = f"{reg.sheet}!{cell_name(row, f.col)}"
     if _blank(ci):
@@ -399,10 +430,12 @@ def _explain_unsourced(reg, f, row, out_model, problems, stats, policy_ok=False)
     if reg.absence == "zero" and got == 0:
         stats["policy_cells"] += 1
         return
-    if reg.absence == "carryforward" and got is not None:
-        stats["policy_cells"] += 1      # value equality with the reference is checked by cell parity
+    if reg.absence == "carryforward" and got is not None and got == _dec(carried):
+        stats["policy_cells"] += 1
         return
-    problems.append(f"{loc}: holds {ci.value!r} but no source record supplies it (stale prior-period data?)")
+    problems.append(f"{loc}: holds {ci.value!r}, not the reference's {carried!r} carried forward" if
+                    reg.absence == "carryforward" else
+                    f"{loc}: holds {ci.value!r} but no source record supplies it (stale prior-period data?)")
 
 
 __all__ = ["reconcile", "load_inputs"]

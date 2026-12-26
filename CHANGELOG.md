@@ -1,5 +1,61 @@
 # Changelog
 
+## 0.11.0 — 2026-12-26
+
+An eleventh review round: one reviewer used IronXL end to end as an accountant would, one forged plans and
+corrupted outputs to make the verifier accept wrong workbooks, one looked for code that could go. Each of the 21
+wrong outputs it got through is now caught, and each fix has a test that fails without it.
+
+**The verifier now checks, independently of the plan:**
+- **Where values go:** a planned value may land only on an input or comparative cell of a record row, a recorded
+  period label, or a new row. Totals, links, labels and titles overwritten with numbers fail.
+- **Whose comparative it is:** a comparative must come from the same record's row of the reference or of the
+  history file, not just from the right column or period.
+- **Statement lines:** a line deleted while its record is still in the source fails.
+- **Every way a region is totalled:** one-row group blocks, totals over the header or spacer rows, and totals written
+  as a chain of cells (`=B4+B5+…`, `SUM(B4,B5,…)`) must all read the new rows.
+- **Statements that look records up by name** (VLOOKUP, INDEX/MATCH, SUMIF): a record with no line, or a line whose
+  record is gone, goes to review.
+- **Carried and unsourced rows:** a carried-forward value must equal the reference's own, and every row of a records
+  region must be a source record or a record of the reference.
+- **Column bindings:** a source column bound to a field whose header it does not match (Budget into Actual) fails
+  unless that binding was approved; a currency or scale column cannot be hidden as a label.
+- **New records:** whether a record is new is decided by the reference, not by the plan, so a category change always
+  needs an approved reclassification.
+
+**Planning:**
+- **Held for review:** a new record in a one-person group block, and records added to or removed from a region
+  that other lines look up by name, go to review instead of being written without their line.
+- **Chain totals:** the writer refuses to translate a chain of single cells into which a row is inserted, so the
+  plan is blocked instead of silently leaving the row out.
+- **Percentages:** a column headed "%" that holds percentage points takes "7.5%" as 7.5; bare fractions sent to it
+  go to review.
+- **Period-stamped headers:** "Actual 2026" binds to "Actual FY2025" when the years are the plan's and the
+  reference's, so a budget-vs-actual sheet rolls forward year after year, its prior-year column from the column
+  headed like it.
+- **Balanced totals:** a total that is exactly zero in the reference (a balanced trial balance) must stay zero, so a
+  sign-flipped export goes to review.
+- **Proposals:** conflict, expansion and null-value exceptions now carry `amend`-format proposals, and every
+  section sharing a header row is asked about its comparative column in the first plan, not one per round.
+- **Lookups as parameters:** one cell reading a record by name (a rate, a parameter) no longer holds a new record
+  for review; only lines that look records up one by one do.
+
+**Fixes:**
+- **Uncalculated formulas:** a formula the reference never calculated (a workbook saved by a library) gets its
+  result in the output.
+- **Blank tokens:** "N/A" reads as blank in any case.
+- **Diff:** added and removed formulas are shown with their "=".
+- **Batch:** a job verified after an earlier rejection no longer leaves its rejected copy behind.
+- **CLI:**
+  - `python -m ironxl` works;
+  - `inspect --cell` without a sheet is an input error;
+  - a history period not before the plan period is refused.
+- **Lint:** ruff's rules are pinned, so a newer ruff cannot fail CI.
+
+**Less code:** a separate review found no dead subsystem; its duplicate helpers, unused parameters and fields, and
+stale comments were removed. With the new checks the package grew by 331 lines net (+749 / −418); the tests by
+495 (731 tests).
+
 ## 0.10.0 — 2026-12-26
 
 A full code review in ten independent rounds, each finding reproduced before it was fixed and covered by a test

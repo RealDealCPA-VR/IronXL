@@ -537,7 +537,7 @@ def test_ytd_is_not_an_amount_and_header_years_are_relative(tmp_path):
 
 def test_blank_in_an_unreadable_column_is_null_on_both_sides(tmp_path):
     rules = column_rules(None, ["12.5%", "", "9"])
-    assert rules[0] is False and rules == norm_rules(None, ["12.5%", "", "9"])
+    assert rules[0] is False and rules[:2] == norm_rules(None, ["12.5%", "", "9"])
     assert to_decimal("", *rules) == (None, True)
     p, _ = _pct_plan(tmp_path, ["12.5%", "", "9"])
     assert {e.kind for e in p.exceptions if "South" in e.message} == {"missing_input"}
@@ -1261,3 +1261,225 @@ def test_the_row_mapper_shortcut_equals_replaying_every_edit():
         assert all(m.final(sh, r) == replay.final(sh, r) for sh in "AB" for r in range(1, 50))
     assert fast > 1000
 
+
+
+def _forged(tmp_path, plan, mutate):
+    """What a buggy planner would hand the writer: plan changed by ``mutate(ops, plan)``, resealed, written, verified;
+    the source_reconciliation check."""
+    import copy
+    from ironxl.ir.plan_integrity import seal
+    from ironxl.writer.recreate import execute
+    p2 = copy.deepcopy(plan)
+    for a in ("_bundle", "_tables", "_history"):
+        setattr(p2, a, getattr(plan, a))
+    mutate(p2.operations, p2)
+    seal(p2)
+    execute(p2, plan._bundle, tmp_path / "f.xlsx", overwrite=True)
+    return next(c for c in ironxl.verify(tmp_path / "f.xlsx", plan=p2, backends=[]).checks
+                if c.id == "source_reconciliation")
+
+
+_STAFF = [["Payroll FY2025"], [], ["Name", "Dept", "Salary"], ["Ann", "Eng", 120], ["Bob", "Eng", 110],
+          ["Dee", "Sales", 90], ["Eve", "Sales", 85], ["Fay", "Ops", 70], ["Total", None, "=SUM(C4:C8)"], []]
+
+
+@pytest.mark.parametrize("reader", ["=SUM(C8:C8)", "=C8"])
+def test_a_one_row_group_read_from_outside_is_flagged_when_it_grows(tmp_path, reader):
+    data = [["name", "dept", "salary"]] + [[n, d, v + 1] for n, d, v in (r for r in _STAFF[3:8])] + [["Hal", "Ops", 65]]
+    p, _ = _amended(tmp_path, _STAFF + [["Ops pay", None, reader]], data, {"expansion": "authorized"})
+    assert p.status != "ready" and any(e.kind == "uncovered_insert" for e in p.exceptions), p.exceptions
+
+
+_BVA = [["Budget vs actual FY2025"], [], ["Line", "Budget", "Actual"], ["Revenue", 1000, 1050], ["Grants", 300, 280],
+        ["Staff", 600, 620], ["Total", "=SUM(B4:B6)", "=SUM(C4:C6)"]]
+_BVA_DATA = [["Line", "Budget", "Actual"], ["Revenue", 1100, 1180], ["Grants", 320, 300], ["Staff", 650, 640]]
+
+
+def test_columns_bound_the_wrong_way_round_fail_and_an_approved_swap_is_held(tmp_path):
+    p, _ = _book(tmp_path, _BVA, _BVA_DATA)
+    assert p.status == "ready"
+
+    def swap(ops, pl):
+        pl.bindings[0].field_map = {"budget": "Actual", "actual": "Budget"}
+        for r in range(4, 7):
+            a, c = (next(o for o in ops if o["op"] == "set_value" and o["cell"] == f"{x}{r}") for x in "BC")
+            a["value"], c["value"] = c["value"], a["value"]
+    rec = _forged(tmp_path, p, swap)
+    assert rec.status == "fail" and any("labelled like 'Budget'" in i for i in rec.items), rec.items
+    reg = ironxl.inspect(tmp_path / "w.ixl")["regions"][0]["id"]
+    ironxl.amend(tmp_path / "w.ixl", {"field_bindings": {reg: {"budget": "Actual", "actual": "Budget"}}})
+    p = ironxl.plan(tmp_path / "w.ixl", [tmp_path / "w.csv"], period="2026")
+    assert p.status != "ready" and any("labelled like field" in e.message for e in p.exceptions)
+
+
+_TB = [["Trial balance FY2025"], [], ["Account", "Type", "Balance"], ["Sales", "Revenue", 900], ["Rent", "Expense", 40],
+       ["Utilities", "Expense", 9], ["Marketing", "Expense", 25], ["Total", None, "=SUM(C4:C7)"]]
+_TB_DATA = [["account", "type", "balance"], ["Sales", "Revenue", 905], ["Rent", "Expense", 41],
+            ["Marketing", "Expense", 26], ["Software", "Expense", 12]]
+
+
+def _set(sheet, cell, value, kind="number"):
+    from ironxl.formulas.references import split_cell
+    r, c = split_cell(cell)
+    return {"op": "set_value", "sheet": sheet, "row": r, "col": c, "cell": cell, "value": value, "type": kind,
+            "reason": "x"}
+
+
+def test_a_carried_value_and_every_unsourced_row_are_the_references_own(tmp_path):
+    p, vals = _amended(tmp_path, _TB, _TB_DATA, {"expansion": "authorized", "absence": "carryforward"})
+    assert p.status == "ready" and "C6" not in vals, [e.message for e in p.exceptions]
+    out = ironxl.recreate(p, tmp_path / "o.xlsx")
+    assert ironxl.verify(out).status == "verified"
+    for bad in ("777", "0"):
+        rec = _forged(tmp_path, p, lambda ops, pl: ops.append(_set("Sheet", "C6", bad)))
+        assert rec.status == "fail" and any("not the reference's 9" in i for i in rec.items), rec.items
+
+    def extra(ops, pl):
+        ins = next(o for o in ops if o["op"] == "insert_rows")
+        ins["count"] = 2
+        ins["extension"] = ins.get("extension") and dict(ins["extension"], count=2)
+        ins["extensions"] = [dict(e, count=2) for e in ins.get("extensions", [])]
+        ops += [_set("Sheet", "A9", "Consulting", "text"), _set("Sheet", "B9", "Expense", "text"),
+                _set("Sheet", "C9", "50")]
+    rec = _forged(tmp_path, p, extra)
+    assert rec.status == "fail" and any("neither a source record" in i for i in rec.items), rec.items
+
+
+def test_a_record_of_the_reference_marked_new_still_needs_an_approved_reclassification(tmp_path):
+    p, _ = _book(tmp_path, _MIXED, [r if r[0] != "Travel" else ["Travel", "COGS", 21] for r in _DATA])
+    assert p.status != "ready" and any(e.kind == "reclassified" for e in p.exceptions)
+
+    def moved(ops, pl):                 # the moved record passed off as a new one
+        _ready(pl)
+        next(e for e in pl.ledger if str(e.key).casefold() == "travel").status = "new"
+        ops += [_set("Sheet", "B6", "COGS", "text"), _set("Sheet", "C6", "21")]
+    rec = _forged(tmp_path, p, moved)
+    assert rec.status == "fail" and any("without an approved reclassification" in i for i in rec.items), rec.items
+
+
+def _ready(pl):
+    pl.status, pl.exceptions = "ready", [e for e in pl.exceptions if e.severity == "info"]
+
+
+def test_a_label_column_must_be_a_label_field_and_a_currency_column_is_checked(tmp_path):
+    data = [r + ["EUR" if i else "Currency"] for i, r in enumerate(_TB_DATA[:-1])]
+    p, _ = _book(tmp_path, [["Trial balance FY2025"], ["Amounts in USD"]] + _TB[2:], data)
+
+    def hide(ops, pl):
+        _ready(pl)
+        pl.bindings[0].label_columns = dict(pl.bindings[0].label_columns, zz="Currency")
+    rec = _forged(tmp_path, p, hide)
+    assert rec.status == "fail" and all(any(w in i for i in rec.items) for w in (
+        "not a label field", "puts the amounts in ['eur']")), rec.items
+
+
+def _tb_and_pl(tmp_path, line, data, policy):
+    """A TB (records) and a P&L whose lines read it through ``line(row)``; the TB data planned under ``policy``."""
+    wb = Workbook()
+    tb = wb.active
+    tb.title = "TB"
+    for r in [["Trial balance FY2025"], [], ["Account", "Type", "Amount"], ["Sales", "Revenue", 500],
+              ["Rent", "Expense", 36], ["Travel", "Expense", 12], ["Total", None, "=SUM(C4:C6)"]]:
+        tb.append(r)
+    pl = wb.create_sheet("PL")
+    for r in [["Profit and loss FY2025"], [], ["Line", "FY2025"]] + [[a, line(i)] for i, a in enumerate(
+            ["Sales", "Rent", "Travel"], 4)] + [["Net income", "=B4-B5-B6"]]:
+        pl.append(r)
+    wb.save(tmp_path / "w.xlsx")
+    rid = ironxl.learn(tmp_path / "w.xlsx", out=tmp_path / "w.ixl").blueprint.regions[0].id
+    ironxl.amend(tmp_path / "w.ixl", {"region_policies": {rid: policy}})
+    return ironxl.plan(tmp_path / "w.ixl", [G.write_csv(tmp_path / "w.csv", ["account", "type", "amount"], data)],
+                       period="2026")
+
+
+@pytest.mark.parametrize("line", [lambda i: f"=VLOOKUP(A{i},TB!$A$4:$C$6,3,FALSE)",
+                                  lambda i: f"=INDEX(TB!$C$4:$C$6,MATCH(A{i},TB!$A$4:$A$6,0))",
+                                  lambda i: f"=SUMIF(TB!$A:$A,A{i},TB!$C:$C)"])
+@pytest.mark.parametrize("change", ["new", "gone"])
+def test_lines_that_look_records_up_by_key_hold_a_new_or_removed_record(tmp_path, line, change):
+    data = [["Sales", "Revenue", 560], ["Rent", "Expense", 38]] + (
+        [["Travel", "Expense", 9], ["Software", "Expense", 14]] if change == "new" else [])
+    p = _tb_and_pl(tmp_path, line, data, {"expansion": "authorized", "absence": "remove"})
+    assert p.status != "ready" and any(e.id.startswith("lookup-") for e in p.exceptions), p.exceptions
+
+
+def test_one_cell_reading_a_record_as_a_parameter_does_not_hold_a_new_record(tmp_path):
+    wb = Workbook()
+    tb = wb.active
+    tb.title = "TB"
+    for r in [["Trial balance FY2025"], [], ["Account", "Type", "Amount"], ["Sales", "Revenue", 500],
+              ["Rent", "Expense", 36], ["Travel", "Expense", 12], ["Total", None, "=SUM(C4:C6)"]]:
+        tb.append(r)
+    wb.create_sheet("Calc")["A1"] = '=VLOOKUP("Sales",TB!$A$4:$C$6,3,FALSE)*2'
+    wb.save(tmp_path / "w.xlsx")
+    rid = ironxl.learn(tmp_path / "w.xlsx", out=tmp_path / "w.ixl").blueprint.regions[0].id
+    ironxl.amend(tmp_path / "w.ixl", {"region_policies": {rid: {"expansion": "authorized"}}})
+    p = ironxl.plan(tmp_path / "w.ixl", [G.write_csv(tmp_path / "w.csv", ["account", "type", "amount"], [
+        ["Sales", "Revenue", 560], ["Rent", "Expense", 38], ["Travel", "Expense", 9], ["Software", "Expense", 14]])],
+        period="2026")
+    assert p.status == "ready", [e.message for e in p.exceptions]
+
+
+def test_a_rate_in_percentage_points_takes_points_and_refuses_bare_fractions(tmp_path):
+    def plan(rates):
+        wb = Workbook()
+        ws = wb.active
+        for r in [["Commissions FY2025"], [], ["Rep", "Sales", "Rate (%)", "Commission"]] + [
+                [n, s, r, f"=B{i}*C{i}/100"] for i, (n, s, r) in enumerate([("Al", 100, 5), ("Bo", 90, 7.5)], 4)]:
+            ws.append(r)
+        for c in ws["C"][3:]:
+            c.number_format = "0.0"
+        wb.save(tmp_path / "w.xlsx")
+        ironxl.learn(tmp_path / "w.xlsx", out=tmp_path / "w.ixl")
+        return ironxl.plan(tmp_path / "w.ixl", [G.write_csv(tmp_path / "w.csv", ["rep", "sales", "rate"], [
+            ["Al", 110, rates[0]], ["Bo", 95, rates[1]]])], period="2026")
+    p = plan(["5%", "7.5%"])
+    assert p.status == "ready" and {o["cell"]: o["value"] for o in p.operations if o["op"] == "set_value"}[
+        "C5"] == "7.5", [e.message for e in p.exceptions]
+    rec = _forged(tmp_path, p, lambda ops, pl: next(o for o in ops if o.get("cell") == "C5").update(value="0.075"))
+    assert rec.status == "fail" and any("C5" in i for i in rec.items), rec.items
+    assert plan(["0.05", "0.075"]).status != "ready"
+
+
+def test_headers_that_differ_only_in_their_period_bind_and_a_comparative_rolls_from_its_like(tmp_path):
+    from ironxl.planner.plan import _targets
+    rows = [["Budget vs actual FY2025"], [], ["Dept", "Budget FY2025", "Actual FY2025", "Actual FY2024"],
+            ["HR", 220, 231, 205], ["IT", 615, 640, 590], ["Total", "=SUM(B4:B5)", "=SUM(C4:C5)", "=SUM(D4:D5)"]]
+    _book(tmp_path, rows, [["dept", "x"], ["HR", 1], ["IT", 2]])
+    reg = ironxl.inspect(tmp_path / "w.ixl")["regions"][0]["id"]
+    hist = next(f["id"] for f in ironxl.inspect(tmp_path / "w.ixl")["regions"][0]["fields"] if "2024" in str(
+        f["header"]))
+    ironxl.amend(tmp_path / "w.ixl", {"historical": {f"{reg}:{hist}": {"policy": "rollforward"}}})
+    src = G.write_csv(tmp_path / "s.csv", ["Dept", "Actual 2026", "Budget 2026"], [["HR", 240, 235], ["IT", 660, 650]])
+    p = ironxl.plan(tmp_path / "w.ixl", [src], period="2026")
+    vals = {o["cell"]: o["value"] for o in p.operations if o["op"] == "set_value"}
+    assert p.status == "ready" and (vals["B4"], vals["C4"], vals["D4"], vals["D5"]) == ("235", "240", "231", "640"), \
+        [e.message for e in p.exceptions]
+    assert _targets(p._bundle.blueprint, p.bindings, "Budget 2027") and not _targets(
+        p._bundle.blueprint, p.bindings, "Notes")
+
+
+def test_a_balanced_total_stays_zero_and_proposals_are_amend_rules(tmp_path):
+    rows = [["Trial balance FY2025"], [], ["Account", "Balance"], ["Cash", 50], ["Payables", -20], ["Equity", -30],
+            ["Total", "=SUM(B4:B6)"]]
+    p, _ = _book(tmp_path, rows, [["account", "balance"], ["Cash", 61], ["Payables", 22], ["Equity", 30],
+                                  ["Loans", 5], ["Cash", 1]])
+    assert [i["kind"] for i in ironxl.inspect(tmp_path / "w.ixl")["invariants"]] == ["zero"]
+    props = {e.kind: e.proposal for e in p.exceptions if e.kind in ("conflict", "new_unmapped")}
+    assert props["conflict"]["duplicates"] == "sum" and props["new_unmapped"]["expansion"] == "authorized"
+    assert all(pr["region"] == p.bindings[0].region_id for pr in props.values())
+
+
+@pytest.mark.parametrize("blank", ["N/A", "NULL", "None", "NA", "n/a"])
+def test_a_blank_token_reads_as_null_in_any_case_on_both_sides(blank):
+    from ironxl.mapping.normalize import parse_number
+    assert to_decimal(blank, False) == to_decimal(blank) == (None, True) and parse_number(blank)[1] == "null"
+
+
+def test_every_section_sharing_a_header_row_is_asked_about_its_comparative_at_once(tmp_path):
+    bp = ironxl.learn(G.annual_report(tmp_path / "r.xlsx"), out=tmp_path / "r.ixl").blueprint
+    want = {r.id for r in bp.regions for f in r.fields if f.role == "historical"}
+    G.write_csv(tmp_path / "tb.csv", *G.tb_2026_rows(include_insurance=True))
+    p = ironxl.plan(tmp_path / "r.ixl", [tmp_path / "tb.csv"], period="2026")
+    asked = {e.region_id for e in p.exceptions if e.kind == "historical_policy"}
+    assert len(want) > 1 and asked == want, (want, asked)

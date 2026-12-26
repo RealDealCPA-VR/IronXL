@@ -9,6 +9,11 @@ from ..inventory.cells import load_model
 from ..inventory.package import inventory_package
 
 
+def _shown(ci):
+    """A cell's content as Excel shows it in the formula bar: a formula with its "=", else the value."""
+    return "=" + ci.formula if ci.formula else ci.value
+
+
 def diff_workbooks(a: str | Path, b: str | Path, *, max_items: int = 500) -> dict:
     require_supported_workbook(a)
     require_supported_workbook(b)
@@ -28,15 +33,14 @@ def diff_workbooks(a: str | Path, b: str | Path, *, max_items: int = 500) -> dic
             ref = f"{sd.name}!{cell_name(*key)}"
             if x is None:
                 if y.kind != "blank":
-                    cells.append({"cell": ref, "change": "added", "new": y.formula or y.value})
+                    cells.append({"cell": ref, "change": "added", "new": _shown(y)})
                 continue
             if y is None:
                 if x.kind != "blank":
-                    cells.append({"cell": ref, "change": "removed", "old": x.formula or x.value})
+                    cells.append({"cell": ref, "change": "removed", "old": _shown(x)})
                 continue
             if x.kind != y.kind or x.value != y.value or x.formula != y.formula:
-                cells.append({"cell": ref, "change": "modified", "old": x.formula and "=" + x.formula or x.value,
-                              "new": y.formula and "=" + y.formula or y.value})
+                cells.append({"cell": ref, "change": "modified", "old": _shown(x), "new": _shown(y)})
             elif x.style_key != y.style_key:
                 cells.append({"cell": ref, "change": "style"})
     for sd in mb.sheets:

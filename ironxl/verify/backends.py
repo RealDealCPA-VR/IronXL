@@ -63,14 +63,19 @@ def is_error(v) -> bool:
     return isinstance(v, str) and v.upper() in ERRORS
 
 
-def available() -> list[str]:
-    out = []
+def _formulas_missing() -> str | None:
+    """Why the ``formulas`` package cannot be used, or None."""
     try:
         with _FORMULAS_LOCK:
+            os.environ.setdefault("TQDM_DISABLE", "1")
             import formulas  # noqa: F401
-        out.append("formulas")
-    except Exception:
-        pass
+    except Exception as exc:
+        return f"not installed: {exc}"
+    return None
+
+
+def available() -> list[str]:
+    out = [] if _formulas_missing() else ["formulas"]
     if soffice_path():
         out.append("libreoffice")
     if excel_enabled():
@@ -112,7 +117,7 @@ _EXCEL_REFUSED_PARTS = {
     "xl/externalLinks/": "external links", "xl/connections.xml": "data connections",
     "xl/queryTables/": "query tables", "xl/richData/": "linked data types", "xl/vbaProject.bin": "VBA macros",
     "xl/macrosheets/": "Excel 4 macro sheets", "xl/activeX/": "ActiveX controls", "xl/embeddings/": "embedded objects",
-    "xl/model/": "a data model", "customXml/": None,
+    "xl/model/": "a data model",
 }
 _EXCEL_REFUSED_FUNCS = re.compile(
     r"(?<![A-Za-z0-9_])(?:_xlfn\.|_xlws\.)*(WEBSERVICE|RTD|CALL|REGISTER(?:\.ID)?|IMAGE|STOCKHISTORY|TRANSLATE|"
@@ -148,7 +153,7 @@ def excel_refusal(path: str | Path, model) -> str | None:
     with zipfile.ZipFile(path) as z:
         names = z.namelist()
     for prefix, what in _EXCEL_REFUSED_PARTS.items():
-        if what and any(n == prefix or n.startswith(prefix) for n in names):
+        if any(n.startswith(prefix) for n in names):
             return f"workbook has {what}; not given to Excel (it could reach the network or run code)"
     for s, r, c, ci in model.formula_cells():
         m = _EXCEL_REFUSED_FUNCS.search(ci.formula or "")
@@ -336,12 +341,11 @@ def run_formulas(path: str | Path, sheet_names: list[str], model=None) -> Backen
     if what:          # the engine would open the linked workbooks from disk or the network: never follow them
         res.failed = f"workbook has {what}; not evaluated (IronXL never opens linked files)"
         return res
-    os.environ.setdefault("TQDM_DISABLE", "1")
+    missing = _formulas_missing()
+    if missing:
+        return BackendResult("formulas", False, failed=missing)
+    import formulas
     with _FORMULAS_LOCK, tempfile.TemporaryDirectory(prefix="ironxl-fx-") as tmp:
-        try:
-            import formulas
-        except Exception as exc:
-            return BackendResult("formulas", False, failed=f"not installed: {exc}")
         try:
             engine = formulas.ExcelModel().loads(str(_unhide_names(path, Path(tmp)))).finish()
             sol = engine.calculate()
@@ -536,12 +540,9 @@ def _kill_tree(proc: subprocess.Popen) -> None:
 
 def run_formulas_local(model, keys, cyclic=frozenset()) -> BackendResult:
     res = BackendResult("formulas", True)
-    try:
-        with _FORMULAS_LOCK:
-            os.environ.setdefault("TQDM_DISABLE", "1")
-            import formulas  # noqa: F401
-    except Exception as exc:
-        return BackendResult("formulas", False, failed=f"not installed: {exc}")
+    missing = _formulas_missing()
+    if missing:
+        return BackendResult("formulas", False, failed=missing)
     from . import engine_local
     keys = list(keys)
     todo = [k for k in keys if k not in cyclic]
@@ -564,12 +565,9 @@ def run_formulas_arrays(model, anchors, cyclic=frozenset()) -> BackendResult:
     values, at the size of the engine's own result (its whole-workbook mode fits results into the stored range,
     so it cannot tell whether a spill has the right size)."""
     res = BackendResult("formulas", True, mode="array formulas: local consistency")
-    try:
-        with _FORMULAS_LOCK:
-            os.environ.setdefault("TQDM_DISABLE", "1")
-            import formulas  # noqa: F401
-    except Exception as exc:
-        return BackendResult("formulas", False, failed=f"not installed: {exc}")
+    missing = _formulas_missing()
+    if missing:
+        return BackendResult("formulas", False, failed=missing)
     from . import engine_local
     todo = [k for k in anchors if k not in cyclic]
     try:

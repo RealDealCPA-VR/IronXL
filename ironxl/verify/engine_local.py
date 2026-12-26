@@ -14,8 +14,9 @@ Independence. The engine parses, compiles and evaluates each formula itself. Iro
 (read by the verifier's reader), choosing them with its own reference extractor; the engine's own parse
 then decides which ranges the formula reads, and every non-empty cell inside those ranges must have been
 supplied. A formula whose engine-requested ranges were not completely supplied is reported as not covered
-(review), never as verified. Formulas whose references are only known at run time (INDIRECT, OFFSET, CELL,
-INFO), array and data-table formulas, external and 3-D references are not covered in this mode.
+(review), never as verified. Array formulas are recomputed whole (``run_arrays``). Formulas whose references
+are only known at run time (INDIRECT, OFFSET, CELL, INFO), data-table formulas, external and 3-D references are
+not covered in this mode.
 """
 from __future__ import annotations
 
@@ -113,11 +114,10 @@ def _name_targets(model, name: str, depth: int = 0) -> list[tuple[str, object]] 
     return out
 
 
-def build_jobs(model, keys, chunk: int | None = None, arrays: bool = False):
-    """Yield (job, supplied) per chunk, plus a dict of formulas this mode does not cover (with the reason).
+def build_jobs(model, keys, arrays: bool = False):
+    """(jobs of up to CHUNK formulas, formulas this mode does not cover with the reason, the cell index).
 
     With ``arrays`` the keys are array formula anchors, and each job returns their whole result."""
-    chunk = chunk or CHUNK
     idx = _Index(model)
     uncovered: dict[tuple, str] = {}
     jobs = []
@@ -126,7 +126,7 @@ def build_jobs(model, keys, chunk: int | None = None, arrays: bool = False):
     def flush():
         nonlocal cur, vals, names
         if cur:
-            jobs.append({"cells": cur, "values": vals, "names": names})
+            jobs.append({"cells": cur, "values": vals, "names": names, "array": arrays})
         cur, vals, names = [], {}, {}
 
     for key in keys:
@@ -184,12 +184,9 @@ def build_jobs(model, keys, chunk: int | None = None, arrays: bool = False):
         cur.append((s, r, c, f))
         vals.update(supply)
         names.update(cell_names)
-        if len(cur) >= chunk:
+        if len(cur) >= CHUNK:
             flush()
     flush()
-    if arrays:
-        for j in jobs:
-            j["array"] = True
     return jobs, uncovered, idx
 
 
@@ -470,6 +467,18 @@ def _complete(idx: _Index, job: dict, bounds: list, memo: dict | None = None) ->
     return None
 
 
+def _absorb(idx: _Index, job: dict, results: list, values: dict, uncovered: dict) -> None:
+    """Each result of a job into ``values``, or into ``uncovered`` when the engine failed or read an unsupplied
+    cell."""
+    memo: dict = {}
+    for s, r, c, v, bounds, err in results:
+        gap = err or _complete(idx, job, bounds, memo)
+        if gap:
+            uncovered[(s, r, c)] = gap
+        else:
+            values[(s, r, c)] = v
+
+
 def run_local(model, keys, lock, stats: dict | None = None) -> tuple[dict, dict, float, str]:
     """Recompute the given formula cells. Returns (values, uncovered reasons, seconds, mode description).
     ``stats`` (optional) receives ``worker_peak_mb``: the summed peak memory of the worker processes."""
@@ -478,18 +487,6 @@ def run_local(model, keys, lock, stats: dict | None = None) -> tuple[dict, dict,
     jobs, uncovered, idx = build_jobs(model, keys)
     values: dict = {}
     nw = _workers(len(keys))
-
-    def absorb(job, results):
-        memo: dict = {}
-        for s, r, c, v, bounds, err in results:
-            if err:
-                uncovered[(s, r, c)] = err
-                continue
-            gap = _complete(idx, job, bounds, memo)
-            if gap:
-                uncovered[(s, r, c)] = gap
-                continue
-            values[(s, r, c)] = v
 
     mode = "local consistency, in-process"
     pool = None
@@ -502,7 +499,7 @@ def run_local(model, keys, lock, stats: dict | None = None) -> tuple[dict, dict,
     if pool is None:
         with lock:
             for job in jobs:
-                absorb(job, eval_job(job))
+                _absorb(idx, job, eval_job(job), values, uncovered)
     else:
         with pool:
             for job, results, err in pool.map(jobs):
@@ -510,7 +507,7 @@ def run_local(model, keys, lock, stats: dict | None = None) -> tuple[dict, dict,
                     for s, r, c, _f in job["cells"]:
                         uncovered[(s, r, c)] = f"worker failed: {err}"
                 else:
-                    absorb(job, results)
+                    _absorb(idx, job, results, values, uncovered)
         if stats is not None:
             stats["worker_peak_mb"] = round(sum(pool.peaks.values()), 1)
     return values, uncovered, time.time() - t0, mode
@@ -525,17 +522,8 @@ def run_arrays(model, keys, lock) -> tuple[dict, dict, float]:
     out: dict = {}
     with lock:
         for job in jobs:
-            memo: dict = {}
-            for s, r, c, v, bounds, err in eval_job(job):
-                if err:
-                    uncovered[(s, r, c)] = err
-                    continue
-                gap = _complete(idx, job, bounds, memo)
-                if gap:
-                    uncovered[(s, r, c)] = gap
-                    continue
-                out[(s, r, c)] = v[1:]
-    return out, uncovered, time.time() - t0
+            _absorb(idx, job, eval_job(job), out, uncovered)
+    return {k: v[1:] for k, v in out.items()}, uncovered, time.time() - t0
 
 
 if __name__ == "__main__":

@@ -74,9 +74,11 @@ Revenue or Expenses) a new record goes into when several could take it.
 
 ## CLI
 
+`python -m ironxl ...` runs the same command.
+
 ```bash
 ironxl learn reference.xlsx --out report.ixl [--examples fy2024.xlsx] [--rules rules.json]
-ironxl inspect report.ixl [--json] [--cell "TB!C5"]
+ironxl inspect report.ixl [--cell "TB!C5"]    # always JSON (--json is accepted)
 ironxl plan report.ixl --data tb.csv monthly.csv --period 2026 --out plan.json [--history 2025=tb_2025.csv]
 ironxl recreate plan.json --out recreated.xlsx [--allow-partial] [--workspace DIR] [--backend libreoffice]
 ironxl verify recreated.xlsx --plan plan.json [--report report.json] [--backend formulas] [--json]

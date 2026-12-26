@@ -66,7 +66,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("inspect", help="show a blueprint's regions, roles, capabilities and evidence")
     s.add_argument("blueprint")
     s.add_argument("--cell", help="explain one cell, e.g. 'TB!C5'")
-    s.add_argument("--json", action="store_true")
+    s.add_argument("--json", action="store_true", help="accepted for compatibility: inspect always prints JSON")
 
     s = sub.add_parser("plan", help="dry-run: map new data and produce an edit plan")
     s.add_argument("blueprint")
@@ -158,11 +158,7 @@ def _run(a) -> int:
         _print(api.inspect(b), a.json, _learn_human(b) + f"\n  -> {a.out}")
         return E.EXIT_VERIFIED
     if a.cmd == "inspect":
-        if a.cell:
-            _print(api.explain_cell(a.blueprint, a.cell), True)
-        else:
-            info = api.inspect(a.blueprint)
-            _print(info, a.json, pretty_json(info))
+        _print(api.explain_cell(a.blueprint, a.cell) if a.cell else api.inspect(a.blueprint), True)
         return E.EXIT_VERIFIED
     if a.cmd == "plan":
         hist: dict[str, list[str]] = {}

@@ -14,7 +14,7 @@ from ..formulas.translate import references_in
 from ..inventory.cells import WorkbookModel
 from ..ir.schema import CellRecord, Invariant, PeriodInfo, Region
 from ..mapping.normalize import currencies, month_token, period_label
-from .regions import link_target, r1c1_pattern, years_in
+from .regions import _year_number, link_target, r1c1_pattern, years_in
 
 CONTROL_WORDS = re.compile(r"\b(check|control|difference|diff|variance|reconcil\w*|out of balance|balanced?|"
                            r"tie[- ]?out|proof)\b", re.I)
@@ -70,8 +70,7 @@ def detect_period(model: WorkbookModel, regions: list[Region]) -> PeriodInfo:
             text = None
             if ci.kind == "s" and (label or (sd.name, r, c) in key_cells and period_label(ci.value)):
                 text = str(ci.value)
-            elif ci.kind == "n" and (sd.name, r) in header_rows and isinstance(ci.value, (int, float)) \
-                    and ci.value == int(ci.value) and 1900 <= ci.value <= 2100:
+            elif (sd.name, r) in header_rows and _year_number(ci):
                 text = str(int(ci.value))
             ys = years_in(text)
             if ys:
@@ -216,9 +215,11 @@ def classify(model: WorkbookModel, regions: list[Region], period: PeriodInfo,
 
 
 def infer_invariants(model: WorkbookModel, cells: list[CellRecord], evaluator=None) -> list[Invariant]:
+    """A control cell that is TRUE or zero in the reference stays so; so does a total that is exactly zero over
+    non-zero values (a trial balance)."""
     out = []
     for rec in cells:
-        if rec.role != "control" or rec.kind != "f":
+        if rec.role not in ("control", "summary") or rec.kind != "f":
             continue
         val = rec.cached
         if val is None and evaluator is not None:
@@ -226,15 +227,29 @@ def infer_invariants(model: WorkbookModel, cells: list[CellRecord], evaluator=No
                 val = evaluator.value(rec.sheet, rec.row, rec.col)
             except Exception:
                 val = None
-        if isinstance(val, bool) and val is True:
-            out.append(Invariant(f"inv-{rec.sheet}-{rec.ref}".lower(), "true",
-                                 f"control {rec.sheet}!{rec.ref} evaluates TRUE in the reference",
-                                 [f"{rec.sheet}!{rec.ref}"]))
-        elif isinstance(val, (int, float)) and not isinstance(val, bool) and abs(val) < 0.005:
-            out.append(Invariant(f"inv-{rec.sheet}-{rec.ref}".lower(), "zero",
-                                 f"control {rec.sheet}!{rec.ref} is zero in the reference",
+        num = isinstance(val, (int, float)) and not isinstance(val, bool)
+        kind = "true" if val is True and rec.role == "control" else "zero" if num and (
+            abs(val) < 0.005 if rec.role == "control" else val == 0 and _over_values(model, rec)) else None
+        if kind:
+            out.append(Invariant(f"inv-{rec.sheet}-{rec.ref}".lower(), kind, f"{rec.role} {rec.sheet}!{rec.ref} "
+                                 f"{'evaluates TRUE' if kind == 'true' else 'is zero'} in the reference",
                                  [f"{rec.sheet}!{rec.ref}"]))
     return out
+
+
+def _over_values(model: WorkbookModel, rec: CellRecord) -> bool:
+    """Whether a formula reads a non-zero number (in ranges of at most 10,000 cells)."""
+    for ref in references_in(rec.formula or ""):
+        e, sheet = ref.end or ref.start, ref.resolved_sheet(rec.sheet)
+        if None in (ref.start.row, ref.start.col, e.row, e.col) or (e.row - ref.start.row + 1) * (
+                e.col - ref.start.col + 1) > 10000:
+            continue
+        for r in range(min(ref.start.row, e.row), max(ref.start.row, e.row) + 1):
+            for c in range(min(ref.start.col, e.col), max(ref.start.col, e.col) + 1):
+                v = getattr(model.get(sheet, r, c), "value", None)
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and v:
+                    return True
+    return False
 
 
 def tag_region_semantics(regions: list[Region], period: PeriodInfo) -> None:

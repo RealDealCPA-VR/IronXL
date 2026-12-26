@@ -22,9 +22,6 @@ from ..ir.schema import Region
 
 @dataclass
 class Collision:
-    sheet: str
-    op: str
-    rows: tuple[int, int]
     cells: list[str] = field(default_factory=list)
     reason: str = ""
 
@@ -80,8 +77,7 @@ def check_delete(model, reg: Region, rows: set[int], by_row: dict) -> tuple[list
             foreign.append(f"{reg.sheet}!{t['ref']} (table {t['name']})")
     col = None
     if foreign:
-        col = Collision(reg.sheet, "delete", (min(rows), max(rows)), foreign[:50],
-                        "deleting these worksheet rows would also delete content outside region "
+        col = Collision(foreign[:50], "deleting these worksheet rows would also delete content outside region "
                         f"'{reg.title or reg.id}' (columns {idx_to_col(lo)}:{idx_to_col(hi)})")
     return authorized, col
 
@@ -103,8 +99,7 @@ def check_insert(model, reg: Region, at: int, by_row: dict) -> Collision | None:
         if r1 < at <= r2 and (c2 < lo or c1 > hi):
             split.append(f"{reg.sheet}!{t['ref']} (table {t['name']})")
     if split:
-        return Collision(reg.sheet, "insert", (at, at), split[:50],
-                         f"inserting a worksheet row at {at} for region '{reg.title or reg.id}' would split content "
+        return Collision(split[:50], f"inserting a worksheet row at {at} for region '{reg.title or reg.id}' would split content "
                          "beside it")
     return None
 

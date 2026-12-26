@@ -42,7 +42,6 @@ _REL_COMMENTS = "/comments"
 _REL_VML = "/vmlDrawing"
 _REL_DRAWING = "/drawing"
 _REL_TABLE = "/table"
-_REL_CHART = "/chart"
 _CX = "http://schemas.microsoft.com/office/drawing/2014/chartex"
 _XM = "http://schemas.microsoft.com/office/excel/2006/main"
 
@@ -157,7 +156,6 @@ class Patcher:
         self._arrays = {}
 
     def _row(self, root, r: int, create: bool = True):
-        import bisect
         idx, order = self._row_index(root)
         if r in idx:
             return idx[r]
@@ -196,6 +194,11 @@ class Patcher:
             prev.addnext(new)
         return new
 
+    def cell_at(self, root, r: int, c: int):
+        """The <c> element at (r, c) of a sheet's root, or None."""
+        row = self._row(root, r, create=False)
+        return None if row is None else self._cell(row, r, c, create=False)
+
     def _style_of(self, root, r: int, c: int) -> str | None:
         row = self._row(root, r, create=False)
         if row is None:
@@ -227,14 +230,7 @@ class Patcher:
             cel.set("t", "b")
             etree.SubElement(cel, q("v")).text = "1" if value else "0"
         elif vtype == "text":
-            # untrusted text is always stored as an inline *string*: never interpreted as a formula
-            cel.set("t", "inlineStr")
-            is_ = etree.SubElement(cel, q("is"))
-            t = etree.SubElement(is_, q("t"))
-            text = _xml_safe(str(value))
-            t.text = text
-            if text != text.strip() or "\n" in text:
-                t.set(XML_SPACE, "preserve")
+            _inline_text(cel, str(value))
         else:
             raise UnsupportedOperationError(f"unknown value type {vtype}")
         self.touch(self.sheets[sheet]["part"])
@@ -455,7 +451,7 @@ class Patcher:
         hls = root.find(q("hyperlinks"))
         if hls is not None:
             for hl in list(hls.findall(q("hyperlink"))):
-                new, dropped, _ = translate_sqref(hl.get("ref", ""), sheet, edit)
+                new = translate_sqref(hl.get("ref", ""), sheet, edit)
                 if not new:
                     raise UnsupportedOperationError(f"{sheet}: deleting rows would drop hyperlink {hl.get('ref')}")
                 hl.set("ref", new)
@@ -463,7 +459,7 @@ class Patcher:
                                  q("selection"), q("protectedRange"))):
             for attr in ("ref", "sqref", "activeCell"):
                 if el.get(attr) and el.getparent() is not None:
-                    new = translate_sqref(el.get(attr), sheet, edit)[0]
+                    new = translate_sqref(el.get(attr), sheet, edit)
                     if new:
                         el.set(attr, new)
                     elif el.tag in (q("ignoredError"), q("selection")):   # Excel forgets these with their cells
@@ -497,9 +493,7 @@ class Patcher:
         res = translate_formula_structural(text, home or "\x00", edit, home_row)
         if res.unsupported:
             raise UnsupportedOperationError(f"{where}: {'; '.join(res.unsupported)}")
-        if res.ref_errors:
-            self.log.ref_errors_introduced += res.ref_errors
-            self.log.notes.append(f"{where}: {res.ref_errors} reference(s) became #REF!")
+        self._log_ref_errors(where, res.ref_errors)
         self.log.formulas_extended += res.extended
         return res.text
 
@@ -540,10 +534,13 @@ class Patcher:
             out.append(txt)
         if spans:
             raise UnsupportedOperationError(f"{where}: {'; '.join(spans)}")
-        if errors:
-            self.log.ref_errors_introduced += errors
-            self.log.notes.append(f"{where}: {errors} reference(s) became #REF!")
+        self._log_ref_errors(where, errors)
         return "".join(out)
+
+    def _log_ref_errors(self, where: str, n: int) -> None:
+        if n:
+            self.log.ref_errors_introduced += n
+            self.log.notes.append(f"{where}: {n} reference(s) became #REF!")
 
     def _translate_sheet_formulas(self, sheet: str, edit: StructuralEdit) -> None:
         root = self.sheet_root(sheet)
@@ -570,7 +567,7 @@ class Patcher:
             if not sqref:
                 raise UnsupportedOperationError(f"{sheet}: a conditional format or validation has no range")
             if sheet == edit.sheet:
-                new = translate_sqref(sqref, sheet, edit)[0]
+                new = translate_sqref(sqref, sheet, edit)
                 if not new:                      # the rule goes with its cells
                     rule.getparent().remove(rule)
                     touched = True
@@ -842,10 +839,11 @@ class Patcher:
             seeds |= {k for k, info in graph.formulas.items()                         # SUM(A:A), INDEX(A:A,5)
                       if any(r2 >= top and sheet_key(s) == sheet_key(sheet) for s, _, _, r2, _ in info.refs)}
         dirty = {k for k in seeds if k in graph.formulas} | graph.downstream(seeds)
+        dirty |= {k for k in graph.formulas if _no_result(src.element(*k))}     # never calculated: supply it if we can
         stats = {"evaluated": 0, "unverifiable": 0, "dirty": len(dirty), "kept_original_cache": 0,
                  "unverifiable_cells": [], "spill_cells_cleared": 0}
         self.uncomputed = self._recompute(src, graph, dirty, stats)
-        stats["dirty"] = stats.pop("_dirty", len(dirty))
+        stats["dirty"] = len(dirty)                     # with what _recompute added
         stats["kept_original_cache"] = len(graph.formulas) - stats["dirty"]
         if self.log.parts_modified:
             self._set_full_calc()
@@ -901,7 +899,6 @@ class Patcher:
                 stats["spill_cells_cleared"] = stats.get("spill_cells_cleared", 0) + 1
                 self.touch(self.sheets[sheet]["part"])
         src.pending = pending
-        stats["_dirty"] = stats.get("_dirty", 0) + len(dirty)
         ev = Evaluator(src)
         uncomputed = []                      # (sheet, row, col) whose result the built-in engine cannot compute
         for key in sorted(dirty):
@@ -1023,8 +1020,7 @@ class Patcher:
                         continue
                     _write_result(cel, _external(vals[i][j]))
             for rr, cc in old - new:
-                row = self._row(root, rr, create=False)
-                cel = self._cell(row, rr, cc, create=False) if row is not None else None
+                cel = self.cell_at(root, rr, cc)
                 if cel is not None and cel.find(q("f")) is None:
                     self._clear_result(cel)
             changed |= {(sheet, rr, cc) for rr, cc in (old | new) - {(r, c)}}
@@ -1041,7 +1037,6 @@ class Patcher:
         dirty = graph.downstream(changed) - done
         stats = self.log.calc
         self.uncomputed = self._recompute(src, graph, dirty, stats) if dirty else []
-        stats.pop("_dirty", None)
         return stats
 
     def _set_full_calc(self) -> None:
@@ -1143,6 +1138,12 @@ class _Deletions:
         return replace(ref, start=replace(s, row=nlo), end=replace(e, row=nhi))
 
 
+def _no_result(cel) -> bool:
+    """A formula cell holding no stored result (written by a tool that does not calculate); "" is t="str"."""
+    v = cel.find(q("v"))
+    return v is None or (not v.text and cel.get("t") != "str")
+
+
 def _in_collapsed_group(rows: dict, r: int) -> bool:
     """Whether row r lies in a collapsed outline group: Excel marks the row bordering the group collapsed."""
     for level in range(1, int(rows[r].get("outlineLevel", "0")) + 1):
@@ -1201,6 +1202,15 @@ def _external(val):
     return val
 
 
+def _inline_text(cel, text: str) -> None:
+    """Store text as an inline string (t="inlineStr"): never interpreted as a formula."""
+    cel.set("t", "inlineStr")
+    t = etree.SubElement(etree.SubElement(cel, q("is")), q("t"))
+    t.text = _xml_safe(text)
+    if t.text != t.text.strip() or "\n" in t.text:
+        t.set(XML_SPACE, "preserve")
+
+
 def _write_result(cel, val, *, cache: bool = False) -> None:
     """Store a value: a formula's cached result (``cache``), or a spilled result in a value cell, whose text is
     inline and never interpreted as a formula. A value Excel cannot store is left out (Excel computes it)."""
@@ -1208,18 +1218,11 @@ def _write_result(cel, val, *, cache: bool = False) -> None:
         _xml_safe(val)
     elif _storable(val) and not isinstance(val, (bool, ExcelError)):
         _num_text(val or 0)
-    for child in list(cel):
-        if etree.QName(child).localname in ("v", "is"):
-            cel.remove(child)
-    cel.attrib.pop("t", None)
+    Patcher._clear_result(cel)
     if not _storable(val) or (val is None and not cache):
         return
     if isinstance(val, str) and not cache:
-        cel.set("t", "inlineStr")
-        t = etree.SubElement(etree.SubElement(cel, q("is")), q("t"))
-        t.text = _xml_safe(val)
-        if t.text != t.text.strip() or "\n" in t.text:
-            t.set(XML_SPACE, "preserve")
+        _inline_text(cel, val)
         return
     v = etree.SubElement(cel, q("v"))
     if isinstance(val, bool):

@@ -49,11 +49,7 @@ def _canon(el) -> str:
 def compare(ref_pkg, out_pkg, edits: list[Edit], removed: set, adjust=lambda items: items):
     """(differences, unsupported, parts compared). ``removed``: parts the plan may remove; ``adjust`` completes
     the expected items (rows the plan inserts)."""
-    owner = {}
-    for sh in ref_pkg.sheet_parts():
-        if sh.get("part"):
-            owner[sh["part"]] = sh["name"]
-            owner.update((r["part"], sh["name"]) for r in ref_pkg.rels(sh["part"]) if r["part"])
+    owner = _owners(ref_pkg)
     problems, unsupported, ref_items, out_items, n = [], [], [], [], 0
     removed = {p for p in removed if ref_pkg.has(p) and not out_pkg.has(p)}
     for part in ref_pkg.order:
@@ -88,15 +84,21 @@ def compare(ref_pkg, out_pkg, edits: list[Edit], removed: set, adjust=lambda ite
     return problems + diff(adjust(expected), out_items), unsupported + uns, n
 
 
-def range_readers(pkg) -> dict[tuple, tuple[str | None, str]]:
-    """Every range a part other than a cell or a defined name reads, keyed by where it is (so the reference's and
-    the output's line up): conditional-format and validation ranges and formulas, table refs, chart series.
-    Value: (home sheet or None, text as a formula body; a sqref's ranges joined by ',')."""
-    owner, out = {}, {}
+def _owners(pkg) -> dict[str, str]:
+    """part -> the sheet it belongs to: each sheet's own part and the parts it relates to (tables, drawings...)."""
+    owner = {}
     for sh in pkg.sheet_parts():
         if sh.get("part"):
             owner[sh["part"]] = sh["name"]
             owner.update((r["part"], sh["name"]) for r in pkg.rels(sh["part"]) if r["part"])
+    return owner
+
+
+def range_readers(pkg) -> dict[tuple, tuple[str | None, str]]:
+    """Every range a part other than a cell or a defined name reads, keyed by where it is (so the reference's and
+    the output's line up): conditional-format and validation ranges and formulas, table refs, chart series.
+    Value: (home sheet or None, text as a formula body; a sqref's ranges joined by ',')."""
+    owner, out = _owners(pkg), {}
     for part in pkg.order:
         ct = pkg.content_type(part) or ""
         kind = next((k for suffix, k in _KINDS if ct.endswith(suffix)), None)

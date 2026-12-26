@@ -79,7 +79,6 @@ def records_table(name: str, records: list[dict]) -> Table:
     for i, r in enumerate(records, start=1):
         if not isinstance(r, dict):
             t.malformed[i] = "record is not an object"
-            t.rows[i - 1] = {}
         elif any(isinstance(v, (dict, list)) for v in r.values()):
             t.malformed[i] = "record holds nested values that cannot be placed in a cell"
     return t

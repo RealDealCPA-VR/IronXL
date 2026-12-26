@@ -398,7 +398,7 @@ class DefinedName:
 @dataclass
 class Invariant:
     id: str
-    kind: str                  # zero | equals | source_sum
+    kind: str                  # true | zero
     description: str
     cells: list[str] = field(default_factory=list)     # "Sheet!A1" style
     tolerance: str = "0.005"
@@ -474,12 +474,6 @@ class Blueprint:
 
     VOLATILE_FIELDS = ("created", "history", "semantic_hash", "blueprint_id")
 
-    def region(self, rid: str) -> Region:
-        for r in self.regions:
-            if r.id == rid:
-                return r
-        raise KeyError(rid)
-
     def compute_semantic_hash(self) -> str:
         return content_hash(self, exclude=self.VOLATILE_FIELDS)
 
@@ -501,7 +495,7 @@ class LedgerEntry:
     table: str
     line: int                  # 1-based data row in the source table
     key: Optional[str]
-    status: str                # mapped | inserted | quarantined | conflict | duplicate | ignored | aggregated
+    status: str                # mapped | new | quarantined | conflict | ignored | aggregated
     region_id: Optional[str] = None
     target_key: Optional[str] = None
     via: Optional[str] = None  # binding | exact | alias | fuzzy | group

@@ -389,6 +389,67 @@ def row_span(operand: str, home_sheet: str | None) -> tuple[str, int, int, int, 
     return sheet or home_sheet, min(rows), max(rows), min(cols), max(cols)
 
 
+def range_box(operand: str, home_sheet: str | None) -> tuple[str, int, int, int, int] | None:
+    """(sheet, first row, last row, first col, last col) of a cell, range, whole-column or whole-row operand."""
+    try:
+        sheet, body, external = split_sheet(operand)
+    except ShadowUnsupported:
+        return None
+    if external or (sheet or home_sheet) is None:
+        return None
+    m, r = _COLS.match(body), _ROWS.match(body)
+    if m:
+        a, b = _col_num(m.group(2)), _col_num(m.group(4))
+        return sheet or home_sheet, 1, MAX_ROW, min(a, b), max(a, b)
+    if r:
+        a, b = int(r.group(2)), int(r.group(4))
+        return sheet or home_sheet, min(a, b), max(a, b), 1, 16384
+    return row_span(operand, home_sheet)
+
+
+# lookup functions: (criterion argument, searched argument, the key column: the range's "first" or its "one")
+_LOOKUPS = {"VLOOKUP": (0, 1, "first"), "MATCH": (0, 1, "one"), "XLOOKUP": (0, 1, "one"), "LOOKUP": (0, 1, "one"),
+            "SUMIF": (1, 0, "one"), "COUNTIF": (1, 0, "one"), "AVERAGEIF": (1, 0, "one")}
+_LOOKUPS_N = {"SUMIFS": 1, "AVERAGEIFS": 1, "MAXIFS": 1, "MINIFS": 1, "COUNTIFS": 0}   # first criteria range
+
+
+def lookups(formula: str) -> list[tuple[tuple, str, str]]:
+    """Every (criterion, searched range operand, rule) a lookup in ``formula`` uses. A criterion is ('text', s),
+    ('number', s) or ('cell', operand); an argument that is anything else is left out."""
+    text = formula if formula.startswith("=") else "=" + formula
+    try:
+        items = [t for t in Tokenizer(text).items if t.type != Token.WSPACE]
+    except Exception:
+        return []
+    out, stack = [], []           # [name, args, current arg tokens]
+    for t in items:
+        if t.type == Token.FUNC and t.subtype == Token.OPEN:
+            if stack:
+                stack[-1][2].append(None)          # a nested call: not a plain argument
+            stack.append([t.value[:-1].upper().removeprefix("_XLFN."), [], []])
+        elif t.type == Token.SEP and t.subtype == Token.ARG and stack:
+            stack[-1][1].append(stack[-1][2])
+            stack[-1][2] = []
+        elif t.type == Token.FUNC and t.subtype == Token.CLOSE and stack:
+            name, args, cur = stack.pop()
+            args.append(cur)
+            specs = [_LOOKUPS[name]] if name in _LOOKUPS else \
+                [(k + 1, k, "one") for k in range(_LOOKUPS_N[name], len(args) - 1, 2)] if name in _LOOKUPS_N else []
+            for ci, ri, rule in specs:
+                if ci < len(args) and ri < len(args) and len(args[ci]) == 1 and len(args[ri]) == 1 and \
+                        args[ci][0] is not None and args[ri][0] is not None and \
+                        args[ri][0].type == Token.OPERAND and args[ri][0].subtype == Token.RANGE:
+                    c = args[ci][0]
+                    crit = ("text", c.value[1:-1].replace('""', '"')) if c.subtype == Token.TEXT else \
+                        ("number", c.value) if c.subtype == Token.NUMBER else \
+                        ("cell", c.value) if c.subtype == Token.RANGE else None
+                    if crit:
+                        out.append((crit, args[ri][0].value, rule))
+        elif stack:
+            stack[-1][2].append(t)
+    return out
+
+
 def translate_copy(formula: str, drow: int, dcol: int = 0) -> str:
     """Fill/copy translation: only relative row/column parts move."""
     text = formula if formula.startswith("=") else "=" + formula
@@ -473,6 +534,6 @@ def translate_sqref(sqref: str, sheet: str, edits: list[Edit]) -> str:
     return " ".join(parts)
 
 
-__all__ = ["Edit", "Edits", "RowMap", "ShadowUnsupported", "translate_structural", "translate_copy", "translate_sqref", "relative_form",
+__all__ = ["Edit", "Edits", "RowMap", "ShadowUnsupported", "lookups", "range_box", "translate_structural", "translate_copy", "translate_sqref", "relative_form",
            "row_span",
            "shift_ref_text", "single_link", "split_sheet"]

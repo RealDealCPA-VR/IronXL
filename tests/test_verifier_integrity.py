@@ -24,6 +24,7 @@ from openpyxl.worksheet.table import Table, TableStyleInfo
 
 import generator as G
 from ironxl.errors import VerificationError
+from ironxl.formulas.references import split_cell
 import ironxl
 from conftest import section10_rules
 from test_excel_semantics import _checks, _reference, _run
@@ -566,10 +567,19 @@ def _op(ops, **kw):
 def statement(tmp_path_factory):
     """A trial balance (records, grouped by category) and an income statement of two linked sections; a name,
     a format, a validation and a chart read the whole balance column. One new expense account arrives."""
+    return _statement(tmp_path_factory.mktemp("statement"), {"expansion": "authorized"}, "Software,Expense,12345678912\n")
+
+
+@pytest.fixture(scope="module")
+def statement_rm(tmp_path_factory):
+    """The same, with absent accounts removed by an approved policy, and every account still in the source."""
+    return _statement(tmp_path_factory.mktemp("statement_rm"), {"absence": "remove"}, "")
+
+
+def _statement(d, policy, extra):
     from openpyxl.formatting.rule import CellIsRule
     from openpyxl.workbook.defined_name import DefinedName
     from openpyxl.worksheet.datavalidation import DataValidation
-    d = tmp_path_factory.mktemp("statement")
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "TB"
@@ -604,9 +614,9 @@ def statement(tmp_path_factory):
     st["A15"], st["B15"] = "Net income", "=B7-B13"
     wb.save(d / "ref.xlsx")
     rid = ironxl.learn(d / "ref.xlsx", out=d / "b.ixl").blueprint.regions[0].id
-    ironxl.amend(d / "b.ixl", {"region_policies": {rid: {"expansion": "authorized"}}})
+    ironxl.amend(d / "b.ixl", {"region_policies": {rid: policy}})
     (d / "tb.csv").write_text("Account,Category,Balance\n" + "".join(
-        f"{a},{c},{v + 1000}\n" for a, c, v in accts) + "Software,Expense,12345678912\n")
+        f"{a},{c},{v + 1000}\n" for a, c, v in accts) + extra)
     plan = ironxl.plan(d / "b.ixl", [d / "tb.csv"], period="2026")
     assert plan.status == "ready", [e.message for e in plan.exceptions]
     return plan
@@ -777,3 +787,188 @@ def test_many_edits_compose_into_one_row_map(monkeypatch):
     monkeypatch.setattr(SH, "_shift_span", lambda *a, **k: calls.append(a) or real(*a, **k))
     many = SH.Edits(Edit("S", 3000 - 2 * i, -1) for i in range(1000))    # 1,000 scattered absences, bottom up
     assert translate_structural("SUM(S!B5:B3001)+S!C2999", "X", many) == "SUM(S!B5:B2001)+S!C2000" and not calls
+
+
+# --- round 11 -----------------------------------------------------------------------------------------------
+
+def _sound(rep):                     # every check passes but the ones that need a calculation engine
+    return all(c.status == "pass" for c in rep.checks if c.id not in ("calculation", "new_errors"))
+
+
+def _payroll(wb, summary):
+    ws = wb.active
+    ws.title = "Payroll"
+    ws["A1"] = "Payroll FY2025"
+    ws.append([])
+    ws.append(["Employee", "Department", "Salary"])
+    for e in [("Ann", "Engineering", 120), ("Bob", "Engineering", 110), ("Dee", "Sales", 90), ("Eve", "Sales", 85),
+              ("Fay", "Operations", 70)]:
+        ws.append(list(e))
+    ws.append(["Total", None, "=SUM(C4:C8)"])
+    sm = wb.create_sheet("Summary")
+    for r in [["Department", "Salary"], ["Engineering", "=SUM(Payroll!C4:C5)"], ["Sales", "=SUM(Payroll!C6:C7)"],
+              ["Operations", summary]]:
+        sm.append(r)
+
+
+_HAL = [["Ann", "Engineering", 125], ["Bob", "Engineering", 115], ["Dee", "Sales", 93], ["Eve", "Sales", 88],
+        ["Fay", "Operations", 72], ["Hal", "Operations", 65]]
+
+
+def test_a_one_person_group_block_must_take_its_new_member(tmp_path):
+    check = _placed(tmp_path, lambda wb: _payroll(wb, "=SUM(Payroll!C8:C8)"), ["Employee", "Department", "Salary"],
+                    _HAL)
+    ops = ("xl/worksheets/sheet2.xml", r"<f>SUM\(Payroll!C8:C\d+\)</f>")
+    assert check("grown", ops + ("<f>SUM(Payroll!C8:C9)</f>",)).status == "pass"
+    stale = check("stale", ops + ("<f>SUM(Payroll!C8:C8)</f>",))
+    assert stale.status == "fail" and stale.items[0].startswith("Summary!B4"), stale.items
+
+
+def test_one_cell_of_a_one_person_group_is_left_for_review_when_the_group_grows(tmp_path):
+    check = _placed(tmp_path, lambda wb: _payroll(wb, "=ROUND(Payroll!C8,0)"), ["Employee", "Department", "Salary"],
+                    _HAL)            # (a plain =Payroll!C8 is learned as a mirror line, and mirrored as such)
+    c = check("as_written")
+    assert c.status == "warn" and c.items[0].startswith("Summary!B4"), c.items
+
+
+@pytest.mark.parametrize("cell,value", [("TB!C10", "1839900"),                    # a total typed as its value
+                                        ("Income Statement!B14", "600000"),       # a section total typed wrong
+                                        ("Income Statement!B16", "1"),            # net income typed
+                                        ("Income Statement!A12", "Insurance"),    # a statement label renamed
+                                        ("TB!A2", "Amounts in IDR thousands")])   # a title that is no period label
+def test_a_planned_value_only_where_the_reference_holds_data(statement, tmp_path, cell, value):
+    sheet, a1 = cell.rsplit("!", 1)
+    r, c = split_cell(a1)
+
+    def write(ops):
+        ops.append({"op": "set_value", "sheet": sheet, "row": r, "col": c, "cell": a1, "value": value,
+                    "type": "text" if a1[0] == "A" else "number", "reason": "x"})
+    p = _checks(_forge(tmp_path, statement, "typed", write))["cell_parity"]
+    assert p.status == "fail" and any(i.startswith(cell) and "planned value" in i for i in p.items), p.items
+
+
+def test_a_comparative_cited_from_another_records_row_fails(annual, tmp_path):
+    def swap(ops):                   # Rent's FY2025 comparative is Salaries', and the reverse, provenance and all
+        a, b = _op(ops, op="set_value", sheet="Income Statement", cell="C16"), \
+            _op(ops, op="set_value", sheet="Income Statement", cell="C17")
+        a["value"], b["value"], a["provenance"], b["provenance"] = b["value"], a["value"], b["provenance"], a["provenance"]
+    c = _checks(_forge(tmp_path, annual, "swap", swap))["historical_provenance"]
+    assert c.status == "fail" and any("not of this line's record" in i for i in c.items), c.items
+
+
+def test_a_comparative_from_history_must_be_the_lines_own_record(tmp_path):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Actuals"
+    ws["A1"], ws["A2"] = "Actuals FY2025", "Amounts in USD"
+    ws.append(["Line", "Actual", "FY2024"])
+    for line, a, h in [("Revenue", 1050, 900), ("Grants", 280, 310), ("Staff", 620, 560)]:
+        ws.append([line, a, h])
+    ws.append(["Total", "=SUM(B4:B6)", "=SUM(C4:C6)"])
+    wb.save(tmp_path / "ref.xlsx")
+    b = ironxl.learn(tmp_path / "ref.xlsx", out=tmp_path / "b.ixl")
+    ironxl.amend(tmp_path / "b.ixl", {"historical": {f"{b.blueprint.regions[0].id}:fy2024": {"policy": "rollforward"}}})
+    (tmp_path / "a26.csv").write_text("Line,Actual\nRevenue,1180\nGrants,300\nStaff,640\n")
+    (tmp_path / "a25.csv").write_text("Line,Actual\nRevenue,1050\nGrants,280\nStaff,620\n")
+    plan = ironxl.plan(tmp_path / "b.ixl", [tmp_path / "a26.csv"], period="2026",
+                       history={"2025": [tmp_path / "a25.csv"]})
+    assert plan.status == "ready" and _sound(_forge(tmp_path, plan, "right", lambda ops: None))
+
+    def swap(ops):
+        a, b = _op(ops, op="set_value", cell="C4"), _op(ops, op="set_value", cell="C5")
+        a["value"], b["value"], a["provenance"], b["provenance"] = b["value"], a["value"], b["provenance"], a["provenance"]
+    c = _checks(_forge(tmp_path, plan, "swap", swap))["historical_provenance"]
+    assert c.status == "fail" and "Actuals!C4" in c.items[0] and "'Grants'" in c.items[0], c.items
+
+
+def test_a_statement_line_deleted_while_its_record_is_in_the_source_fails(statement_rm, tmp_path):
+    def drop_rent(ops):              # the Income Statement's Rent line removed; Rent is still in the TB data
+        ops.insert(0, {"op": "delete_rows", "sheet": "Income Statement", "at": 12, "count": 1, "reason": "absent",
+                       "region_id": next(r.id for r in statement_rm._bundle.blueprint.regions if "expenses" in r.id),
+                       "authorized_cells": [{"cell": "Income Statement!A12"}, {"cell": "Income Statement!B12"}]})
+    assert _sound(_forge(tmp_path, statement_rm, "as_planned", lambda ops: None))
+    c = _checks(_forge(tmp_path, statement_rm, "drop_rent", drop_rent))["deletions"]
+    assert c.status == "fail" and "('Rent') deleted although the source still contains" in c.items[0], c.items
+
+
+def test_a_total_over_the_header_and_the_rows_must_take_new_rows(tmp_path):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "TB"
+    ws["A1"] = "Trial balance FY2025"
+    ws.append([])
+    ws.append(["Account", "Category", "Balance"])
+    for a in [("Sales", "Revenue", 900), ("Rent", "Expense", 40), ("Wages", "Expense", 150)]:
+        ws.append(list(a))
+    ws.append(["Total", None, "=SUM(C3:C6)"])                     # the header row read too
+    wb.save(tmp_path / "ref.xlsx")
+    rid = ironxl.learn(tmp_path / "ref.xlsx", out=tmp_path / "b.ixl").blueprint.regions[0].id
+    ironxl.amend(tmp_path / "b.ixl", {"region_policies": {rid: {"expansion": "authorized"}}})
+    (tmp_path / "d.csv").write_text("Account,Category,Balance\nSales,Revenue,1\nRent,Expense,2\nWages,Expense,3\n"
+                                    "Software,Expense,4\n")
+    plan = ironxl.plan(tmp_path / "b.ixl", [tmp_path / "d.csv"], period="2026")
+    assert _sound(_forge(tmp_path, plan, "right", lambda ops: None))
+
+    def no_extension(ops):
+        _op(ops, op="insert_rows")["extensions"] = []
+    c = _checks(_forge(tmp_path, plan, "short", no_extension))["placement"]
+    assert c.status == "fail" and c.items[0].startswith("TB!C8") and "header/blank" in c.items[0], c.items
+
+
+@pytest.mark.parametrize("chain", ["B4+B5+B6+B7", "SUM(B4,B5,B6,B7)", "B7+B6+B5+B4"])
+def test_a_total_adding_every_row_one_by_one_must_take_new_rows(tmp_path, monkeypatch, chain):
+    import ironxl.writer.ooxml as W
+    real = W.translate_formula_structural
+
+    def lax(*a, **k):                # a writer that does not refuse a chain running into the new row
+        res = real(*a, **k)
+        res.unsupported = [u for u in res.unsupported if "read in a chain" not in u]
+        return res
+    monkeypatch.setattr(W, "translate_formula_structural", lax)
+
+    def build(wb):
+        ws = wb.active
+        ws.title = "Costs"
+        ws["A1"], ws["A3"], ws["B3"] = "Staff costs FY2025", "Item", "Amount"
+        for i, (a, v) in enumerate([("Wages", 100), ("Tax", 20), ("Pension", 10), ("Health", 5)], 4):
+            ws.cell(i, 1, a)
+            ws.cell(i, 2, v)
+        ws["A8"], ws["B8"] = "Total", f"={chain}"
+    check = _placed(tmp_path, build, ["Item", "Amount"],
+                    [["Wages", 110], ["Tax", 21], ["Pension", 11], ["Health", 6], ["Car", 7]])
+    total = ("xl/worksheets/sheet1.xml", r'<c r="B9"[^>]*><f>[^<]*</f>(<v>[^<]*</v>)?</c>')
+    assert check("grown", total + (f'<c r="B9"><f>{chain}+B8</f></c>',)).status == "pass"
+    short = check("short", total + (f'<c r="B9"><f>{chain}</f></c>',))
+    assert short.status == "fail" and short.items[0].startswith("Costs!B9"), short.items
+
+
+@pytest.mark.parametrize("line", ["VLOOKUP(A{i},TB!$A$4:$C$7,3,FALSE)", "INDEX(TB!$C$4:$C$7,MATCH(A{i},TB!$A$4:$A$7,0))",
+                                  "SUMIF(TB!$A:$A,A{i},TB!$C:$C)"])
+@pytest.mark.parametrize("policy,data", [({"expansion": "authorized"}, "Rent,Expense,3\nSalaries,Expense,4\n"
+                                          "Software,Expense,5\n"),           # a new account: no line reads it
+                                         ({"absence": "remove"}, "Salaries,Expense,4\n")])   # Rent's line, no Rent
+def test_a_statement_read_by_key_must_read_every_record(tmp_path, line, policy, data):
+    wb = openpyxl.Workbook()
+    tb = wb.active
+    tb.title = "TB"
+    tb["A1"] = "Trial balance FY2025"
+    tb.append([])
+    tb.append(["Account", "Type", "Amount"])
+    for t in [("Sales", "Revenue", 500), ("Consulting", "Revenue", 120), ("Rent", "Expense", 36),
+              ("Salaries", "Expense", 150)]:
+        tb.append(list(t))
+    tb["A8"], tb["C8"] = "Total", "=SUM(C4:C7)"
+    pl = wb.create_sheet("PL")
+    pl["A1"], pl["A9"], pl["B9"] = "P&L FY2025", "Net", "=B3+B4-B6-B7"
+    for i, a in [(3, "Sales"), (4, "Consulting"), (6, "Rent"), (7, "Salaries")]:
+        pl.cell(i, 1, a)
+        pl.cell(i, 2, "=" + line.format(i=i))
+    wb.save(tmp_path / "ref.xlsx")
+    rid = ironxl.learn(tmp_path / "ref.xlsx", out=tmp_path / "b.ixl").blueprint.regions[0].id
+    ironxl.amend(tmp_path / "b.ixl", {"region_policies": {rid: policy}})
+    (tmp_path / "d.csv").write_text("Account,Type,Amount\nSales,Revenue,1\nConsulting,Revenue,2\n" + data)
+    plan = ironxl.plan(tmp_path / "b.ixl", [tmp_path / "d.csv"], period="2026")
+    plan.status, plan.exceptions = "ready", [e for e in plan.exceptions if e.severity == "info"]  # a planner that missed it
+    c = _checks(_forge(tmp_path, plan, "lines", lambda ops: None))["placement"]
+    assert c.status == "warn" and any(("'software' has no line" if "expansion" in policy else "'rent', no longer")
+                                      in i for i in c.items), c.items

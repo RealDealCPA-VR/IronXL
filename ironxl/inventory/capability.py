@@ -10,8 +10,6 @@ from __future__ import annotations
 
 from ..ir.schema import CAP_BACKEND, CAP_EDITABLE, CAP_PRESERVE, CAP_UNSUPPORTED, Capability
 
-WRITER_BACKEND = "ironxl-ooxml-patch/1"
-
 # feature -> (status, note, blocks_structural_edits_on_same_sheet)
 MATRIX: dict[str, tuple[str, str, bool]] = {
     "worksheets": (CAP_EDITABLE, "cells, values, formulas, styles by reference", False),

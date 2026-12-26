@@ -85,7 +85,6 @@ def serialize_xml(root: etree._Element) -> bytes:
 class PartInfo:
     name: str
     size: int
-    compressed: int
     sha256: str
     content_type: str | None
 
@@ -244,8 +243,7 @@ class SafePackage:
         out = []
         for n in self.order:
             info = self.infos[n]
-            out.append(PartInfo(n, info.file_size, info.compress_size, sha256_bytes(self.read(n)),
-                                self.content_type(n)))
+            out.append(PartInfo(n, info.file_size, sha256_bytes(self.read(n)), self.content_type(n)))
         return out
 
     # -- relationships ------------------------------------------------------------------------

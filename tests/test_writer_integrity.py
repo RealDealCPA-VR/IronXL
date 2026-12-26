@@ -717,3 +717,28 @@ def test_preflight_turns_a_writer_crash_into_a_refusal():
     bad = {"op": "set_value", "sheet": "S", "row": None, "col": 1, "value": "x", "type": "text"}
     [msg] = preflight(_bytes(wb), [bad])
     assert msg.startswith("the writer failed: TypeError: ")
+
+
+@pytest.mark.parametrize("total,at,refused", [("=B4+B5+B6+B7+B8+B9", 10, True), ("=SUM(B4,B5,B6,B7,B8,B9)", 10, True),
+                                              ("=SUM(B4:B6)+SUM(B7:B9)", 10, True), ("=B4+B5+B6+B7+B8+B9", 7, True),
+                                              ("=B9*2", 10, False)],
+                         ids=["plus-chain", "sum-of-cells", "two-ranges", "chain-across-insert", "lone-cell"])
+def test_a_chain_of_single_cells_into_an_inserted_row_is_refused(total, at, refused):
+    # Excel leaves a row inserted after (or inside) B4+...+B9 out of the chain: a total that silently omits it
+    from ironxl.writer.recreate import preflight
+    wb, ws = _numbers(9, "S")
+    ws["B11"] = total
+    grow = {"op": "insert_rows", "sheet": "S", "at": at, "count": 1, "exemplar_row": at - 1, "extensions": [
+        {"sheet": "S", "first": 4, "last": 9, "col_lo": 1, "col_hi": 2, "count": 1}] if at == 10 else []}
+    refusals = preflight(_bytes(wb), [grow])
+    assert len(refusals) == refused, refusals
+
+
+def test_a_formula_never_calculated_gets_its_result_when_its_inputs_are_untouched():
+    wb, ws = _numbers(3, "S")
+    ws["B1"], ws["C1"] = "=SUM(A1:A3)", "=B5"             # openpyxl stores no results; C1 reads what changes
+    p = Patcher(_bytes(wb))
+    p.set_value("S", 5, 2, 7, "number")
+    p.refresh_caches()
+    out = p.save_bytes()
+    assert "<v>6</v>" in _cell(out, "B1") and "<v>7</v>" in _cell(out, "C1")

@@ -31,7 +31,11 @@ class StructuralEdit:
 
 @dataclass(frozen=True)
 class Extension:
-    """Grow ranges ending at ``last`` (and starting within [first-1, last]) by ``count``."""
+    """A region (rows ``first``..``last``, columns ``col_lo``..``col_hi``) growing by ``count`` rows inserted at
+    ``last`` + 1. A multi-row range in its columns ending at ``last`` grows with it if it starts at or above
+    ``first``; one starting inside it is refused. In a formula on the region's own rows, a relative end on the
+    formula's row stays (a running balance), another relative end is refused and an absolute end grows. A chain of
+    single cells running into the inserted row (B8+B9 before row 10) is refused (``translate_formula_structural``)."""
     sheet: str
     first: int
     last: int
@@ -43,7 +47,6 @@ class Extension:
 @dataclass
 class TranslateResult:
     text: str
-    changed: bool = False
     ref_errors: int = 0              # references that became #REF!
     unsupported: list[str] = field(default_factory=list)   # e.g. 3-D refs crossing the edit
     extended: int = 0
@@ -137,7 +140,7 @@ def translate_formula_structural(formula: str, home_sheet: str, edit: Structural
                                  home_row: int | None = None) -> TranslateResult:
     toks = T.tokenize(formula)
     res = TranslateResult(formula)
-    out = []
+    out, cells = [], set()
     for t in toks:
         if t.kind == T.OPERAND and t.sub == "ref":
             ref = parse_ref(t.text)
@@ -146,16 +149,25 @@ def translate_formula_structural(formula: str, home_sheet: str, edit: Structural
                     res.unsupported.append(f"3-D reference {t.text} spans edited sheet {edit.sheet}")
                 out.append(t.text)
                 continue
+            if not (ref.is_range or ref.is_external or ref.is_error) and \
+                    sheet_key(ref.resolved_sheet(home_sheet)) == sheet_key(edit.sheet):
+                cells.add((ref.start.col, ref.start.row))
             new, errs, ext = translate_ref_structural(ref, home_sheet, edit, home_row)
             res.ref_errors += errs
             res.extended += ext
-            txt = new.text() if new != ref else t.text
-            if txt != t.text:
-                res.changed = True
-            out.append(txt)
+            out.append(new.text() if new != ref else t.text)
         else:
             out.append(t.text)
     res.text = "".join(out)
+    if edit.axis == "row" and edit.count > 0:
+        # a chain of single cells (B4+B5+...+B9, SUM(B4,...,B9)) running into the insert, or across it: Excel
+        # leaves the new row out, which a total of the rows never means. (B9-B8 on row 9 is a per-row formula.)
+        a = edit.at
+        for c, r in cells:
+            if r == a - 1 and ((c, a) in cells or (c, a - 2) in cells and home_row != a - 1):
+                res.unsupported.append(f"single cells of rows {a - 1} and {a if (c, a) in cells else a - 2} "
+                                       f"read in a chain: whether the inserted row {a} belongs in it is unknown")
+                break
     return res
 
 
@@ -189,18 +201,10 @@ def _on_sheet(c: Coord) -> bool:
     return (c.row is None or 1 <= c.row <= MAX_ROW) and (c.col is None or 1 <= c.col <= MAX_COL)
 
 
-def translate_sqref(sqref: str, home_sheet: str, edit: StructuralEdit) -> tuple[str, int, int]:
+def translate_sqref(sqref: str, home_sheet: str, edit: StructuralEdit) -> str:
     """Translate a space-separated sqref (conditional formats, validations). Deleted parts drop."""
-    refs = parse_sqref(sqref)
-    out, dropped, ext_total = [], 0, 0
-    for r in refs:
-        new, errs, ext = translate_ref_structural(r, home_sheet, edit)
-        ext_total += ext
-        if errs:
-            dropped += 1
-            continue
-        out.append(new)
-    return format_sqref(out), dropped, ext_total
+    moved = (translate_ref_structural(r, home_sheet, edit) for r in parse_sqref(sqref))
+    return format_sqref([new for new, errs, _ in moved if not errs])
 
 
 def rewrite_single_ref_row(formula: str, new_row: int) -> str:

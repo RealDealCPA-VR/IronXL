@@ -30,18 +30,11 @@ import uuid
 from pathlib import Path
 
 from .. import errors as E
+from ..adapters.package import sha256_file as _sha
 from ..version import __version__
 from .api import _contained
 
 STATES = ("verified", "review", "rejected")
-
-
-def _sha(p: Path) -> str:
-    h = hashlib.sha256()
-    with open(p, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def load_manifest(path: str | Path) -> dict:
@@ -231,10 +224,7 @@ def _publish(out: Path, r: dict) -> None:
     st = r["status"]
     if st in ("verified", "review") and r.get("output"):
         dst = out / st / f"{r['id']}.xlsx"
-        for other in STATES:        # a job lives in exactly one place
-            stale = out / other / f"{r['id']}.xlsx"
-            if other != st and stale.exists():
-                stale.unlink()
+        _clear(out, r["id"], st)
         os.replace(r["output"], dst)
         if r.get("report"):
             os.replace(r["report"], out / st / f"{r['id']}.report.json")
@@ -248,11 +238,18 @@ def _publish(out: Path, r: dict) -> None:
             shutil.move(r["staging"], dst)
         (dst).mkdir(parents=True, exist_ok=True)
         (dst / "reason.txt").write_text(r.get("reason") or "", encoding="utf-8")
-        for other in ("verified", "review"):
-            stale = out / other / f"{r['id']}.xlsx"
-            if stale.exists():
-                stale.unlink()
+        _clear(out, r["id"], "rejected")
         r["final"] = None
+
+
+def _clear(out: Path, job_id: str, keep: str) -> None:
+    """A job lives in exactly one place: its results in every other state are removed."""
+    for st in set(STATES) - {keep}:
+        if st == "rejected":
+            shutil.rmtree(out / st / job_id, ignore_errors=True)
+        else:
+            for name in (f"{job_id}.xlsx", f"{job_id}.report.json"):
+                (out / st / name).unlink(missing_ok=True)
 
 
 __all__ = ["run_batch", "load_manifest", "job_key"]

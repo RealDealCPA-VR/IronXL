@@ -19,7 +19,7 @@ import statistics
 
 from . import tokenizer as T
 from .evaluator import (DIV0, NA, NUM, REF, VALUE, Evaluator, ExcelError, Matrix, Unverifiable, _FUNCS, _Err,
-                        _arg_num, _cells, _chars, _cmp, _f_avg, _f_index, _f_max, _f_min,
+                        _arg_num, _cells, _chars, _cmp, _extreme, _f_avg, _f_index, _f_max, _f_min,
                         _f_sum, _is_num, _numbers, _parse_number, _power, _scalar, _sum, _text, _truthy)
 
 _NESTED = {"SUBTOTAL", "AGGREGATE"}       # a cell using either, anywhere in its formula, is not counted
@@ -51,7 +51,7 @@ def _subtotal_values(ev: Evaluator, m: Matrix, code: int):
 
 
 def _f_subtotal(ev, args):
-    code = int(_arg_num(ev, args, 0))
+    code = int(_arg_num(args, 0))
     base = code % 100 if code > 100 else code
     if not (1 <= base <= 11) or not (code <= 11 or 101 <= code <= 111):
         return VALUE
@@ -128,7 +128,7 @@ def _pairs_of(args, start):
     return [(args[i], args[i + 1]) for i in range(start, len(args), 2)]
 
 
-def _mask(ev, base, pairs):
+def _mask(base, pairs):
     """Cells of ``base`` where every (range, criteria) pair holds, and how many never-materialised (blank)
     positions of the shape hold too."""
     ms = [base] + [rng for rng, _ in pairs]
@@ -143,12 +143,12 @@ def _mask(ev, base, pairs):
 
 
 def _f_countifs(ev, args):
-    vals, blank = _mask(ev, args[0], _pairs_of(args, 0))
+    vals, blank = _mask(args[0], _pairs_of(args, 0))
     return float(len(vals) + blank)
 
 
-def _ifs_numbers(ev, args, start):
-    vals, _ = _mask(ev, args[0], _pairs_of(args, start))
+def _ifs_numbers(args):
+    vals, _ = _mask(args[0], _pairs_of(args, 1))
     err = next((v for v in vals if isinstance(v, ExcelError)), None)
     if err:
         raise _Err(err)
@@ -156,34 +156,25 @@ def _ifs_numbers(ev, args, start):
 
 
 def _f_sumifs(ev, args):
-    return _sum(_ifs_numbers(ev, args, 1))
-
-
-def _f_sumif(ev, args):
-    return _f_sumifs(ev, [args[2] if len(args) > 2 else args[0], args[0], args[1]])
+    return _sum(_ifs_numbers(args))
 
 
 def _f_averageifs(ev, args):
-    nums = _ifs_numbers(ev, args, 1)
+    nums = _ifs_numbers(args)
     return DIV0 if not nums else _sum(nums) / len(nums)
 
 
-def _f_averageif(ev, args):
-    return _f_averageifs(ev, [args[2] if len(args) > 2 else args[0], args[0], args[1]])
+def _single(fn):
+    """SUMIF/AVERAGEIF(range, criteria, [values]) as the -IFS form."""
+    return lambda ev, args: fn(ev, [args[2] if len(args) > 2 else args[0], args[0], args[1]])
 
 
-def _f_maxifs(ev, args):
-    nums = _ifs_numbers(ev, args, 1)
-    return max(nums) if nums else 0.0
-
-
-def _f_minifs(ev, args):
-    nums = _ifs_numbers(ev, args, 1)
-    return min(nums) if nums else 0.0
+_f_sumif, _f_averageif = _single(_f_sumifs), _single(_f_averageifs)
+_f_maxifs, _f_minifs = _extreme(max, _ifs_numbers), _extreme(min, _ifs_numbers)
 
 
 # --- lookups (exact match only) -----------------------------------------------------------------------
-def _target(ev, v):
+def _target(v):
     t = _scalar(v)
     if isinstance(t, ExcelError):
         raise _Err(t)
@@ -210,7 +201,7 @@ def _find(target, arr, search_mode):
 
 
 def _modes(ev, args, i_match, i_search):
-    mm, sm = _arg_num(ev, args, i_match, 0.0), _arg_num(ev, args, i_search, 1.0)
+    mm, sm = _arg_num(args, i_match, 0.0), _arg_num(args, i_search, 1.0)
     if mm != 0:
         raise Unverifiable(f"lookup match_mode {mm}")
     if sm not in (1, -1):
@@ -219,7 +210,7 @@ def _modes(ev, args, i_match, i_search):
 
 
 def _f_xlookup(ev, args):
-    target = _target(ev, args[0])
+    target = _target(args[0])
     look, n = _vector(args[1])
     ret = args[2]
     if not isinstance(ret, Matrix):
@@ -239,7 +230,7 @@ def _f_xlookup(ev, args):
 
 
 def _f_xmatch(ev, args):
-    target = _target(ev, args[0])
+    target = _target(args[0])
     arr, _ = _vector(args[1])
     i = _find(target, arr, _modes(ev, args, 2, 3))
     return NA if i is None else float(i + 1)
@@ -261,19 +252,19 @@ def _approx(target, arr, n, descending=False):
 
 
 def _f_match(ev, args):
-    target = _target(ev, args[0])
+    target = _target(args[0])
     arr, n = _vector(args[1])
-    mt = _arg_num(ev, args, 2, 1.0)
+    mt = _arg_num(args, 2, 1.0)
     i = _find(target, arr, 1) if mt == 0 else _approx(target, arr, n, mt < 0)
     return NA if i is None else float(i + 1)
 
 
 def _table_lookup(vertical: bool):
     def f(ev, args):
-        target, m = _target(ev, args[0]), args[1]
+        target, m = _target(args[0]), args[1]
         if not isinstance(m, Matrix):
             raise Unverifiable("lookup table is not a reference")
-        k = int(_arg_num(ev, args, 2))
+        k = int(_arg_num(args, 2))
         keys = [m.at(i, 0) if vertical else m.at(0, i) for i in range(m.h if vertical else m.w)]
         approx = _truthy(_scalar(args[3])) if len(args) > 3 else True
         if isinstance(approx, ExcelError):
@@ -335,7 +326,7 @@ def _date1900(ev) -> None:
 
 def _serial_to_date(ev, args, i) -> dt.date:
     _date1900(ev)
-    x = _arg_num(ev, args, i)
+    x = _arg_num(args, i)
     if x < 61 or x >= 2958466:
         raise Unverifiable("date serial outside the unambiguous range")
     return _EPOCH + dt.timedelta(days=int(math.floor(x)))
@@ -359,7 +350,7 @@ def _add_months(d: dt.date, n: int) -> tuple[int, int]:
 
 def _f_date(ev, args):
     _date1900(ev)
-    y, m, d = (int(_arg_num(ev, args, i)) for i in range(3))
+    y, m, d = (int(_arg_num(args, i)) for i in range(3))
     if 0 <= y < 1900:
         y += 1900
     return _date_to_serial(lambda: dt.date(y + (m - 1) // 12, (m - 1) % 12 + 1, 1) + dt.timedelta(days=d - 1))
@@ -367,7 +358,7 @@ def _f_date(ev, args):
 
 def _f_edate(ev, args):
     d = _serial_to_date(ev, args, 0)
-    y, m = _add_months(d, int(_arg_num(ev, args, 1)))
+    y, m = _add_months(d, int(_arg_num(args, 1)))
     return _date_to_serial(lambda: dt.date(y, m, min(d.day, _month_end(y, m).day)))
 
 
@@ -376,13 +367,13 @@ def _month_end(y, m) -> dt.date:
 
 
 def _f_eomonth(ev, args):
-    y, m = _add_months(_serial_to_date(ev, args, 0), int(_arg_num(ev, args, 1)))
+    y, m = _add_months(_serial_to_date(ev, args, 0), int(_arg_num(args, 1)))
     return _date_to_serial(lambda: _month_end(y, m))
 
 
 # --- financial (closed-form only) ----------------------------------------------------------------------
 def _nums(ev, args, defaults=(None, None, None, 0.0, 0.0)):
-    v = [_arg_num(ev, args, i, d) for i, d in enumerate(defaults)]
+    v = [_arg_num(args, i, d) for i, d in enumerate(defaults)]
     return v[:-1] + [1 if v[-1] else 0]     # type: any non-zero means "at the start of the period"
 
 
@@ -439,7 +430,7 @@ def _f_pv(ev, args):
 
 
 def _f_npv(ev, args):
-    rate = _arg_num(ev, args, 0)
+    rate = _arg_num(args, 0)
     if rate == -1:
         return DIV0
     if any(a is None for a in args):
@@ -467,7 +458,7 @@ def _f_median(ev, args):
 
 def _unary(fn, domain=lambda x: True):
     def f(ev, args):
-        x = _arg_num(ev, args, 0)
+        x = _arg_num(args, 0)
         if not domain(x):
             return NUM
         try:
@@ -481,7 +472,7 @@ def _f_mid(ev, args):
     s = _scalar(args[0])
     if isinstance(s, ExcelError):
         return s
-    st, n = _arg_num(ev, args, 1), _arg_num(ev, args, 2)
+    st, n = _arg_num(args, 1), _arg_num(args, 2)
     if st < 1 or n < 0:
         return VALUE
     s = _chars(s)
@@ -495,7 +486,7 @@ def _f_substitute(ev, args):
             return v
     s, old, new = _text(s), _text(old), _text(new)
     if len(args) > 3:
-        k = int(_arg_num(ev, args, 3))
+        k = int(_arg_num(args, 3))
         if k < 1:
             return VALUE
         idx = -1
@@ -534,7 +525,7 @@ EXT = {
     "SQRT": _unary(math.sqrt, lambda x: x >= 0), "SIGN": _unary(lambda x: float((x > 0) - (x < 0))),
     "LN": _unary(math.log, lambda x: x > 0), "EXP": _unary(math.exp),
     "LOG10": _unary(math.log10, lambda x: x > 0),
-    "POWER": lambda ev, args: _power(_arg_num(ev, args, 0), _arg_num(ev, args, 1)),
+    "POWER": lambda ev, args: _power(_arg_num(args, 0), _arg_num(args, 1)),
     "MID": _f_mid, "SUBSTITUTE": _f_substitute, "EXACT": _f_exact,
 }
 

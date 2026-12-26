@@ -10,8 +10,9 @@ structural   package integrity and parity, feature parity, authorised deletions 
              (new rows against their planned exemplar), formula graph.
 semantic     planned values exact, generated formulas exact, mirror links point at the right record,
              independent source-to-output reconciliation, comparative-period provenance, invariants.
-numerical    cached results recomputed by an independent engine (``formulas`` package and/or LibreOffice);
-             new Excel errors; the built-in oracle is reported only as a self-consistency check.
+numerical    cached results recomputed by independent engines (the ``formulas`` package, LibreOffice, and
+             Microsoft Excel where it is installed); new Excel errors; the built-in oracle is reported only as a
+             self-consistency check.
 
 A run is ``verified`` only if all three are verified. Anything not independently established is
 ``review_required``; anything contradicted is ``failed``.
@@ -46,7 +47,8 @@ from ..version import __version__
 from . import backends as B
 from . import objects as O
 from .reconcile import _aliases, _dec, load_inputs, reconcile
-from .shadow import Edit, ShadowUnsupported, _key, _operand_spans, _shift, relative_form, row_span, single_link, \
+from .shadow import Edit, ShadowUnsupported, _col_num, _key, _operand_spans, _shift, lookups, range_box, \
+    relative_form, row_span, single_link, \
     split_sheet, translate_copy, translate_structural, Edits, RowMap
 from .sources import column_rules, key_text, month_axis_start, region_currency, to_decimal
 
@@ -74,8 +76,7 @@ def _same(a, b) -> bool:
         return math.isclose(float(a), float(b), rel_tol=1e-12, abs_tol=1e-9)
     if a in (None, "") and b in (None, ""):
         return True
-    ea, eb = B.is_error(str(a)) if a is not None else False, B.is_error(str(b)) if b is not None else False
-    if ea or eb:
+    if B.is_error(str(a)) or B.is_error(str(b)):
         return str(a).upper() == str(b).upper()
     return a == b
 
@@ -236,16 +237,23 @@ def verify(output_path: str | Path, plan: Plan, bundle: Bundle, *, run_id: str |
         for r in sorted(gone, key=lambda x: x or 0):
             if r not in rows_in_region:
                 del_fail.append(f"{o['sheet']} row {r} deleted but is not a reference row of region {reg.id}")
-        if owner is not None and reg.kind == "records":
+        if owner is not None:
             b = next((x for x in plan.bindings if x.region_id == owner.id and x.table in tables), None)
             if b is not None:
                 if owner.id not in present_of:
                     present_of[owner.id] = _present(bundle.blueprint, owner, b, tables[b.table])
                 present, ident = present_of[owner.id]
-                for rr in reg.rows:
-                    if rr.row in gone and ident(rr.key, bundle.blueprint.period.reference) in present:
+                keys = {rr.row: rr.key for rr in owner.rows}
+                lf = next((f for f in reg.fields if f.role == "link"), None) if reg.kind == "mirror" else None
+                for rr in (rr for rr in reg.rows if rr.row in gone):
+                    key = rr.key           # a statement line: the record it links (its own label, failing that)
+                    ci = ref_model.get(reg.sheet, rr.row, lf.col) if lf else None
+                    t = single_link("=" + ci.formula, reg.sheet) if ci is not None and ci.kind == "f" else None
+                    if t and _key(t[0]) == _key(owner.sheet) and t[1] in keys:
+                        key = keys[t[1]]
+                    if ident(key, bundle.blueprint.period.reference) in present:
                         del_fail.append(f"{reg.sheet} row {rr.row} ('{rr.key}') deleted although the source still "
-                                        "contains that record")
+                                        f"contains {'that record' if key == rr.key else repr(key) + ', the record it links'}")
     deleted_cells = 0
     for sd in ref_model.sheets:
         for (r, c), ci in sd.cells.items():
@@ -331,6 +339,28 @@ def verify(output_path: str | Path, plan: Plan, bundle: Bundle, *, run_id: str |
                 continue
             if oc.kind != "blank" or (sd.name, r) not in new_at and _styled(oc, ref_pkg.raw):
                 cell_fail.append(f"{sd.name}!{cell_name(r, c)}: unplanned content or style {oc.value or oc.formula!r}")
+    # a planned value only where the reference's own roles put data: a record's input, a comparative, a period
+    # label, a cell of a new row (judged from the blueprint, not the plan): never a total, link or other formula
+    may_set = set()
+    for reg in regions.values():
+        recl = bool(bundle.blueprint.rules.region_policies.get(reg.id, {}).get("reclassify"))
+        rows_out = region_rows(reg)
+        for f in reg.fields:
+            if f.role in ("input", "historical") or f.role == "group" and recl:
+                may_set |= {(reg.sheet, r, f.col) for r in rows_out}
+            if f.role == "historical" and reg.header_row and fmap(reg.sheet, reg.header_row):
+                may_set.add((reg.sheet, fmap(reg.sheet, reg.header_row), f.col))
+    for ref in bundle.blueprint.period.cells:
+        sheet, a1 = ref.rsplit("!", 1)
+        pr, pc = split_cell(a1)
+        may_set.add((sheet, fmap(sheet, pr), pc))
+    for key, o in planned.items():
+        if o["op"] != "set_value" or (key[0], key[1]) in new_at:
+            continue
+        loc = f"{key[0]}!{cell_name(key[1], key[2])}"
+        if key not in may_set:
+            cell_fail.append(f"{loc}: a planned value {o.get('value')!r} where the reference has no data role (not a "
+                             "record's input, a comparative, a period label or a new row)")
     checks.append(Check("cell_parity", "Untouched cells identical; only planned deltas",
                         "fail" if cell_fail else ("warn" if unsupported else "pass"),
                         f"{len(mapped_out)} reference cells traced through the row map (independent translator); "
@@ -542,7 +572,7 @@ def verify(output_path: str | Path, plan: Plan, bundle: Bundle, *, run_id: str |
                                          f"{formulas_changed} reference formulas remapped", undefined[:20]))
 
     # 11. numerical: independent engines ----------------------------------------------------------------
-    incomplete_cells = set(_incomplete(out_model, g_out, plan))
+    incomplete_cells = set(_incomplete(g_out, plan))
     indep = _numerical(rep, out_path, out_model, ref_model, fmap, backends, incomplete_cells, g_out,
                        reference=bundle.reference)
     rep.calc["calc_pr"] = out_inv.workbook["calc"]
@@ -678,7 +708,6 @@ def _numerical(rep, out_path, out_model, ref_model, fmap, backends, incomplete, 
         rep.checks.append(Check("excel_opens", "Opens in Microsoft Excel", "pass",
                                 f"opened read-only and recalculated by {xl.mode}"))
     anchors = out_model.array_anchors()
-    members = _array_members(anchors)
     # results that depend on when or where the workbook is calculated: the stored value is a snapshot
     unrepeatable = {k for k, info in graph.formulas.items() if UNREPEATABLE_FUNCS.intersection(info.functions)}
     if unrepeatable:
@@ -687,7 +716,7 @@ def _numerical(rep, out_path, out_model, ref_model, fmap, backends, incomplete, 
     agreed: dict = {}
     ref_errs = _ref_errors(ref_model, fmap)
     xl_good = next((res for res in good if res.name == "excel"), None)
-    arr = _arrays(rep, out_model, formula_cells, anchors, members, graph, chosen, good, xl_good, unrepeatable,
+    arr = _arrays(rep, out_model, formula_cells, anchors, graph, chosen, good, xl_good, unrepeatable,
                   mismatch, uncovered, excel_only, not_evidence)
     for (s, r, c), ci in formula_cells.items():
         loc = f"{s}!{cell_name(r, c)}"
@@ -864,7 +893,7 @@ def _fit(rows: int, cols: int, vals: list, h: int, w: int) -> list:
     return out
 
 
-def _arrays(rep, out_model, formula_cells, anchors, members, graph, chosen, good, xl, unrepeatable,
+def _arrays(rep, out_model, formula_cells, anchors, graph, chosen, good, xl, unrepeatable,
             mismatch, uncovered, excel_only, not_evidence) -> dict:
     """Array formulas: the whole stored result (the range's size and every cell in it) against each engine.
 
@@ -899,7 +928,6 @@ def _arrays(rep, out_model, formula_cells, anchors, members, graph, chosen, good
             results.append(("excel", xl.arrays[key]))
         if fa is not None and key in fa.arrays:
             results.append(("formulas", fa.arrays[key]))
-        xl_res = next((res for name, res in results if name == "excel"), None)
         evidence, bad = [], []
         for name, (_kind, rows, cols, vals) in results:
             if not dyn:
@@ -913,7 +941,7 @@ def _arrays(rep, out_model, formula_cells, anchors, members, graph, chosen, good
                     if not _same(vals[i][j], stored[i][j]):
                         diffs.append(f"{s}!{cell_name(r1 + i, c1 + j)}: stored {stored[i][j]!r} but {name} computes "
                                      f"{vals[i][j]!r} (array formula at {loc})")
-            if name == "formulas" and diffs and xl_res is not None and \
+            if name == "formulas" and diffs and xl is not None and key in xl.arrays and \
                     any(B.is_error(v) for line in vals for v in line):
                 not_evidence.append(f"{loc}: formulas returns an error in the array result where Excel computes "
                                     "another (a function it does not support)")
@@ -1007,35 +1035,46 @@ def _placement(bundle, ref_model, out_model, fmap, region_rows, edits, ref_pkg, 
     keeps it on every row; a range that read all of a region's (or a section's) rows, or one group's block,
     reads exactly those rows of the output; a record linked from one statement line is not linked from two; a
     new statement line sits in a section that may take its record."""
-    fail, n, regs = [], 0, bundle.blueprint.regions
+    fail, notes, n, regs = [], [], 0, bundle.blueprint.regions
     k = lambda v: None if v is None else str(v).strip().casefold()                  # noqa: E731
     gk = lambda ci: None if ci is None else k(ci.value)                             # noqa: E731
     by_id = {r.id: r for r in regs}
 
-    # every range the reference reads (cells, names, formats, validations, tables, charts), indexed by its rows;
-    # only text naming a row pair some region or block spans is parsed
+    # every range the reference reads (cells, names, formats, validations, tables, charts), indexed by the region,
+    # section or group block it covers: exactly, or with only header/blank rows around it (=SUM(C3:C11) over a
+    # header and rows 4-11). Only text naming such a row pair is parsed.
     spans_of = {}
     for reg in regs:
         rows = sorted(rr.row for rr in reg.rows)
         if len(rows) > 1:
             spans_of.setdefault((_key(reg.sheet), rows[0], rows[-1]), [])
         g = next((f for f in reg.fields if f.role == "group"), None) if reg.kind == "records" else None
-        for rs in (rs for rs in (_blocks(reg, ref_model, g, gk) if g else {}).values() if len(rs) > 1):
+        for rs in (_blocks(reg, ref_model, g, gk) if g else {}).values():      # a one-person group is a block too
             spans_of.setdefault((_key(reg.sheet), rs[0], rs[-1]), [])
-    pairs = {(lo, hi) for _s, lo, hi in spans_of}
-    ref_rr, out_rr = (O.range_readers(ref_pkg), O.range_readers(out_pkg)) if pairs else ({}, {})
-    readers = [(("cell", sd.name, r, c), sd.name, r, ci.formula) for sd in (ref_model.sheets if pairs else ())
+    data_rows = {(_key(reg.sheet), rr.row) for reg in regs for rr in reg.rows}
+    his_at = defaultdict(set)
+    for _s, lo, hi in spans_of:
+        his_at[lo].add(hi)
+
+    def near(a, b):                    # (lo, hi) of targets within a..b leaving at most _PAD rows either side
+        return [(a + d, hi) for d in range(_PAD + 1) for hi in his_at.get(a + d, ()) if hi <= b <= hi + _PAD]
+    ref_rr, out_rr = (O.range_readers(ref_pkg), O.range_readers(out_pkg)) if spans_of else ({}, {})
+    readers = [(("cell", sd.name, r, c), sd.name, r, ci.formula) for sd in (ref_model.sheets if spans_of else ())
                for (r, c), ci in sd.cells.items() if ci.kind == "f" and ":" in (ci.formula or "")]
     readers += [(("name", key), key[1], None, t) for key, t in ref_model.names.items() if ":" in t]
     readers += [(ident, home, None, t) for ident, (home, t) in ref_rr.items() if ":" in t]
     texts = []
     for ident, home, hrow, text in readers:
-        if not any((int(a), int(b)) in pairs for a, b in _ROW_PAIR.findall(text)):
+        if not any(near(int(a), int(b)) for a, b in _ROW_PAIR.findall(text)):
             continue
-        sp = [row_span(v, home) for _a, _b, v in _safe_spans(text)]
-        for i, x in enumerate(sp):
-            if x and (_key(x[0]), x[1], x[2]) in spans_of:
-                spans_of[_key(x[0]), x[1], x[2]].append((len(texts), i, x[3], x[4]))
+        for i, (_a, _b, v) in enumerate(_safe_spans(text)):
+            x = row_span(v, home)
+            for lo, hi in near(x[1], x[2]) if x and ":" in v else ():
+                tk = (_key(x[0]), lo, hi)
+                if tk in spans_of and ((lo, hi) == (x[1], x[2]) or not (ident[0] == "name" and ident[1][0].lower().startswith("_xlnm")) and
+                                       _no_data(ref_model, x[0], [*range(x[1], lo), *range(hi + 1, x[2] + 1)],
+                                                x[3], x[4], data_rows)):
+                    spans_of[tk].append((len(texts), i, x[3], x[4], lo - x[1], x[2] - hi))
         texts.append((ident, home, hrow, text))
     out_cache = {}
 
@@ -1043,19 +1082,21 @@ def _placement(bundle, ref_model, out_model, fmap, region_rows, edits, ref_pkg, 
         if t not in out_cache:
             ident, home, hrow, _text = texts[t]
             if ident[0] == "cell":
-                ot = _formula_at(out_model, ident[1], fmap(ident[1], ident[2]), ident[3])
+                fr = fmap(ident[1], ident[2])
+                ot = False if fr is None else _formula_at(out_model, ident[1], fr, ident[3]) or ""
             elif ident[0] == "name":
                 ot = out_model.names.get(ident[1])
             else:
                 ot = (out_rr.get(ident) or (None, None))[1]
-            out_cache[t] = None if ot is None else [row_span(v, home) for _a, _b, v in _safe_spans(ot)]
+            out_cache[t] = False if ot is None or ot is False else \
+                [row_span(v, home) for _a, _b, v in _safe_spans(ot)] if ot else []    # a formula gone reads nothing
         sp = out_cache[t]
-        return False if sp is None else (sp[i] if i < len(sp) else None)
+        return False if sp is False else (sp[i] if i < len(sp) else None)
 
     def covers(reg, lo, hi, own, want, what):
         nonlocal n
         cols = (min(f.col for f in reg.fields), max(f.col for f in reg.fields))
-        for t, i, clo, chi in spans_of.get((_key(reg.sheet), lo, hi), ()):
+        for t, i, clo, chi, above, below in spans_of.get((_key(reg.sheet), lo, hi), ()):
             ident, home, hrow, text = texts[t]
             if not (cols[0] <= clo and chi <= cols[1]) or \
                     hrow is not None and _key(home) == _key(reg.sheet) and hrow in own:
@@ -1064,11 +1105,14 @@ def _placement(bundle, ref_model, out_model, fmap, region_rows, edits, ref_pkg, 
             if osp is False:
                 continue        # the reader is gone with its row, or is compared as an object
             n += 1
-            if not want or want[-1] - want[0] + 1 != len(want) or not osp or (osp[1], osp[2]) != (want[0], want[-1]):
+            if not want or want[-1] - want[0] + 1 != len(want) or not osp or \
+                    (osp[1], osp[2]) != (want[0] - above, want[-1] + below):
                 where = f"{ident[1]}!{cell_name(fmap(ident[1], ident[2]) or ident[2], ident[3])}" \
                     if ident[0] == "cell" else f"name {ident[1][0]}" if ident[0] == "name" else f"{ident[0]} {ident[1:]}"
                 fail.append(f"{where}: reads {_span_txt(osp)} of {reg.sheet}, not exactly {what} rows "
-                            f"{_rows_txt(want)} (in the reference it read all of them, rows {lo}-{hi})")
+                            f"{_rows_txt(want)}" + (f" and the {above + below} header/blank row(s) around them"
+                                                    if above + below else "") +
+                            f" (in the reference it read all of them, rows {lo}-{hi})")
 
     for reg in regs:
         rows, out_rows = sorted(rr.row for rr in reg.rows), region_rows(reg)
@@ -1104,9 +1148,12 @@ def _placement(bundle, ref_model, out_model, fmap, region_rows, edits, ref_pkg, 
         out_by_group = defaultdict(list)
         for r in (out_rows if blocks else ()):
             out_by_group[gk(out_model.get(reg.sheet, r, g.col))].append(r)
-        for v, rs in blocks.items():         # (one row read is a link to it, not a block: as the writer has it)
-            if len(rs) > 1:
-                covers(reg, rs[0], rs[-1], own, sorted(out_by_group.get(v, ())), f"the '{v}'")
+        for v, rs in blocks.items():
+            covers(reg, rs[0], rs[-1], own, sorted(out_by_group.get(v, ())), f"the '{v}'")
+        one = {rs[0]: v for v, rs in blocks.items() if len(rs) == 1 and len(out_by_group.get(v, ())) > 1}
+        for where in _cell_readers(ref_model, regs, reg, one, own) if one else ():
+            notes.append(f"{where} reads the one row of a group that now has more; whether it reads the record or "
+                         "the group is not known: left for review")
         lfs = [(m, next(f for f in m.fields if f.role == "link")) for m in regs if m.kind == "mirror" and
                m.source_region == reg.id and any(f.role == "link" for f in m.fields)]
 
@@ -1152,9 +1199,131 @@ def _placement(bundle, ref_model, out_model, fmap, region_rows, edits, ref_pkg, 
                     fail.append(f"{w}: a new line in section {m.title or mid!r} for record {key!r} (group {grp!r}), "
                                 f"which that section's filter {m.filter_values or 'none'} does not admit and no "
                                 f"approved 'sections' rule gives it (sections that could take it: {cands})")
+    for f, nt, m in (_chains(regs, ref_model, out_model, fmap, region_rows),
+                     _lookup_lines(bundle.blueprint, ref_model, out_model, fmap, region_rows)):
+        fail, notes, n = fail + f, notes + nt, n + m
     return Check("placement", "Records placed where the reference's own structure puts them (independent of the plan)",
-                 "fail" if fail else "pass", f"{n} placements checked" + (f"; {len(fail)} problems" if fail else ""),
-                 fail[:50])
+                 "fail" if fail else "warn" if notes else "pass",
+                 f"{n} placements checked" + (f"; {len(fail)} problems" if fail else ""), (fail + notes)[:50])
+
+
+_PAD = 3            # header/blank rows a range may hold around the rows it totals
+_CELLREF = re.compile(r"(?<![A-Za-z0-9_.])\$?([A-Za-z]{1,3})\$?(\d+)(?![\d(!:A-Za-z_])")
+
+
+def _col_rows(text, home, sheet, col) -> set:
+    """Rows of ``sheet`` column ``col`` a formula reads, as single cells or within ranges (not whole columns)."""
+    rows = set()
+    for _a, _b, v in _safe_spans(text):
+        x = range_box(v, home)
+        if x and _key(x[0]) == _key(sheet) and x[3] <= col <= x[4] and x[2] - x[1] < 1 << 16:
+            rows.update(range(x[1], x[2] + 1))
+    return rows
+
+
+def _chains(regs, ref_model, out_model, fmap, region_rows):
+    """A formula outside a region adding every row of one of its columns cell by cell (=B4+B5+...+B9, or
+    =SUM(B4,B5,...)) reads the whole region: in the output it must read exactly the region's rows."""
+    fail, n, targets = [], 0, defaultdict(list)
+    for reg in (r for r in regs if len(r.rows) > 1):
+        for col in {f.col for f in reg.fields if f.role in ("input", "formula", "link", "historical")}:
+            targets[col].append((reg, {rr.row for rr in reg.rows}))
+    for fs, fr, fc, ci in ref_model.formula_cells() if targets else ():
+        found = defaultdict(set)
+        for c, r in _CELLREF.findall(ci.formula or ""):
+            found[_col_num(c)].add(int(r))
+        for col, rs in found.items():
+            for reg, rows in targets.get(col, ()):
+                if len(rs) < len(rows) or not rows <= rs or _key(fs) == _key(reg.sheet) and fr in rows:
+                    continue
+                singles = {x[1] for _a, _b, v in _safe_spans(ci.formula or "") if ":" not in v
+                           for x in [row_span(v, fs)] if x and _key(x[0]) == _key(reg.sheet) and x[3] == col}
+                ofr = fmap(fs, fr)
+                if not rows <= singles or ofr is None:
+                    continue
+                n += 1
+                read = _col_rows(ci.formula or "", fs, reg.sheet, col)
+                want = set(region_rows(reg)) | {fmap(reg.sheet, r) for r in read - rows} - {None}
+                ot = _formula_at(out_model, fs, ofr, fc)
+                got = _col_rows(ot, fs, reg.sheet, col) if ot else set()
+                if got != want:
+                    fail.append(f"{fs}!{cell_name(ofr, fc)}: adds up {reg.sheet} column {col} row by row; it reads "
+                                f"rows {_rows_txt(sorted(got))}, not the region's {_rows_txt(sorted(want))}")
+    return fail, [], n
+
+
+def _lookup_lines(bp, ref_model, out_model, fmap, region_rows):
+    """A region the reference reads line by line by key (VLOOKUP, INDEX/MATCH, SUMIF... on most of its records'
+    keys): in the output every record has such a line and every line's key is a record. Whether a new record
+    belongs on the statement cannot be told from the reference alone, so a gap is left for review."""
+    notes, n = [], 0
+    pat = re.compile(r"\b(?:V?LOOKUP|XLOOKUP|MATCH|SUMIFS?|COUNTIFS?|AVERAGEIFS?|MAXIFS|MINIFS)\s*\(", re.I)
+    regs = [r for r in bp.regions if r.kind == "records" and len(r.rows) > 1]
+
+    def keyed(model, reg, rows, skip):    # key -> cells looking it up in ``reg``'s key column
+        out = defaultdict(list)
+        for fs, fr, fc, ci in model.formula_cells():
+            if not pat.search(ci.formula or "") or _key(fs) == _key(reg.sheet) and fr in skip:
+                continue
+            for crit, rng, rule in lookups(ci.formula or ""):
+                x = range_box(rng, fs)
+                if not x or _key(x[0]) != _key(reg.sheet) or x[1] > rows[0] or x[2] < rows[-1] or \
+                        x[3] != reg.key_col or rule != "first" and x[4] != x[3]:
+                    continue
+                if crit[0] == "cell":
+                    c = row_span(crit[1], fs)
+                    v = _value(model.get(c[0], c[1], c[3])) if c and c[1] == c[2] and c[3] == c[4] else None
+                else:
+                    v = crit[1]
+                if v is not None:
+                    out[key_text(v)].append(f"{fs}!{cell_name(fr, fc)}")
+        return out
+    ignored = {key_text(k) for k in bp.rules.ignore_keys}
+    for reg in regs if any(pat.search(ci.formula or "") for *_x, ci in ref_model.formula_cells()) else ():
+        rows = sorted(rr.row for rr in reg.rows)
+        ref_keys = {key_text(rr.key) for rr in reg.rows}
+        ref_looked = keyed(ref_model, reg, rows, set(rows))
+        if len(ref_keys & set(ref_looked)) * 2 < len(ref_keys):
+            continue                          # parameters, not lines: most records are not looked up
+        out_rows = region_rows(reg)
+        out_keys = {key_text(_value(out_model.get(reg.sheet, r, reg.key_col))) for r in out_rows} - {None}
+        out_looked = keyed(out_model, reg, out_rows, set(out_rows)) if out_rows else {}
+        for k in sorted(out_keys - set(out_looked) - (ref_keys - set(ref_looked)) - ignored):
+            n += 1
+            notes.append(f"{reg.sheet}: record {k!r} has no line looking it up, though the reference's lines look up "
+                         "its records by key: left for review")
+        for k in sorted(set(out_looked) - out_keys):
+            if k in ref_keys:
+                n += 1
+                notes.append(f"{', '.join(out_looked[k][:3])}: look(s) up {k!r}, no longer a record of {reg.sheet}: "
+                             "left for review")
+    return [], notes, n
+
+
+def _no_data(model, sheet, rows, clo, chi, data_rows) -> bool:
+    """Header or spacer rows: no region's record, and no value a total would count (numbers, formulas, booleans,
+    errors) in columns clo..chi."""
+    return all((_key(sheet), r) not in data_rows for r in rows) and \
+        all(ci is None or ci.kind in ("blank", "s") for r in rows for ci in
+            (model.get(sheet, r, c) for c in range(clo, chi + 1)))
+
+
+def _cell_readers(model, regs, reg, one, own) -> list[str]:
+    """Formulas reading a single cell of a one-row group block of ``reg`` (rows in ``one``), other than statement
+    links (the blueprint's mirror link cells) and the region's own formulas."""
+    links = {(m.sheet, rr.row, f.col) for m in regs if m.kind == "mirror" for f in m.fields if f.role == "link"
+             for rr in m.rows}
+    cols = (min(f.col for f in reg.fields), max(f.col for f in reg.fields))
+    out = []
+    for fs, fr, fc, ci in model.formula_cells():
+        if (fs, fr, fc) in links or _key(fs) == _key(reg.sheet) and fr in own or \
+                not any(str(r) in (ci.formula or "") for r in one):
+            continue
+        for _a, _b, v in _safe_spans(ci.formula or ""):
+            x = row_span(v, fs)
+            if x and ":" not in v and _key(x[0]) == _key(reg.sheet) and x[1] in one and cols[0] <= x[3] <= cols[1]:
+                out.append(f"{fs}!{cell_name(fr, fc)}")
+    return out
 
 
 _ROW_PAIR = re.compile(r"[A-Za-z]{0,3}\$?(\d+):\$?[A-Za-z]{0,3}\$?(\d+)")
@@ -1200,6 +1369,10 @@ def _present(bp, owner, b, table) -> tuple[set, object]:
     return present | {aliases[p] for p in present if p in aliases}, ident
 
 
+def _value(ci):
+    return None if ci is None else ci.value
+
+
 def _formula_at(model, sheet, row, col):
     ci = model.get(sheet, row, col) if row else None
     return ci.formula if ci is not None and ci.kind == "f" else None
@@ -1215,6 +1388,17 @@ def _historical(plan, bundle, out_model, ref_model, fmap, region_rows, tables) -
             if o["op"] == "set_value" and o.get("provenance")}
     fail, notes, n = [], [], 0
     ref_eval = None
+    regions = {r.id: r for r in bp.regions}
+
+    def own_keys(row) -> set:       # the output row's record: its own key, and the key of the record it links
+        keys = {key_text(_value(out_model.get(reg.sheet, row, reg.key_col)))}
+        src = regions.get(reg.source_region or "")
+        for f in (f for f in reg.fields if f.role == "link" and src is not None):
+            ci = out_model.get(reg.sheet, row, f.col)
+            t = single_link("=" + ci.formula, reg.sheet) if ci is not None and ci.kind == "f" else None
+            if t and _key(t[0]) == _key(src.sheet):
+                keys.add(key_text(_value(out_model.get(src.sheet, t[1], src.key_col))))
+        return keys - {None}
     for reg in bp.regions:
         for f in reg.fields:
             if f.role != "historical":
@@ -1252,8 +1436,12 @@ def _historical(plan, bundle, out_model, ref_model, fmap, region_rows, tables) -
                     s2, a1 = pv["cell"].rsplit("!", 1)
                     rr, cc = split_cell(a1)
                     g = next((x for x in reg.fields if x.col == cc), None)
-                    if g is None or g.period != str(label):
+                    if g is None or g.period != str(label) or _key(s2) != _key(reg.sheet):
                         fail.append(f"{loc}: reference column {pv['cell']} is not FY{label}")
+                        continue
+                    if key_text(_value(ref_model.get(s2, rr, reg.key_col))) not in own_keys(row):
+                        fail.append(f"{loc}: FY{label} value cited from {pv['cell']}, the reference row of "
+                                    f"{_value(ref_model.get(s2, rr, reg.key_col))!r}, not of this line's record")
                         continue
                     rci = ref_model.get(s2, rr, cc)
                     want = None
@@ -1296,8 +1484,11 @@ def _historical(plan, bundle, out_model, ref_model, fmap, region_rows, tables) -
                     if not ok or v is None or got is None or got != v * int(pv.get("sign", 1)):
                         fail.append(f"{loc}: {ci.value!r} != FY{label} source value {v} "
                                     f"({pv.get('table')}:{pv.get('line')})")
-                    elif key_text(rec.get(b.key_column)) != key_text(pv.get("key")):
-                        fail.append(f"{loc}: FY{label} value taken from the wrong record")
+                    elif key_text(rec.get(b.key_column)) != key_text(pv.get("key")) or not own_keys(row) & (
+                            {key_text(rec.get(b.key_column))} | {a.get(key_text(rec.get(b.key_column))) for a in (
+                                _aliases(bp, regions[x]) for x in (b.region_id, reg.id) if x in regions)}):
+                        fail.append(f"{loc}: FY{label} value taken from the record {rec.get(b.key_column)!r}, not "
+                                    "this line's own")
     # a period label over typed values may change only over a rolled comparative or a mapped region's data
     # (formulas below a label are recomputed from current inputs and checked by the calculation checks)
     mapped = {b.region_id for b in plan.bindings}
@@ -1381,7 +1572,7 @@ def _is_table(model, name: str) -> bool:
     return any(t["name"].lower() == name.lower() for sd in model.sheets for t in sd.tables)
 
 
-def _incomplete(model, graph: DependencyGraph, plan: Plan) -> list[str]:
+def _incomplete(graph: DependencyGraph, plan: Plan) -> list[str]:
     seeds = set()
     for ref in plan.expected.get("missing_cells", []):
         sheet, a1 = ref.rsplit("!", 1)

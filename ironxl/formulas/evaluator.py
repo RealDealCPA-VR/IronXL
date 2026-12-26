@@ -197,7 +197,7 @@ def _scalar(v):
     return v
 
 
-def _arg_num(ev, args, i: int, default=None) -> float:
+def _arg_num(args, i: int, default=None) -> float:
     """Argument ``i`` as a number (``default`` when absent; an empty argument is 0); an error becomes the
     function's result."""
     if i >= len(args):
@@ -423,14 +423,14 @@ def _f_avg(ev, args):
     return DIV0 if not nums else _sum(nums) / len(nums)
 
 
-def _f_min(ev, args):
-    nums = _numbers(args)
-    return nums if isinstance(nums, ExcelError) else (min(nums) if nums else 0.0)
+def _extreme(fn, numbers=_numbers):      # MIN/MAX, and MINIFS/MAXIFS with their numbers: 0 if none
+    def f(ev, args):
+        nums = numbers(args)
+        return nums if isinstance(nums, ExcelError) else (fn(nums) if nums else 0.0)
+    return f
 
 
-def _f_max(ev, args):
-    nums = _numbers(args)
-    return nums if isinstance(nums, ExcelError) else (max(nums) if nums else 0.0)
+_f_min, _f_max = _extreme(min), _extreme(max)
 
 
 def _f_count(ev, args):
@@ -445,12 +445,12 @@ def _f_counta(ev, args):
 
 
 def _f_abs(ev, args):
-    return abs(_arg_num(ev, args, 0))
+    return abs(_arg_num(args, 0))
 
 
 def _rounder(mode):
     def f(ev, args):
-        x, d = _arg_num(ev, args, 0), int(_arg_num(ev, args, 1, 0.0))
+        x, d = _arg_num(args, 0), int(_arg_num(args, 1, 0.0))
         with localcontext() as ctx:     # Excel rounds its 15-significant-digit value, exactly
             ctx.prec = 1000
             q = Decimal("%.15g" % x).quantize(Decimal(1).scaleb(-max(min(d, 400), -400)), mode)
@@ -459,11 +459,11 @@ def _rounder(mode):
 
 
 def _f_int(ev, args):
-    return float(math.floor(_arg_num(ev, args, 0)))
+    return float(math.floor(_arg_num(args, 0)))
 
 
 def _f_mod(ev, args):
-    x, y = _arg_num(ev, args, 0), _arg_num(ev, args, 1)
+    x, y = _arg_num(args, 0), _arg_num(args, 1)
     if y == 0:
         return DIV0
     if abs(x / y) >= 2 ** 40:       # Excel: #NUM! from some quotient between 2^40 and 2^52
@@ -550,7 +550,7 @@ def _left_right(right: bool):
         s = _scalar(args[0])
         if isinstance(s, ExcelError):
             return s
-        k = _arg_num(ev, args, 1, 1.0)
+        k = _arg_num(args, 1, 1.0)
         if k < 0:
             return VALUE
         s, k = _chars(s), int(k)
@@ -562,7 +562,7 @@ def _f_index(ev, args):
     m = args[0]
     if not isinstance(m, Matrix):
         raise Unverifiable("INDEX of non-range")
-    r, c = int(_arg_num(ev, args, 1, 0.0)), int(_arg_num(ev, args, 2, 0.0))
+    r, c = int(_arg_num(args, 1, 0.0)), int(_arg_num(args, 2, 0.0))
     if len(args) == 2 and m.h == 1:      # one index into a single row picks the column
         r, c = 0, r
     r, c = r or int(m.h == 1), c or int(m.w == 1)     # 0 (whole row/column) of a single row/column: that cell

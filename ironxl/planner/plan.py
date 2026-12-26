@@ -165,19 +165,22 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
         spans = {}      # (first, last) row of each range on this sheet read from outside the region -> one reader
         if reg.group_field and news and readers is None:
             readers = _readers(pkg, ref_model)
+        linked = {(x.sheet, r) for x in mirrors.get(reg.id, []) for r in range(x.first_row, x.last_row + 1)}
         for home, where, text in [(fs, f"{fs}!{cell_name(fr, fc)}", ci.formula or "") for fs, fr, fc, ci in
-                                  ref_model.formula_cells() if fs != reg.sheet or not reg.first_row <= fr <=
-                                  reg.last_row] + readers if reg.group_field and news else ():
-            for ref in references_in(text):
-                if ref.is_range and ref.resolved_sheet(home) == reg.sheet:
-                    spans.setdefault((ref.start.row, ref.end.row), where)
+                                  ref_model.formula_cells() if (fs, fr) not in linked and (
+                                      fs != reg.sheet or not reg.first_row <= fr <= reg.last_row)] + readers \
+                if reg.group_field and news else ():
+            for ref in references_in(text):         # a single cell is the whole block of a one-row group
+                if ref.resolved_sheet(home) == reg.sheet:
+                    spans.setdefault((ref.start.row, (ref.end or ref.start).row), where)
         for m in news:
             pos = reg.last_row + 1
             if reg.group_field and m.group:
                 grp_rows = [r.row for r in reg.rows if r.group == m.group]
                 if grp_rows:
                     pos = max(grp_rows) + 1
-                if grp_rows and pos <= reg.last_row and (hit := spans.get((min(grp_rows), pos - 1))):
+                if grp_rows and (min(grp_rows), pos - 1) != (reg.first_row, reg.last_row) and (
+                        hit := spans.get((min(grp_rows), pos - 1))):
                     excs.append(PlanException(f"block-{reg.id}-{m.key}", "review", "uncovered_insert",
                                               f"{hit} reads the '{m.group}' rows of {reg.sheet} by position; it "
                                               f"would not include new record '{m.raw_key}'", [hit], region_id=reg.id))
@@ -207,6 +210,19 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
                                               f"{mir.sheet} section '{mir.title}' has no aggregate formula; dependent "
                                               f"formulas reference rows individually and will not include "
                                               f"'{m.raw_key}'", [f"{mir.sheet}!R{mir.first_row}"], region_id=mir.id))
+        gone = reg.absence == "remove" and rm.binding is not None and rm.absent
+        looks = [f"{fs}!{cell_name(fr, fc)}" for fs, fr, fc, ci in (ref_model.formula_cells() if news or gone else ())
+                 if (fs, fr) not in linked and (fs != reg.sheet or not reg.first_row <= fr <= reg.last_row) and
+                 _LOOKUP.search(ci.formula or "") and any(
+                     ref.resolved_sheet(fs) == reg.sheet and (ref.start.col or 1) <= reg.key_col <= (
+                         (ref.end or ref.start).col or 16384) and (ref.start.row or 1) <= reg.last_row and (
+                         (ref.end or ref.start).row or 1 << 20) >= reg.first_row for ref in references_in(ci.formula))]
+        # an absent record may be one a lookup names; a new record needs a line only where lines look records up
+        # one by one (as many lookups as half the records), not where one cell reads a parameter
+        if looks and (gone or len(looks) >= max(2, len(reg.rows) / 2)):
+            excs.append(PlanException(f"lookup-{reg.id}", "review", "unsafe_dependency",
+                                      f"{looks[0]} looks up records of {reg.sheet} by key: no line there is added "
+                                      f"for a new record or removed for an absent one", looks[:1], region_id=reg.id))
         if reg.absence == "remove" and rm.binding is not None:     # no source bound != records absent
             for row in rm.absent:
                 deletes[reg.sheet].add(row.row)
@@ -378,7 +394,9 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
                         else:
                             excs.append(PlanException(f"null-{cell}", "review", "missing_input",
                                                       f"explicit null for {rr.key} / {f.header or f.id}; no null "
-                                                      f"policy approved", [cell], region_id=reg.id))
+                                                      f"policy approved", [cell], region_id=reg.id, proposal={
+                                                          "rule": "region_policies.fields", "region": reg.id,
+                                                          "fields": {f.id: {"null_policy": "zero"}}}))
                             ops.append(_setv(reg.sheet, frow, f.col, None, "blank", "explicit null"))
                             missing_seeds.add((reg.sheet, rr.row, f.col))
                             missing_final.append(cell)
@@ -481,10 +499,8 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
         else:
             # mirror row: link to the record's final row in the source region
             src_key = (src_reg.sheet, next(k for (k, rg, mm, mo) in new_rows_plan if mm is m and mo is None)[1])
-            src_idx = op_index[src_key]
-            pos_in = [i for i, (k, rg, mm, mo) in enumerate(new_rows_plan) if k == src_key and mo is None]
-            order = [mm for (k, rg, mm, mo) in [new_rows_plan[i] for i in pos_in]].index(m)
-            src_final = mapper.inserted_rows(src_idx)[order]
+            order = [mm for (k, rg, mm, mo) in new_rows_plan if k == src_key and mo is None].index(m)
+            src_final = mapper.inserted_rows(op_index[src_key])[order]
             for f in reg.fields:
                 if f.role == "link" and ex_final:
                     ops.append({"op": "link_formula", "sheet": reg.sheet, "row": frow, "col": f.col,
@@ -531,7 +547,7 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
                 if header_cell:
                     hist_headers_frozen.add(header_cell)
                 if pol is None:
-                    excs.append(PlanException(f"hist-{header_cell or reg.id + f.id}", "review", "historical_policy",
+                    excs.append(PlanException(f"hist-{reg.id}-{f.id}", "review", "historical_policy",
                                               f"historical column '{f.header}' in {reg.sheet} has no approved policy; "
                                               "values and header retained unchanged", [header_cell] if header_cell else [],
                                               region_id=reg.id,
@@ -566,8 +582,11 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
             if src is None:
                 excs.append(PlanException(f"hist-missing-{reg.id}-{f.id}", "review", "historical_unavailable",
                                           f"comparative column '{f.header}' in {reg.sheet} becomes FY{label}, but no "
-                                          f"FY{label} data is available (the reference holds "
-                                          f"{_ref_periods(reg)}); supply it with history={{'{label}': [...]}} / "
+                                          f"FY{label} data is available (" + (
+                                              f"the reference's FY{label} columns are not headed like it"
+                                              if f"FY{label}" in _ref_periods(reg) else
+                                              f"the reference holds {_ref_periods(reg)}") +
+                                          f"); supply it with history={{'{label}': [...]}} / "
                                           f"--history {label}=FILE. Cells left blank, never filled from another year",
                                           [header_cell] if header_cell else [], region_id=reg.id,
                                           proposal={"supply_history": str(label)}))
@@ -606,7 +625,7 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
                 cell = f"{reg.sheet}!{cell_name(frow, f.col)}"
                 val, prov = (None, None)
                 if src is not None and src["kind"] == "dataset":
-                    val, prov = _hist_lookup(src, keyers(bp, mreg, period)[1](m.raw_key), mreg, regions)
+                    val, prov = _hist_lookup(src, keyers(bp, mreg, period)[1](m.raw_key))
                 if val is None:
                     excs.append(PlanException(f"nohist-{reg.id}-{m.key}-{f.id}", "info", "no_comparative",
                                               f"no FY{label} comparative for new line '{m.raw_key}'"
@@ -776,16 +795,34 @@ def _hist_source(reg: Region, f, label: int, regions: dict, hist_values: dict) -
             return {"kind": "dataset", "label": f"FY{label} history data ({vals['table']})", "values": vals,
                     "field": sf.id, "sign": lf.link_sign, "link_field": lf, "source_region": src_reg.id}
         vals = hist_values[str(label)].get(reg.id)
-        cur = [x for x in reg.fields if x.role == "input"]
+        cur = _like(f, [x for x in reg.fields if x.role == "input"])
         if vals is not None and len(cur) == 1:
             return {"kind": "dataset", "label": f"FY{label} history data ({vals['table']})", "values": vals,
                     "field": cur[0].id, "sign": 1, "link_field": None, "source_region": reg.id}
         return None
-    same = [x for x in reg.fields if x.period == str(label) and x.role in ("link", "input", "historical")]
+    same = _like(f, [x for x in reg.fields if x.period == str(label) and x.role in ("link", "input", "historical")])
     if len(same) == 1:
         g = same[0]
         return {"kind": "reference", "label": f"reference column {g.header or g.id} (FY{label})", "field_spec": g}
     return None
+
+
+def _targets(bp, bindings, col: str) -> bool:
+    """Whether a source column is headed as a field of a region it is bound to, but for the period: it holds that
+    field's data, so ignoring it is never proposed."""
+    regs = {r.id: r for r in bp.regions}
+    return any(_unperiod(f.header) == _unperiod(col) for b in bindings if b.region_id in regs for f in regs[b.region_id].fields
+               if f.role in ("input", "historical"))
+
+
+def _like(f, fields: list) -> list:
+    """``fields``, or if several, those headed as ``f`` but for the period ('Actual FY2025' for 'Actual FY2024')."""
+    return fields if len(fields) < 2 else [x for x in fields if _unperiod(x.header) == _unperiod(f.header)]
+
+
+def _unperiod(header) -> str:
+    """A header's words without its period: 'Actual FY2025', 'actual_2026' -> 'actual'."""
+    return re.sub(r"(?<![a-z])(?:(?:fy|cy) ?'?)?(?:19|20)\d\d(?!\d)|[^a-z]+", "", str(header or "").casefold())
 
 
 def _hist_value(bp, src: dict, reg: Region, rr, ref_eval, ref_model, regions) -> tuple:
@@ -810,10 +847,10 @@ def _hist_value(bp, src: dict, reg: Region, rr, ref_eval, ref_model, regions) ->
         if lt:
             srow = next((x for x in sreg.rows if x.row == lt[1]), None)
             key, kreg = (srow.key, sreg) if srow else (key, reg)
-    return _hist_lookup(src, keyers(bp, kreg, None)[0](key), reg, regions)
+    return _hist_lookup(src, keyers(bp, kreg, None)[0](key))
 
 
-def _hist_lookup(src: dict, nkey: str | None, reg, regions) -> tuple:
+def _hist_lookup(src: dict, nkey: str | None) -> tuple:
     rec = src["values"]["by_key"].get(nkey) if nkey else None
     if rec is None or rec["values"].get(src["field"]) is None:
         return None, None
@@ -837,7 +874,7 @@ def _history_values(bp, history: dict, policy: str, model=None):
         hb, he = bind(bp, tabs, year)
         hm, hl, he2 = match_records(bp, tabs, hb, policy, model=model)
         for e in he + he2:
-            if e.kind in ("conflict", "ambiguous", "invalid_value", "unbound_table", "missing_field"):
+            if e.kind in ("conflict", "ambiguous", "invalid_value", "unbound_table"):  # a missing field: a gap where used
                 e.id = f"h{year}-{e.id}"
                 e.message = f"[FY{year} history] {e.message}"
                 excs_all.append(e)
@@ -900,7 +937,8 @@ def _column_dispositions(bp, tables: list[Table], bindings) -> tuple[dict, list[
                                               f"source column '{c}' of {t.name} ({nonnull} values) is not used by any "
                                               "binding; bind it or approve ignore_columns so no data is dropped "
                                               "silently", [f"{t.name}:{c}"],
-                                              proposal={"rule": "ignore_columns", "table": base, "column": c}))
+                                              proposal=None if _targets(bp, by_table[t.name], c) else
+                                              {"rule": "ignore_columns", "table": base, "column": c}))
         out[t.name] = disp
     return out, excs
 
@@ -968,6 +1006,9 @@ def _link_row(model, mir: Region, row: int, src_sheet: str) -> int | None:
 
 def _mirror_rows_linking(model, mir: Region, src_sheet: str, src_row: int) -> list[int]:
     return [rr.row for rr in mir.rows if _link_row(model, mir, rr.row, src_sheet) == src_row]
+
+
+_LOOKUP = re.compile(r"\b(?:[VHX]?LOOKUP|X?MATCH|(?:SUM|COUNT|AVERAGE)IFS?)\s*\(", re.I)
 
 
 def _readers(pkg: SafePackage, model) -> list[tuple[str, str, str]]:

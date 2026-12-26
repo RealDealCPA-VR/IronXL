@@ -221,15 +221,18 @@ def parse_number(raw, mark: str | None = ".") -> tuple[Decimal | None, str, str 
     return v, "ok", cur
 
 
-def column_rules(region_cur: str | None, values, semicolon: bool = False, percent: bool = False) -> tuple:
+def column_rules(region_cur: str | None, values, semicolon: bool = False, percent: bool = False,
+                 points: bool = False) -> tuple:
     """(currency, mark) to read one source column's values with: currency the region's, else the one marked on
     the values (None if unmarked); False (no value is readable) if they mix currencies, mix '12%' with bare
-    numbers, or give a ``percent`` field bare numbers above 1. Mark: see ``decimal_mark``."""
+    numbers, give a ``percent`` field bare numbers above 1, or a field of percentage ``points`` only bare
+    fractions (is 0.075 7.5 points?). Mark: see ``decimal_mark``."""
     vals = [v for v in values if v not in (None, "")]
     marked = {c for v in vals if isinstance(v, str) for c in currencies(v)}
     pct = [isinstance(v, str) and "%" in v for v in vals]
     unclear = len(marked) > 1 or (any(pct) and not all(pct)) or (
-        percent and not any(pct) and any(abs(parse_number(v)[0] or 0) > 1 for v in vals))
+        percent and not any(pct) and any(abs(parse_number(v)[0] or 0) > 1 for v in vals)) or (
+        points and vals and not any(pct) and all(abs(parse_number(v)[0] or 0) <= 1 for v in vals))
     return (False if unclear else region_cur or next(iter(marked), None)), decimal_mark(vals, semicolon)
 
 
