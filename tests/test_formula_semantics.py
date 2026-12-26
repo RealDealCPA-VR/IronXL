@@ -98,6 +98,12 @@ SEM = {     # formula -> Excel's result (errors as their text)
     "PMT(0.05,10,1000,0,0.5)": -123.33769044329205, "FV(0.05,10,-100,0,2)": 1320.6787162326273,
     "PV(0.05,10,-100,0,0.5)": 810.7821675644054, "IPMT(0.05,2,10,1000,0,0.5)": -43.833115477835385,
     "PPMT(0.05,2,10,1000,0,2)": -79.50457496545665, 'PMT(0.05,10,1000,0,"x")': "#VALUE!",
+    # SUMPRODUCT evaluates its arguments cell by cell
+    "SUMPRODUCT(--(C1:C2<D1:D2))": 2.0, "SUMPRODUCT((C1:C2<D1:D2)*1)": 2.0, "SUMPRODUCT((C1:C2<D1:D2))": 0.0,
+    "SUMPRODUCT(--(A1:A13=5))": "#N/A", "SUMPRODUCT(C1:C2*D1:D1)": 9.0, "SUMPRODUCT(-A1:A4)": "#VALUE!", "SUMPRODUCT(C1:C2*2,D1:D2)": 22.0,
+    "SUMPRODUCT(--(A1:A4>1))": 3.0, "SUMPRODUCT(C1:D2-1)": 6.0, "SUMPRODUCT((C1:C2>1)*D1:D2)": 4.0,
+    'SUMPRODUCT(--(C1:C2&""="1"))': 1.0, "SUMPRODUCT(1/(C1:C2-1))": "#DIV/0!", "SUMPRODUCT(--(Größe<C1:C2))": 1.0,
+    "SUMPRODUCT(+C1:C2,-D1:D2)": -11.0,
 }
 COL = 26
 
@@ -179,6 +185,7 @@ REFUSED = [
     # and MATCH -1 onto a repeated value
     "MATCH(2,Y1:Y3,1)", "VLOOKUP(5,R1:S6,2)", "MATCH(5,A1:A13,1)", 'MATCH("b",R1:R5)', "MATCH(2,Y5:Y7,-1)",
     "IPMT(-1,2,10,1000,0,1)",     # Excel: #NUM!
+    "SUMPRODUCT(C1:C2*C1:D1)", "SUMPRODUCT(ISNUMBER(C1:C2)*1)",     # broadcasting; a function in array context
 ]
 
 
@@ -360,3 +367,42 @@ def test_sheet_names_use_simple_case_mapping():
             return ["Straße", "Strasse"]
     with pytest.raises(Unverifiable):
         Evaluator(Two()).evaluate("Straße!A1", "Straße")
+
+
+def test_structured_references_become_the_tables_a1_ranges():
+    from ironxl.formulas.engine_form import TableDef, engine_formula
+    t = {"ORDERS": TableDef("Orders", "O's", 2, 1, 8, 4, 1, 1, ("Order", "Qty", "Unit Price", "A]b"))}
+
+    def a1(f, sheet="O's", row=4):
+        return engine_formula(f, sheet, row, t)
+
+    assert a1("Orders[[#This Row],[Qty]]*[@[Unit Price]]") == "'O''s'!$B$4*'O''s'!$C$4"
+    assert a1("SUM(Orders[Qty])+COUNTA(Orders[#All])+SUM(Orders[[Qty]:[Unit Price]])") == \
+        "SUM('O''s'!$B$3:$B$7)+COUNTA('O''s'!$A$2:$D$8)+SUM('O''s'!$B$3:$C$7)"
+    assert a1("Orders[#Headers]&Orders[[#Totals],[A']b]]&Orders[[#Data],[#Totals],[Qty]]&Orders[]") == \
+        "'O''s'!$A$2:$D$2&'O''s'!$D$8&'O''s'!$B$3:$B$8&'O''s'!$A$3:$D$7"
+    assert a1("--(Orders[Qty]>1)") == "-(-(('O''s'!$B$3:$B$7>1)))"
+    for bad, sheet, row in [("Orders[Nope]", "O's", 4), ("[@Qty]", "Other", 4), ("Orders[[#This Row],[Qty]]", "O's", 2),
+                            ("Orders[[#This Row],[Qty]]", "O's", None), ("Nope[Qty]", "O's", 4), ("--A1 A1:B2", "O's", 4)]:
+        assert a1(bad, sheet, row) is None, bad
+
+
+def test_the_evaluator_reads_structured_references_through_the_sources_tables():
+    from ironxl.formulas.engine_form import TableDef
+
+    class Book(_Chain):
+        def cell(self, s, r, c):
+            return Cell(formula="SUM(T[Qty])*[@Qty]") if (r, c) == (3, 3) else Cell(value=float(r) if c == 2 else None)
+
+        def sheet_names(self):
+            return ["S"]
+
+        def used_bounds(self, s):
+            return 4, 3
+
+        def table_defs(self):
+            return {"T": TableDef("T", "S", 1, 1, 4, 3, 1, 0, ("Key", "Qty", "Out"))}
+
+    assert Evaluator(Book()).value("S", 3, 3) == (2 + 3 + 4) * 3
+    with pytest.raises(Unverifiable):           # without the tables: refused, never guessed
+        Evaluator(type("NoTables", (Book,), {"table_defs": None})()).value("S", 3, 3)

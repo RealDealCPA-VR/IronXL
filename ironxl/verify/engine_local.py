@@ -32,6 +32,7 @@ import threading
 import time
 from pathlib import Path
 
+from ..formulas.engine_form import double_negation, engine_formula
 from ..formulas.evaluator import ExcelError
 from ..formulas.references import MAX_COL, MAX_ROW, cell_name
 from ..formulas.translate import names_in, references_in
@@ -119,6 +120,7 @@ def build_jobs(model, keys, arrays: bool = False):
 
     With ``arrays`` the keys are array formula anchors, and each job returns their whole result."""
     idx = _Index(model)
+    tables = model.table_defs() if hasattr(model, "table_defs") else {}
     uncovered: dict[tuple, str] = {}
     jobs = []
     cur, vals, names = [], {}, {}
@@ -142,6 +144,11 @@ def build_jobs(model, keys, arrays: bool = False):
         if _DYNAMIC.search(f):
             uncovered[key] = "reference known only at run time"
             continue
+        g = engine_formula(f, s, None if arrays else r, tables)     # as the engine must read it (engine_form)
+        if g is None and double_negation(f):
+            uncovered[key] = "double negation (--) the engine would read wrongly"
+            continue
+        f = g if g is not None else f
         refs = [(ref.resolved_sheet(s), ref) for ref in references_in(f)]
         problem = None
         cell_names = {}

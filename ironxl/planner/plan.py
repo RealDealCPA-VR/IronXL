@@ -22,6 +22,7 @@ from ..formulas.evaluator import Evaluator, ExcelError
 from ..formulas.graph import DependencyGraph, analyse_formula
 from ..formulas.references import cell_name, split_cell
 from ..formulas.translate import _shift_index, references_in
+from ..infer.periods import name, parse_period, roll_token, tokens
 from ..infer.regions import SHORT_YEAR, SPLIT_YEAR, YEAR_RE, split_end
 from ..inventory.capability import blocks_structural
 from ..inventory.cells import load_model
@@ -117,6 +118,7 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
             history: dict[str, list[Table]] | None = None) -> Plan:
     """``history`` maps a period (e.g. "2026") to data tables for that period. Comparative columns are
     filled only from data whose period equals the column's label (see section 4)."""
+    from ..runtime.api import ALLOWED       # the rule values a proposal may offer (runtime imports this module)
     bp = bundle.blueprint
     policy = policy or bp.policy
     options = dict(options or {})
@@ -371,6 +373,7 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
         absent_rows = {r.row for r in rm.absent}
         conflicted_rows = {r.row for r in rm.conflicted} | {r.row for r in rm.unaddressable}
         renamed = {e.id for e in excs if e.kind == "renamed"}
+        unclear = {e.id for e in excs if e.kind == "invalid_value"}
         for m in rm.matches:
             if m.status in ("mapped", "aggregated"):
                 mapped_by_row.setdefault(m.target.row, []).append(m)
@@ -396,11 +399,13 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
                     vals = [m.values.get(f.id) for m in ms]
                     stats = [m.value_status.get(f.id) for m in ms]
                     if any(s == "invalid" for s in stats):
-                        excs.append(PlanException(f"invalid-{cell}", "review", "invalid_value",
-                                                  f"unreadable source value {[m.raw_values.get(f.id) for m in ms]} "
-                                                  f"for {rr.key} / {f.header or f.id}: not one number this field "
-                                                  "can take (its currency, scale, percent or decimal mark is "
-                                                  "unclear, or differs from the field's)", [cell], region_id=reg.id))
+                        if f"unclear-{reg.id}-{f.id}" not in unclear:   # the column's one review says why
+                            excs.append(PlanException(f"invalid-{cell}", "review", "invalid_value",
+                                                      f"unreadable source value "
+                                                      f"{[m.raw_values.get(f.id) for m in ms]} for {rr.key} / "
+                                                      f"{f.header or f.id}: not one number this field can take (its "
+                                                      "currency, scale, percent or decimal mark is unclear, or "
+                                                      "differs from the field's)", [cell], region_id=reg.id))
                         ops.append(_setv(reg.sheet, frow, f.col, None, "blank", "invalid source value"))
                         missing_seeds.add((reg.sheet, rr.row, f.col))
                         missing_final.append(cell)
@@ -469,7 +474,8 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
                                           f"'{rr.key}' ({reg.sheet}) is absent from the new data: marked unknown, "
                                           f"old value not reused", cells, region_id=reg.id,
                                           proposal={"supply": rr.key} if rm.binding is None else
-                                          {"supply": rr.key, "or_rule": "region_policies.absence"}))
+                                          {"supply": rr.key, "or_rule": "region_policies.absence", "region": reg.id,
+                                           "options": sorted(ALLOWED["absence"] - {reg.absence})}))
         expected["regions"][reg.id] = {"sheet": reg.sheet, "sums": {k: str(v) for k, v in sums.items()}}
 
     insert_cursor = defaultdict(int)
@@ -554,10 +560,22 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
     # learned as FY(Yf) is labelled FY(Yf + delta); its data must come from a source *for that period*:
     # a reference column whose learned period equals it, or a history dataset supplied for it.
     ref_period = int(bp.period.reference) if (bp.period.reference or "").isdigit() else None
-    target = int(period) if period and str(period).isdigit() else ref_period
+    tgt = parse_period(period) if period else None
+    recs = {f"{c.sheet}!{c.ref}": c for c in bp.cells}
+    shift = {y: str(int(y) + tgt[0] - ref_period) for y in bp.period.years or (bp.period.reference, bp.period.prior)
+             if y} if tgt and ref_period is not None else {}
+    texts = {ref: str(recs[ref].value) for ref in bp.period.cells if ref in recs and recs[ref].kind == "s"}
+    # a series (the period labels of all sheets name two or more quarters, or two or more months: an axis, a sheet
+    # per month, a range 'Jul 2024 - Jun 2025') rolls every label by its years alone
+    named = {(k, i) for t in texts.values() for _m, _y, k, i in tokens(t)}
+    series = any(len({i for k, i in named if k == kind}) > 1 for kind in ("quarter", "month"))
+    step = _series_step(texts.values(), tgt) if series and tgt and tgt[1] != "year" else None
+    relabels = {ref: _roll_label(t, shift, tgt, series, step) for ref, t in texts.items()} if shift else {}
+    rolls = bool(shift) and (tgt[0] != ref_period or any(v not in (None, texts[r]) for r, v in relabels.items()))
+    # a roll to a quarter or month: comparatives are not shifted (only years are), so they are review
+    sub_roll = rolls and tgt[1] != "year" and bp.period.confidence >= 0.9
     # no relabel (section 5), no roll-forward: a column keeps its label, so it keeps its data
-    delta = (target - ref_period) if (target is not None and ref_period is not None
-                                      and bp.period.confidence >= 0.9) else 0
+    delta = tgt[0] - ref_period if rolls and tgt[1] == "year" and bp.period.confidence >= 0.9 else 0
     hist_headers_frozen: set[str] = set()
     expected["historical"] = []
     for reg in bp.regions:
@@ -581,6 +599,14 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
                                                            pol or "unresolved", frozen=True))
                 continue
             label = fy + delta if fy is not None else None
+            if sub_roll and pol != "clear":
+                excs.append(PlanException(f"hist-period-{reg.id}-{f.id}", "review", "historical_period",
+                                          f"comparative column '{f.header}' in {reg.sheet}: rolling to {name(tgt)} "
+                                          "cannot shift a comparative column exactly; left unchanged",
+                                          [header_cell] if header_cell else [], region_id=reg.id))
+                if header_cell:
+                    hist_headers_frozen.add(header_cell)
+                continue
             if pol == "clear":
                 for rr in reg.rows:
                     frow = fin(reg.sheet, rr.row)
@@ -603,7 +629,16 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
             src = _hist_source(reg, f, label, regions, hist_values)
             alt = _hist_source(reg, f, label, regions, {}) if src and src["kind"] == "dataset" else None
             written = 0
-            if src is None:
+            total = _like(f, [x for x in reg.fields if x.role == "formula"])
+            if src is None and str(label) in hist_values:     # supplied: what it lacks is the column, not the year
+                excs.append(PlanException(f"hist-missing-{reg.id}-{f.id}", "review", "historical_unavailable",
+                                          f"comparative column '{f.header}' in {reg.sheet} becomes FY{label}; the "
+                                          f"FY{label} history given has no column for it" + (
+                                              f": this period's '{total[0].header}' is a formula total, and history "
+                                              "supplies data, not totals" if len(total) == 1 else "") +
+                                          ". Cells left blank, never filled from another year",
+                                          [header_cell] if header_cell else [], region_id=reg.id))
+            elif src is None:
                 excs.append(PlanException(f"hist-missing-{reg.id}-{f.id}", "review", "historical_unavailable",
                                           f"comparative column '{f.header}' in {reg.sheet} becomes FY{label}, but no "
                                           f"FY{label} data is available (" + (
@@ -671,20 +706,22 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
 
     # ---- 5. period relabel -----------------------------------------------------------------------------
     if period:
-        ref_p = bp.period.reference
-        if not ref_p or not re.fullmatch(r"\d{4}", str(period)):
+        if tgt is None or ref_period is None:
             excs.append(PlanException("period-unknown", "review", "period",
-                                      f"cannot relabel to period {period!r}: reference period not detected or new "
-                                      "period not a year"))
-        elif str(period) != ref_p and bp.period.confidence < 0.9:
+                                      f"cannot relabel to period {period!r}: reference period not detected or the "
+                                      "period is not a year, quarter or month ('2026', 'Q1 2026', 'Dec 2026')"))
+        for ref_cell in sorted(r for r, v in relabels.items() if v is None):     # finer, or not shifted exactly
+            excs.append(PlanException(f"relabel-{ref_cell}", "review", "period", f"{ref_cell} ({texts[ref_cell]!r}) " + (
+                f"is one of a series of quarters or months that cannot be shifted exactly to {period!r} (the "
+                "latest month it names is not known, a part of a quarter, or a year beside them)" if series else
+                f"names a quarter or month, finer than the period {period!r}: give the period as e.g. "
+                f"'{name((tgt[0], tokens(texts[ref_cell])[0][2], 1))}'") + "; label left unchanged", [ref_cell]))
+        if rolls and bp.period.confidence < 0.9:
             excs.append(PlanException("period-unclear", "review", "period",
-                                      f"cannot relabel {ref_p} to {period}: the workbook's period labels "
+                                      f"cannot relabel {bp.period.reference} to {period}: the workbook's period labels "
                                       f"({bp.period.confidence:.0%} confidence) do not name one year (and the one "
                                       "before) unambiguously; labels unchanged", list(bp.period.cells)))
-        elif str(period) != ref_p:
-            delta = int(period) - int(ref_p)
-            shift = {y: str(int(y) + delta) for y in bp.period.years or (ref_p, bp.period.prior) if y}  # only labels
-            recs = {f"{c.sheet}!{c.ref}": c for c in bp.cells}
+        elif rolls:
             dated = [f"{c.sheet}!{c.ref}" for c in bp.cells if c.kind == "d" and (
                 f"{c.sheet}!{c.ref}" in bp.period.cells or any(c.sheet == g.sheet and c.row == (
                     g.header_row or g.first_row - 1) for g in bp.regions))]
@@ -695,33 +732,32 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
             may = {(g.sheet, g.header_row, f.col) for g in bp.regions for f in g.fields
                    if f.role == "historical" or g.id in mapped and f.role in ("input", "link", "formula")}
             rolled = []
-            for ref in bp.period.cells:
-                if ref in hist_headers_frozen:
+            why = f"period {bp.period.reference}->{name(tgt)}"
+            for ref_cell in bp.period.cells:
+                rec = recs.get(ref_cell)
+                if ref_cell in hist_headers_frozen or rec is None or rec.kind not in ("n", "s") or \
+                        relabels.get(ref_cell, "") is None:
                     continue
-                rec = recs.get(ref)
-                if rec is None:
-                    continue
-                sheet, a1 = ref.rsplit("!", 1)
+                sheet, a1 = ref_cell.rsplit("!", 1)
                 r, c = split_cell(a1)
                 frow = fin(sheet, r)
                 if frow is None:
                     continue
                 if rec.kind == "n":
                     y = str(int(rec.value))
-                    ops.append(_setv(sheet, frow, c, shift.get(y, y), "number", f"period {ref_p}->{period}"))
+                    ops.append(_setv(sheet, frow, c, shift.get(y, y), "number", why))
                 else:
-                    new = _shift_years(str(rec.value), shift)
-                    new = SHORT_YEAR.sub(lambda mm: mm.group(1) + shift.get("20" + mm.group(2), mm.group(2))[-2:], new)
+                    new = relabels[ref_cell]
                     below = ref_model.get(sheet, r + 1, c)
-                    if rec.kind == "s" and YEAR_RE.search(str(rec.value)) and below is not None and \
-                            below.kind == "n" and new != rec.value and (sheet, r, c) not in may:
-                        excs.append(PlanException(f"relabel-{ref}", "review", "historical_period",
-                                                  f"{ref} ({rec.value!r}) labels typed values that are neither "
-                                                  "rolled forward nor mapped; label left unchanged", [ref]))
+                    if YEAR_RE.search(str(rec.value)) and below is not None and below.kind == "n" and \
+                            new != rec.value and (sheet, r, c) not in may:
+                        excs.append(PlanException(f"relabel-{ref_cell}", "review", "historical_period",
+                                                  f"{ref_cell} ({rec.value!r}) labels typed values that are neither "
+                                                  "rolled forward nor mapped; label left unchanged", [ref_cell]))
                         continue
-                    ops.append(_setv(sheet, frow, c, new, "text", f"period {ref_p}->{period}"))
+                    ops.append(_setv(sheet, frow, c, new, "text", why))
                 rolled.append((sheet, r, c))
-            excs += _kept_constants(bp, ref_model, ops, fin, rolled, set(dated))
+            excs += _kept_constants(bp, ref_model, ops, fin, rolled, set(dated), mapped)
     else:
         excs.append(PlanException("period-none", "info", "period", "no period supplied; period labels unchanged"))
 
@@ -798,6 +834,51 @@ def _hist_policy(bp, reg: Region, f) -> str | None:
     return (bp.rules.historical.get(f"{reg.id}:{f.id}") or bp.rules.region_policies.get(reg.id, {})
             .get("fields", {}).get(f.id, {}) or {}).get("policy") or \
         bp.rules.region_policies.get(reg.id, {}).get("historical")
+
+
+def _series_step(texts, tgt: tuple) -> int | None:
+    """A series under a quarter or month plan: the plan period minus the reference period at the plan's grain, in
+    quarters or months. The reference is the latest quarter named (or the quarter of the latest month named) under
+    a quarter plan; the latest month named under a month plan, None (not known) if only quarters are named."""
+    named = [(y, k, i) for t in texts for _m, y, k, i in tokens(t)]
+    if tgt[1] == "quarter":
+        return tgt[0] * 4 + tgt[2] - 1 - max(y * 4 + (i - 1 if k == "quarter" else (i - 1) // 3) for y, k, i in named)
+    months = [y * 12 + i - 1 for y, k, i in named if k == "month"]
+    return tgt[0] * 12 + tgt[2] - 1 - max(months) if months else None
+
+
+def _roll_label(text: str, shift: dict, tgt: tuple, series: bool, step: int | None = None) -> str | None:
+    """A period label rolled to period ``tgt`` (year, kind, index): its years by the year delta (``shift``); a
+    quarter becomes the target's quarter (a month target's quarter), a month the target's month, in their own style
+    ('Q4 2025' -> 'Q1 2026', 'Dec-25' -> 'Jan-26'). None if it names a quarter or month finer than ``tgt`` (a
+    quarter under a year, a month under a year or a quarter). The labels of a ``series`` keep their own quarters and
+    months, shifted by the plan's delta: under a year plan its years; under a quarter or month plan ``step``
+    quarters or months (a quarter by step / 3 under a month plan, a month by 3 * step under a quarter plan). None
+    if that is not exact: no step, a part of a quarter, or a year beside the tokens (by which delta?)."""
+    def years(seg):
+        seg = _shift_years(seg, shift)
+        return SHORT_YEAR.sub(lambda mm: mm.group(1) + shift.get("20" + mm.group(2), mm.group(2))[-2:], seg)
+    moved = series and tgt[1] != "year"
+    out, pos = [], 0
+    for m, y, kind, i in tokens(text):
+        if not series and (kind == "quarter" and tgt[1] == "year" or kind == "month" and tgt[1] != "month"):
+            return None
+        if moved:
+            n = None if step is None else step * 3 if kind == "month" and tgt[1] == "quarter" else \
+                step // 3 if kind == "quarter" and tgt[1] == "month" and step % 3 == 0 else \
+                None if kind == "quarter" and tgt[1] == "month" else step
+            if n is None or years(text[pos:m.start()]) != text[pos:m.start()]:
+                return None
+            per = 4 if kind == "quarter" else 12
+            ny, ni = divmod(y * per + i - 1 + n, per)
+            out += [text[pos:m.start()], roll_token(m, kind, ni + 1, ny)]
+        else:
+            idx = i if series else tgt[2] if kind == tgt[1] else (tgt[2] - 1) // 3 + 1
+            out += [years(text[pos:m.start()]), roll_token(m, kind, idx, int(shift.get(str(y), y)))]
+        pos = m.end()
+    if moved and years(text[pos:]) != text[pos:]:
+        return None
+    return "".join(out) + years(text[pos:])
 
 
 def _shift_years(text: str, shift: dict) -> str:
@@ -949,12 +1030,15 @@ def _history_values(bp, history: dict, policy: str, model=None):
 _TYPED_FORMULA = re.compile(r"=?[\d\s.+\-*/^()%]+")     # '=12*6250', '=-75000': a value typed as a formula
 
 
-def _kept_constants(bp, ref_model, ops, fin, rolled, dated) -> list[PlanException]:
-    """Typed numbers and dates (also a formula of numbers only, '=12*6250') outside every region row under a period
+def _kept_constants(bp, ref_model, ops, fin, rolled, dated, fed) -> list[PlanException]:
+    """Typed numbers and dates (also a formula of numbers only, '=12*6250') outside every region row (or the inputs
+    of a region no data feeds, directly or as the mirror of one: ``fed`` are the bound regions) under a period
     label now rolled (its column below it, its row right of it, or, a title, its sheet), that nothing writes: last
     period's value would stand for the new one. Review, unless an approved rule makes the cell an assumption (header
     dates: reported as such, ``dated``)."""
     rows = {(g.sheet, rr.row) for g in bp.regions for rr in g.rows}
+    unfed = {(g.sheet, rr.row, f.col) for g in bp.regions if g.id not in fed and g.source_region not in fed
+             for rr in g.rows for f in g.fields if f.role == "input"}
     sv = {(o["sheet"], o["row"], o["col"]) for o in ops if o["op"] == "set_value"}
     out, seen = [], set(dated)
     for sheet, r, c in rolled:
@@ -970,7 +1054,7 @@ def _kept_constants(bp, ref_model, ops, fin, rolled, dated) -> list[PlanExceptio
                     run.append((rr + len(run), cc))
                 numbered.update(run if len(run) > 1 else ())
         kept = [loc for rr, cc in sorted(set(scope) - numbered) if (loc := f"{sheet}!{cell_name(rr, cc)}") not in seen
-                and (sheet, rr) not in rows and loc not in bp.period.cells and (fr := fin(sheet, rr)) is not None and
+                and ((sheet, rr) not in rows or (sheet, rr, cc) in unfed) and loc not in bp.period.cells and (fr := fin(sheet, rr)) is not None and
                 (sheet, fr, cc) not in sv and bp.rules.role_overrides.get(loc) != "assumption"]
         seen.update(kept)
         if kept:

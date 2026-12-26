@@ -12,7 +12,7 @@ import re
 from functools import lru_cache
 from decimal import Decimal
 
-_MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september",
+MONTHS = _MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september",
            "october", "november", "december"]
 _MONTH_RE = re.compile(r"^(?:(\d{4})[-/.](\d{1,2})(?:[-/.]\d{1,2})?|(\d{1,2})[-/.](\d{4}))$")
 CURRENCIES = {"us$": "USD", "$": "USD", "a$": "AUD", "c$": "CAD", "nz$": "NZD", "hk$": "HKD", "s$": "SGD",
@@ -53,6 +53,31 @@ SYNONYMS = {
     "revenue": {"revenue", "sales", "income", "rev"},
     "expenses": {"expenses", "expense", "costs", "cost", "spend", "opex"},
 }
+
+
+def parse_period(text) -> tuple[str, str, int | None] | None:
+    """A period as (year, kind, index): a year '2026', 'FY2026', 'FY26' -> ('2026', 'year', None); a quarter 'Q1 2026',
+    '2026-Q1', '2026Q1', 'Q1-26' -> ('2026', 'quarter', 1); a month 'Dec 2026', 'December 2026', 'Dec2026', 'Dec-26',
+    '2026-12', '12/2026' -> ('2026', 'month', 12). None if it is none of these."""
+    t = re.sub(r"\s+", " ", str(text or "").strip().lower())
+    yy = r"'?((?:19|20)?\d\d)"
+
+    def year(y):
+        return y if len(y) == 4 else "20" + y
+    if m := re.fullmatch(r"(?:(?:fy|cy) ?'?)?((?:19|20)\d\d)|(?:fy|cy) ?'?(\d\d)", t):
+        return year(m[1] or m[2]), "year", None
+    if m := re.fullmatch(rf"q([1-4])[ ./_-]?{yy}", t):
+        return year(m[2]), "quarter", int(m[1])
+    if m := re.fullmatch(r"((?:19|20)\d\d)[ ./_-]?q([1-4])", t):
+        return m[1], "quarter", int(m[2])
+    if (m := re.fullmatch(rf"([a-z]+)\.?[ ./_-]?{yy}", t)) and len(m[1]) >= 3 and (
+            i := next((k + 1 for k, n in enumerate(_MONTHS) if n.startswith(m[1]) and (len(m[1]) == 3 or n == m[1]
+                                                                                    or m[1] == "sept")), None)):
+        return year(m[2]), "month", i
+    if (m := re.fullmatch(r"((?:19|20)\d\d)[./_-](\d{1,2})|(\d{1,2})[./_-]((?:19|20)\d\d)", t)) and 1 <= int(
+            m[2] or m[3]) <= 12:
+        return m[1] or m[4], "month", int(m[2] or m[3])
+    return None
 
 
 def month_token(text) -> str | None:
@@ -265,21 +290,43 @@ def eu_column(values) -> bool:
 
 
 def column_rules(region_cur: str | None, values, semicolon: bool = False, percent: bool = False,
-                 points: bool = False, headed: bool = False) -> tuple:
+                 points: bool = False, headed: bool = False, by_value: bool = False) -> tuple:
     """(currency, mark) to read one source column's values with: currency the region's, else the one marked on
-    the values (None if unmarked); False (no value is readable) if they mix currencies, mix '12%' with bare
-    numbers, give a ``percent`` field bare numbers above 1 (or, from a column ``headed`` '%', any bare number of 1
-    or less: 0.8 under 'Margin (%)' is 0.8% or 80%?), or a field of percentage ``points`` only bare fractions (is
-    0.075 7.5 points?). Mark: 'eu' for a column of decimal commas (``eu_column``), else ``decimal_mark``."""
+    the values (None if unmarked); False (no value is readable) for the reason ``unclear`` gives, or when it mixes
+    '12%' with bare numbers, unless read ``by_value`` (``mixed_percent``). Mark: 'eu' for a column of decimal
+    commas (``eu_column``), else ``decimal_mark``."""
+    vals = [v for v in values if v not in (None, "")]
+    marked = {c for v in vals if isinstance(v, str) for c in currencies(v)}
+    bad = unclear(values, percent, points, headed) or not by_value and mixed_percent(values)
+    return (False if bad else region_cur or next(iter(marked), None)), (
+        "eu" if eu_column(vals) else decimal_mark(vals, semicolon))
+
+
+def unclear(values, percent: bool = False, points: bool = False, headed: bool = False) -> str | None:
+    """Why no value of a source column can be read, or None: it mixes currencies; gives a ``percent`` field bare
+    numbers above 1 (or, from a column ``headed`` '%', any bare number of 1 or less: 0.8 under 'Margin (%)' is 0.8%
+    or 80%?); or gives a field of percentage ``points`` only bare fractions (is 0.075 7.5 points?)."""
     vals = [v for v in values if v not in (None, "")]
     marked = {c for v in vals if isinstance(v, str) for c in currencies(v)}
     pct = [isinstance(v, str) and "%" in v for v in vals]
     big = [abs(parse_number(v)[0] or 0) > 1 for v in vals]
-    unclear = len(marked) > 1 or (any(pct) and not all(pct)) or (
-        percent and not any(pct) and not all(big) if headed else percent and not any(pct) and any(big)) or (
-        points and vals and not any(pct) and not any(big))
-    return (False if unclear else region_cur or next(iter(marked), None)), (
-        "eu" if eu_column(vals) else decimal_mark(vals, semicolon))
+    if len(marked) > 1:
+        return f"its values mix currencies ({'/'.join(sorted(marked))})"
+    if percent and not any(pct) and headed and not all(big):
+        return "it is headed '%' but holds numbers of 1 or less: is 0.8 0.8% or 80%?"
+    if percent and not any(pct) and not headed and any(big):
+        return "it gives a percent field bare numbers above 1: is 12 12% or 1200%?"
+    if points and vals and not any(pct) and not any(big):
+        return "it gives a field of percentage points only fractions: is 0.075 7.5 points?"
+    return None
+
+
+def mixed_percent(values) -> bool:
+    """Values written with '%' beside bare numbers ('20%', '0.4', '0'): each '%' value reads as usual, a bare 0 is
+    0, and any other bare value is unreadable on its own record (is 0.4 40% or 0.4%?)."""
+    vals = [v for v in values if v not in (None, "")]
+    pct = [isinstance(v, str) and "%" in v for v in vals]
+    return any(pct) and not all(pct)
 
 
 def is_numeric_column(values: list) -> bool:

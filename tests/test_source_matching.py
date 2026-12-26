@@ -193,7 +193,7 @@ def test_a_new_category_is_appended_once_approved_unless_read_by_name(tmp_path):
                                                        ["Birch", "=SUMIFS(AR!C4:C7,AR!B4:B7,A3)"]]}, name="w2")
     ironxl.amend(ixl, {"region_policies": {rid: {"expansion": "authorized"}}})
     e = next(e for e in ironxl.plan(ixl, [tmp_path / "a.csv"], period="2026").exceptions if e.kind == "new_unmapped")
-    assert e.proposal is None and "ByCustomer!B2" in e.message
+    assert e.proposal is None and "ByCustomer!A2:B3 lists every category of AR by name" in e.message
 
 
 # --- 4/7. table evidence ------------------------------------------------------------------------------------------
@@ -482,7 +482,7 @@ def test_a_table_with_headers_and_no_records_is_a_source_of_zero_records(tmp_pat
     src = _csv(tmp_path / "deposits.csv", "Deposit ref,Description,Amount\n")
     for absence in ("remove", "zero"):
         ironxl.amend(ixl, {"region_policies": {rid: {"absence": absence, "empty": "allowed"}}})
-        p = ironxl.plan(ixl, [src], period="2026")
+        p = ironxl.plan(ixl, [src], period="Dec 2026")
         assert [(b.table, b.field_map) for b in p.bindings] == [("deposits", {"amount": "Amount"})], p.bindings
         assert not any(e.kind in ("missing_field", "unbound_region", "unbound_table", "empty_source")
                        for e in p.exceptions), [e.message for e in p.exceptions]
@@ -492,7 +492,7 @@ def test_a_table_with_headers_and_no_records_is_a_source_of_zero_records(tmp_pat
             assert p.status != "ready"
     # one empty column among filled ones is still no evidence for a field
     src = _csv(tmp_path / "deposits.csv", "Deposit ref,Description,Amount\nDEP-1230,Cash,\nDEP-1231,Card,\n")
-    e = next(e for e in ironxl.plan(ixl, [src], period="2026").exceptions if e.kind == "missing_field")
+    e = next(e for e in ironxl.plan(ixl, [src], period="Dec 2026").exceptions if e.kind == "missing_field")
     assert e.proposal["rejected"]["Amount"] == "column is empty"
 
 
@@ -620,3 +620,267 @@ def test_a_field_showing_a_literal_percent_sign_holds_percentage_points(tmp_path
         p = ironxl.plan(ixl, [src], period="2026")
         assert p.status == "ready" and _values(p, "Loans")["C4"] == want, (fmt, _values(p, "Loans"))
         assert ironxl.verify(ironxl.recreate(p, tmp_path / f"o{len(fmt)}.xlsx")).status == "verified", fmt
+
+
+def _pack(tmp_path, sheets, title):
+    accts = ["Revenue", "Salaries", "Rent"]
+    return _learn(tmp_path, {s: [[title.format(s)], ["Account", "Amount"]] + [[a, 100 * (i + 1)] for i, a in
+                                                                              enumerate(accts)]
+                             + [["Net", "=SUM(B3:B5)"]] for s in sheets})
+
+
+def test_tokens_of_file_names_pin_tied_tables_and_reviews_rank_candidates_by_them(tmp_path):
+    body = "Account,Amount\nRevenue,7\nSalaries,8\nRent,9\n"
+    ixl = _pack(tmp_path, ["Jan", "Feb", "Mar"], "Management accounts {} 2025")
+    files = [_csv(tmp_path / f"tb_{m}2026.csv", body) for m in ("mar", "jan", "feb")]     # fused years, out of order
+    p = ironxl.plan(ixl, files, period="2026")
+    assert {b.region_id: b.table for b in p.bindings} == {_rid(ixl, m): f"tb_{m.lower()}2026" for m in
+                                                          ("Jan", "Feb", "Mar")}
+    assert not any(e.kind == "ambiguous_binding" for e in p.exceptions), [e.message for e in p.exceptions]
+    ixl = _pack(tmp_path, ["UK Ltd", "US Inc"], "{} intercompany balances Dec 2025")    # 'uk' counts as it matches
+    files = [_csv(tmp_path / f"ic_{e}_dec2026.csv", body) for e in ("us_inc", "uk_ltd")]
+    p = ironxl.plan(ixl, files, period="2026")
+    assert {b.region_id: b.table for b in p.bindings} == {_rid(ixl, "UK Ltd"): "ic_uk_ltd_dec2026",
+                                                          _rid(ixl, "US Inc"): "ic_us_inc_dec2026"}
+    # names that pin one region only: the rest is review, candidates by evidence, then name, never by position
+    ixl = _pack(tmp_path, ["Jan", "Feb", "Mar"], "Management accounts {} 2025")
+    files = [_csv(tmp_path / f"{n}.csv", body) for n in ("zz_2026", "tb_jan_2026", "aa_2026")]
+    p = ironxl.plan(ixl, files, period="2026")
+    assert {b.region_id: b.table for b in p.bindings} == {_rid(ixl, "Jan"): "tb_jan_2026"}
+    amb = [e for e in p.exceptions if e.kind == "ambiguous_binding"]
+    assert sorted(e.region_id for e in amb) == sorted([_rid(ixl, "Feb"), _rid(ixl, "Mar")])
+    assert all(e.proposal["candidates"] == ["aa_2026", "zz_2026"] and "nothing in the names tells them apart"
+               in e.message for e in amb), [(e.proposal, e.message) for e in amb]
+
+
+def test_a_quarter_or_month_period_compares_table_names_at_its_own_grain(tmp_path):
+    from ironxl.mapping.normalize import parse_period
+    for text, want in (("2026", ("2026", "year", None)), ("FY2026", ("2026", "year", None)),
+                       ("Q1 2026", ("2026", "quarter", 1)), ("2026-Q1", ("2026", "quarter", 1)),
+                       ("2026Q1", ("2026", "quarter", 1)), ("Q1-26", ("2026", "quarter", 1)),
+                       ("Dec 2026", ("2026", "month", 12)), ("December 2026", ("2026", "month", 12)),
+                       ("Dec2026", ("2026", "month", 12)), ("Dec-26", ("2026", "month", 12)),
+                       ("2026-12", ("2026", "month", 12)), ("12/2026", ("2026", "month", 12)), ("Rent", None)):
+        assert parse_period(text) == want, text
+    ixl = _entities(tmp_path)
+    tables = load_tables([_csv(tmp_path / f"{n}.csv", "Account,Balance\nRevenue,8\nCosts,-4\n")
+                          for n in ("sales_q1_2026", "sales_q2_2026", "tb_jan_2026", "tb_apr_2026", "tb_2025")])
+    _b, excs = bind(load_bundle(ixl).blueprint, tables, "Q1 2026")
+    stale = {e.refs[0]: e.message for e in excs if e.id.startswith("period-table-")}
+    assert sorted(stale) == ["sales_q2_2026", "tb_2025", "tb_apr_2026"], stale
+    assert "named for Q2 2026, not the target period Q1 2026" in stale["sales_q2_2026"]
+    _b, excs = bind(load_bundle(ixl).blueprint, tables, "Dec 2026")
+    assert sorted(e.refs[0] for e in excs if e.id.startswith("period-table-")) == [
+        "sales_q1_2026", "sales_q2_2026", "tb_2025", "tb_apr_2026", "tb_jan_2026"]
+
+
+def test_a_field_headed_by_a_date_is_never_proposed_another_dates_column(tmp_path):
+    import datetime as dt
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "CF"
+    ws["A1"] = "Cash flow forecast Q1 2026"
+    ws.cell(3, 1, "Week commencing")
+    for k in range(3):
+        ws.cell(3, 2 + k, dt.date(2026, 1, 5) + dt.timedelta(weeks=k)).number_format = "dd-mmm"
+    for i, (line, v) in enumerate((("Receipts", 4000), ("Payroll", -1800), ("Rent", -750))):
+        ws.append([line, v, v + 10, v + 20])
+    ws.append(["Net", "=SUM(B4:B6)", "=SUM(C4:C6)", "=SUM(D4:D6)"])
+    wb.save(tmp_path / "cf.xlsx")
+    ixl = ironxl.learn(tmp_path / "cf.xlsx", out=tmp_path / "cf.ixl") and tmp_path / "cf.ixl"
+    src = _csv(tmp_path / "cf_q2.csv", "Line,2026-04-06,2026-04-13,2026-04-20\nReceipts,1,2,3\nPayroll,4,5,6\n"
+                                       "Rent,7,8,9\n")
+    p = ironxl.plan(ixl, [src], period="2026")
+    props = [e.proposal for e in p.exceptions if e.proposal and e.proposal.get("rule") == "field_bindings"]
+    assert props and not any(pr.get("candidates") for pr in props), props
+
+
+def test_a_rate_column_mixing_percent_signs_and_bare_numbers_is_read_value_by_value(tmp_path):
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Rates"
+    for r in (["Income tax bands 2025"], ["Band", "Threshold", "Rate", "Code"], ["Nil", 0, 0.0, "N"],
+              ["Basic", 12570, 0.2, "B"], ["Higher", 50270, 0.4, "H"], ["Additional", 125140, 0.45, "A"]):
+        ws.append(r)
+    for row in range(3, 7):
+        ws.cell(row, 3).number_format = "0%"
+    ws["F2"], ws["F3"] = "Top", "=MAX(C3:C6)"
+    wb.save(tmp_path / "r.xlsx")
+    ixl = ironxl.learn(tmp_path / "r.xlsx", out=tmp_path / "r.ixl") and tmp_path / "r.ixl"
+    src = _csv(tmp_path / "rates.csv", "Band,Threshold,Rate,Code\nNil,0,0,N\nBasic,13000,20%,B\nHigher,50270,0.4,H\n"
+                                        "Additional,125140,45%,A\n")
+    p = ironxl.plan(ixl, [src], period="2026")
+    got = _values(p, "Rates")
+    assert [Decimal(got[c]) for c in ("C3", "C4", "C6")] == [0, Decimal("0.2"), Decimal("0.45")], got
+    assert got.get("C5") is None
+    assert [e.refs for e in p.exceptions if e.kind == "invalid_value"] == [["Rates!C5"]], \
+        [e.message for e in p.exceptions]
+    # bare numbers both sides of 1 in a percent column: one review says why the whole column cannot be read
+    src = _csv(tmp_path / "rates.csv", "Band,Threshold,Rate,Code\nNil,0,0,N\nBasic,13000,20,B\nHigher,50270,0.4,H\n"
+                                        "Additional,125140,45,A\n")
+    p = ironxl.plan(ixl, [src], period="2026")
+    col = [e for e in p.exceptions if e.id.startswith("unclear-")]
+    assert len(col) == 1 and "'Rate'" in col[0].message and "1200%" in col[0].message, [e.message for e in col]
+
+
+def test_an_abbreviated_key_is_proposed_as_an_alias_of_the_absent_key_it_abbreviates(tmp_path):
+    ixl = _learn(tmp_path, {"IC": [["Intercompany balances Dec 2025"], [], ["Account", "Balance"],
+                                   ["Loan", 5000], ["Mgmt Fee", 300], ["Interest", 40], ["Total", "=SUM(B4:B6)"]]})
+    src = _csv(tmp_path / "ic.csv", "Account,Balance\nLoan,5100\nManagement Fee,310\nInterest,45\n")
+    p = ironxl.plan(ixl, [src], period="2026")
+    e = next(e for e in p.exceptions if e.kind == "ambiguous")
+    assert e.proposal == {"rule": "aliases", "scope": _rid(ixl, "IC"), "alias": {"Management Fee": "Mgmt Fee"}}
+    assert not any(e.kind == "missing_input" for e in p.exceptions), [e.message for e in p.exceptions]
+
+
+def test_a_csv_that_is_not_utf8_is_read_as_windows_1252_and_said_so(tmp_path):
+    ixl = _entities(tmp_path)
+    (tmp_path / "north_ltd.csv").write_bytes("Account,Balance\nRevenue,8\nCosts,-4\nCafé,0\n".encode("cp1252"))
+    t = load_tables([tmp_path / "north_ltd.csv"])[0]
+    assert t.encoding == "cp1252" and t.rows[-1]["Account"] == "Café"
+    p = ironxl.plan(ixl, [tmp_path / "north_ltd.csv"], period="2026")
+    assert any(e.severity == "info" and "read as Windows-1252" in e.message for e in p.exceptions)
+
+
+def test_a_region_no_data_table_could_feed_is_proposed_no_source_and_a_spare_table_is_not(tmp_path):
+    ixl = _learn(tmp_path, {"Assumptions": [["Assumptions"], ["Corporation tax rate", 0.25], ["FX GBP/USD", 1.27]],
+                            "Data": [["Branch results 2025"], ["Branch", "Revenue"], ["Boston", 820], ["Austin", 290]],
+                            "Report": [["Summary 2025"], ["Revenue", "=SUM(Data!B3:B4)/Assumptions!B3"],
+                                       ["Tax", "=B2*Assumptions!B2"]]})
+    rid = _rid(ixl, "Assumptions")
+    src = _csv(tmp_path / "branches_2026.csv", "Branch,Revenue\nBoston,905\nAustin,330\n")
+    e = next(e for e in ironxl.plan(ixl, [src], period="2026").exceptions if e.kind == "unbound_region")
+    assert e.region_id == rid and e.proposal == {"rule": "region_policies.source", "region": rid, "source": "none"}
+    other = _csv(tmp_path / "rates.csv", "Name,Rate\nVAT,0.2\n")             # a table left over may be its source
+    e = next(e for e in ironxl.plan(ixl, [src, other], period="2026").exceptions if e.kind == "unbound_region")
+    assert e.proposal is None
+    ironxl.amend(ixl, {"region_policies": {rid: {"source": "none"}}})
+    p = ironxl.plan(ixl, [src], period="2026")
+    assert p.status == "ready", [e.message for e in p.exceptions]
+
+
+def _orders(tmp_path, by_name: bool):
+    from openpyxl.worksheet.table import Table as XLTable
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Orders"
+    ws.append(["Open orders December 2025"])
+    ws.append(["Order", "Customer", "Qty", "Unit Price", "Line Total"])
+    for o in (("SO-1001", "Harbor Co", 10, 25.0), ("SO-1002", "Pine & Co", 4, 120.0), ("SO-1003", "Quill Ltd", 25, 8.5),
+              ("SO-1004", "Harbor Co", 2, 499.0)):
+        ws.append(list(o) + ["=Orders[[#This Row],[Qty]]*Orders[[#This Row],[Unit Price]]"])
+    ws.add_table(XLTable(displayName="Orders", ref="A2:E6"))
+    s = wb.create_sheet("Summary")
+    s["A1"], s["A3"], s["B3"] = "Order book summary", "Total", "=SUM(Orders[Line Total])"
+    s["A4"], s["B4"] = "Harbor Co value", ('=SUMIFS(Orders[Line Total],Orders[Customer],"Harbor Co")' if by_name else
+                                          "=B3/2")
+    wb.save(tmp_path / f"o{by_name}.xlsx")
+    ixl = tmp_path / f"o{by_name}.ixl"
+    ironxl.learn(tmp_path / f"o{by_name}.xlsx", out=ixl)
+    rid = _rid(ixl, "Orders")
+    ironxl.amend(ixl, {"region_policies": {rid: {"absence": "remove", "expansion": "authorized"}},
+                       "table_bindings": {rid: "orders"}})
+    src = _csv(tmp_path / "orders.csv", "Order,Customer,Qty,Unit Price\nSO-1003,Quill Ltd,25,8.50\n"
+                                        "SO-1101,Harbor Co,12,26.00\nSO-1103,Harbor Co.,3,499\nSO-1104,Pine & Co,6,118\n")
+    return ixl, rid, src
+
+
+def test_a_category_written_in_the_workbooks_spelling_is_said_and_reviewed_where_read_by_name(tmp_path):
+    ixl, rid, src = _orders(tmp_path, by_name=True)
+    p = ironxl.plan(ixl, [src], period="Dec 2026")
+    e = next(e for e in p.exceptions if e.id.startswith("respelt-"))
+    assert p.status != "ready" and e.severity == "review", [x.message for x in p.exceptions]
+    assert "'Harbor Co.' (SO-1103) is written as 'Harbor Co', which Summary!B4 looks up by name" in e.message
+    assert e.proposal == {"rule": "region_policies.reclassify", "region": rid, "reclassify": {"SO-1103": "Harbor Co"}}
+    ironxl.amend(ixl, {"region_policies": {rid: {"reclassify": e.proposal["reclassify"]}}})
+    p = ironxl.plan(ixl, [src], period="Dec 2026")
+    assert p.status == "ready" and any(x.severity == "info" and x.id.startswith("respelt-") for x in p.exceptions)
+    # the same respelling with nothing reading the column by name: said, and still ready
+    ixl, rid, src = _orders(tmp_path, by_name=False)
+    p = ironxl.plan(ixl, [src], period="Dec 2026")
+    e = next(e for e in p.exceptions if e.id.startswith("respelt-"))
+    assert p.status == "ready" and e.severity == "info", [x.message for x in p.exceptions]
+    assert e.message == "'Harbor Co.' written as 'Harbor Co', the workbook's spelling"
+
+
+def test_a_matched_key_respelt_is_flagged_only_where_read_by_name_and_settled_by_an_alias(tmp_path):
+    for by_name in (True, False):
+        ixl = _learn(tmp_path, {"TB": [["Trial balance FY2025"], [], ["Account", "Balance"], ["Cash", 5], ["Rent", 7],
+                                       ["Wages", 9], ["Total", "=SUM(B4:B6)"]],
+                                "Summary": [["Summary FY2025"], ["Rent", '=SUMIFS(TB!B4:B6,TB!A4:A6,"Rent")'
+                                                                 if by_name else "=TB!B5*2"]]}, name=f"k{by_name}")
+        rid = _rid(ixl, "TB")
+        src = _csv(tmp_path / "tb.csv", "Account,Balance\nCash,6\nRENT,8\nWages,10\n")
+        p = ironxl.plan(ixl, [src], period="2026")
+        es = [e for e in p.exceptions if e.id.startswith("respelt-")]
+        if not by_name:             # the workbook's spelling stays, as ever, and nothing reads it by name
+            assert not es and p.status == "ready", [e.message for e in p.exceptions]
+            continue
+        assert [e.severity for e in es] == ["review"] and p.status != "ready", [e.message for e in p.exceptions]
+        assert "'RENT' is written as 'Rent', which Summary!B2 looks up by name" in es[0].message
+        assert es[0].proposal == {"rule": "aliases", "scope": rid, "alias": {"RENT": "Rent"}}
+        ironxl.amend(ixl, {"aliases": {rid: es[0].proposal["alias"]}})
+        p = ironxl.plan(ixl, [src], period="2026")
+        assert p.status == "ready" and [e.severity for e in p.exceptions if e.id.startswith("respelt-")] == ["info"]
+
+
+def test_formulas_reading_a_label_through_an_excel_table_reference_read_it_by_name(tmp_path):
+    from openpyxl.worksheet.table import Table as XLTable
+    for structured in (True, False):
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "TB"
+        for r in (["Trial balance FY2025"], ["Code", "Account", "Balance"], ["4000", "Sales", 900],
+                  ["4100", "Services", 210], ["6000", "Salaries", 150], ["6100", "Rent", 40]):
+            ws.append(r)
+        ws.add_table(XLTable(displayName="Accounts", ref="A2:C6"))
+        s = wb.create_sheet("Summary")
+        s["A1"], s["A3"] = "Summary FY2025", "Sales"
+        s["B3"] = ('=SUMIFS(Accounts[Balance],Accounts[Account],"Sales")' if structured else
+                   '=SUMIFS(TB!$C$3:$C$6,TB!$B$3:$B$6,"Sales")')
+        s["A4"], s["B4"] = "Total", "=SUM(TB!C3:C6)"
+        wb.save(tmp_path / f"t{structured}.xlsx")
+        ixl = tmp_path / f"t{structured}.ixl"
+        ironxl.learn(tmp_path / f"t{structured}.xlsx", out=ixl)
+        src = _csv(tmp_path / "tb.csv", "Code,Account,Balance\n4000,Product sales,905\n4100,Services,230\n"
+                                        "6000,Salaries,160\n6100,Rent,41\n")
+        p = ironxl.plan(ixl, [src], period="2026")
+        assert [e.kind for e in p.exceptions if "Account is" in e.message] == ["renamed"], (
+            structured, [e.message for e in p.exceptions])
+
+
+def test_a_new_category_needs_a_line_only_where_readers_list_every_category_by_name(tmp_path):
+    for listing in (False, True):
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Orders"
+        ws.append(["Open orders December 2025"])
+        ws.append(["Order", "Customer", "Qty", "Unit Price", "Line Total"])
+        for i, o in enumerate((("SO-1001", "Harbor Co", 10, 25.0), ("SO-1002", "Pine & Co", 4, 120.0),
+                               ("SO-1003", "Quill Ltd", 25, 8.5), ("SO-1004", "Harbor Co", 2, 499.0))):
+            ws.append(list(o) + [f"=C{3 + i}*D{3 + i}"])
+        s = wb.create_sheet("Summary")
+        s["A1"], s["A3"], s["B3"] = "Order book summary", "Total", "=SUM(Orders!E3:E6)"
+        if listing:         # a complete breakdown: every customer has a line
+            for r, c in enumerate(("Harbor Co", "Pine & Co", "Quill Ltd"), 5):
+                s.cell(r, 1, c)
+                s.cell(r, 2, f"=SUMIFS(Orders!$E$3:$E$6,Orders!$B$3:$B$6,A{r})")
+        else:               # one customer read by name; the others have no line
+            s["A5"], s["B5"] = "Harbor Co value", '=SUMIFS(Orders!$E$3:$E$6,Orders!$B$3:$B$6,"Harbor Co")'
+        wb.save(tmp_path / f"c{listing}.xlsx")
+        ixl = tmp_path / f"c{listing}.ixl"
+        ironxl.learn(tmp_path / f"c{listing}.xlsx", out=ixl)
+        rid = _rid(ixl, "Orders")
+        ironxl.amend(ixl, {"region_policies": {rid: {"absence": "remove", "expansion": "authorized"}},
+                           "table_bindings": {rid: "o"}})
+        src = _csv(tmp_path / "o.csv", "Order,Customer,Qty,Unit Price\nSO-1003,Quill Ltd,25,8.50\n"
+                                       "SO-1101,Harbor Co,12,26.00\nSO-1102,Northwind,1,1250\n")
+        p = ironxl.plan(ixl, [src], period="Dec 2026")
+        es = [e for e in p.exceptions if "Northwind" in e.message]
+        if listing:
+            assert p.status != "ready" and [e.proposal for e in es] == [None], [e.message for e in p.exceptions]
+            assert es[0].message.endswith("Summary!A5:B7 lists every category of Orders by name; add a line for "
+                                          "'Northwind' in the workbook, or reclassify the record"), es[0].message
+        else:
+            assert p.status == "ready", [e.message for e in p.exceptions]
+            assert ironxl.verify(ironxl.recreate(p, tmp_path / "c.xlsx")).status == "verified"

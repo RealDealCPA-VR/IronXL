@@ -347,7 +347,8 @@ def run_formulas(path: str | Path, sheet_names: list[str], model=None) -> Backen
     import formulas
     with _FORMULAS_LOCK, tempfile.TemporaryDirectory(prefix="ironxl-fx-") as tmp:
         try:
-            engine = formulas.ExcelModel().loads(str(_unhide_names(path, Path(tmp)))).finish()
+            book = _engine_copy(_unhide_names(path, Path(tmp)), Path(tmp))
+            engine = formulas.ExcelModel().loads(str(book)).finish()
             sol = engine.calculate()
         except Exception as exc:     # the engine refused the workbook: nothing is verified by it
             res.failed = f"{type(exc).__name__}: {exc}"
@@ -441,6 +442,44 @@ def _unhide_names(path: str | Path, tmp: Path) -> Path:
             for info in z.infolist():
                 out.writestr(info, etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
                              if info.filename == part else z.read(info.filename))
+    return copy
+
+
+def _engine_copy(path: Path, tmp: Path) -> Path:
+    """The workbook with each cell formula as the engine must read it (``engine_form``: structured references as
+    the A1 ranges of the workbook's own tables, double negations nested), in a private copy. A structured
+    reference that cannot be placed stays, and the engine refuses it; a double negation that cannot be nested
+    fails the run (the engine would compute it wrongly)."""
+    import zipfile
+    from ..adapters.package import SafePackage, serialize_xml
+    from ..formulas.engine_form import double_negation, engine_formula, table_from_xml
+    from ..formulas.references import split_cell
+    pkg = SafePackage(Path(path).read_bytes(), name=Path(path).name)
+    sheets = [(sh["name"], sh["part"]) for sh in pkg.sheet_parts() if sh["part"] and pkg.has(sh["part"])]
+    tables = {t.name.upper(): t for t in (table_from_xml(name, pkg.xml(rel["part"])) for name, part in sheets
+                                          for rel in pkg.rels(part) if rel["type"].endswith("/table")
+                                          and rel["part"] and pkg.has(rel["part"]))}
+    changed = {}
+    for name, part in sheets:
+        root, touched = pkg.xml(part), False
+        for f in root.iter("{*}f"):
+            if not f.text:
+                continue
+            at = f.getparent().get("r")
+            row = split_cell(at)[0] if at and f.get("t") != "shared" else None    # a shared formula has no one row
+            new = engine_formula(f.text, name, row, tables)
+            if new is None and double_negation(f.text):
+                raise ValueError(f"{name}!{at}: a double negation the engine would read wrongly")
+            if new is not None and new != f.text:
+                f.text, touched = new, True
+        if touched:
+            changed[part] = serialize_xml(root)
+    if not changed:
+        return Path(path)
+    copy = tmp / ("e" + Path(path).suffix.lower())
+    with zipfile.ZipFile(path) as z, zipfile.ZipFile(copy, "w", zipfile.ZIP_DEFLATED) as out:
+        for info in z.infolist():
+            out.writestr(info, changed.get(info.filename) or z.read(info.filename))
     return copy
 
 

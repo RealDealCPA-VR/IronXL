@@ -15,6 +15,7 @@ from decimal import ROUND_DOWN, ROUND_HALF_UP, ROUND_UP, Decimal, localcontext
 from typing import Callable, Protocol
 
 from . import parser as P
+from .engine_form import engine_formula
 from . import tokenizer as T
 from .graph import VOLATILE_FUNCS, relative_refs
 from .references import Ref, ambiguous_sheet_names, parse_ref, sheet_key
@@ -178,6 +179,34 @@ def _cmp(a, b, op: str) -> bool:
     return _OPS[op](ka, kb)
 
 
+def _neg(v):
+    v = _num(v)
+    return v if isinstance(v, ExcelError) else -v
+
+
+def _binop(op: str, a, b):
+    """``a op b`` for two scalars, as Excel computes it."""
+    if isinstance(a, ExcelError):
+        return a
+    if isinstance(b, ExcelError):
+        return b
+    if op == "&":
+        return _long(_text(a) + _text(b))
+    if op in _OPS:
+        return _cmp(a, b, op)
+    x, y = _num(a), _num(b)
+    if isinstance(x, ExcelError):
+        return x
+    if isinstance(y, ExcelError):
+        return y
+    if op == "^":
+        return _power(x, y)
+    if op == "/" and y == 0:
+        return DIV0
+    r = _sum((x, y if op == "+" else -y)) if op in "+-" else x * y if op == "*" else x / y
+    return r if math.isfinite(r) else NUM
+
+
 def _power(x: float, y: float):
     if x == 0:
         return NUM if y == 0 else DIV0 if y < 0 else 0.0
@@ -233,8 +262,11 @@ class Evaluator:
         if key in self._stack:
             raise CircularReference(f"{sheet}!R{row}C{col}")
         self._stack.add(key)
+        f, tables = c.formula, getattr(self.src, "table_defs", None)
+        if tables and "[" in f:         # structured references, as the workbook's own tables define them
+            f = engine_formula(f, sheet, row, tables()) or f
         try:
-            v = _scalar(self.evaluate(c.formula, sheet))    # a multi-cell result needs implicit intersection
+            v = _scalar(self.evaluate(f, sheet))    # a multi-cell result needs implicit intersection
         except RecursionError:
             raise Unverifiable("formula chain too deep for the built-in engine") from None
         finally:
@@ -295,13 +327,9 @@ class Evaluator:
             if ref is not None:
                 return self._ref_value(ref, sheet)
             return self.evaluate(target.lstrip("="), sheet)
-        if isinstance(n, P.Unary):
-            if n.op == "+":         # Excel returns the operand unchanged (+"x" is "x")
-                return _scalar(self._eval(n.operand, sheet))
-            v = _num(_scalar(self._eval(n.operand, sheet)))
-            if isinstance(v, ExcelError):
-                return v
-            return -v
+        if isinstance(n, P.Unary):  # Excel returns +x unchanged (+"x" is "x")
+            v = _scalar(self._eval(n.operand, sheet))
+            return v if n.op == "+" else _neg(v)
         if isinstance(n, P.Percent):
             v = _num(_scalar(self._eval(n.operand, sheet)))
             return v if isinstance(v, ExcelError) else v / 100.0
@@ -314,27 +342,29 @@ class Evaluator:
     def _binary(self, n: P.Binary, sheet: str):
         if n.op in (":", " "):
             raise Unverifiable("range operator on computed operands")
-        a = _scalar(self._eval(n.left, sheet))
-        b = _scalar(self._eval(n.right, sheet))
-        if isinstance(a, ExcelError):
-            return a
-        if isinstance(b, ExcelError):
-            return b
-        if n.op == "&":
-            return _long(_text(a) + _text(b))
-        if n.op in _OPS:
-            return _cmp(a, b, n.op)
-        x, y = _num(a), _num(b)
-        if isinstance(x, ExcelError):
-            return x
-        if isinstance(y, ExcelError):
-            return y
-        if n.op == "^":
-            return _power(x, y)
-        if n.op == "/" and y == 0:
-            return DIV0
-        r = _sum((x, y if n.op == "+" else -y)) if n.op in "+-" else x * y if n.op == "*" else x / y
-        return r if math.isfinite(r) else NUM
+        return _binop(n.op, _scalar(self._eval(n.left, sheet)), _scalar(self._eval(n.right, sheet)))
+
+    def _array(self, n: P.Node, sheet: str):
+        """A SUMPRODUCT argument in Excel's array context: the sign, arithmetic, comparison and ``&`` operators
+        apply cell by cell over same-shape ranges (a single cell or value applies to every cell); everything else
+        evaluates as usual."""
+        if isinstance(n, P.Unary) and n.op == "+":
+            return self._array(n.operand, sheet)
+        if not (isinstance(n, P.Unary) or isinstance(n, P.Binary) and n.op not in (":", " ")):
+            return self._eval(n, sheet)
+        ops = [self._array(x, sheet) for x in ((n.operand,) if isinstance(n, P.Unary) else (n.left, n.right))]
+        fn = _neg if isinstance(n, P.Unary) else lambda a, b: _binop(n.op, a, b)
+        shapes = {(m.h, m.w) for m in ops if isinstance(m, Matrix)} - {(1, 1)}
+        if len(shapes) > 1:
+            raise Unverifiable("array operands of different shapes")
+        if not shapes:
+            return fn(*map(_scalar, ops))
+        (h, w), = shapes
+        if h * w > 1_000_000:
+            raise Unverifiable("array too large for oracle")
+        def el(v, i, j):
+            return v.at(i, j) if isinstance(v, Matrix) and (v.h, v.w) == (h, w) else _scalar(v)
+        return Matrix([[fn(*(el(v, i, j) for v in ops)) for j in range(w)] for i in range(h)], None, 0, 0, h, w)
 
     # functions -----------------------------------------------------------------------------
     def _func(self, n: P.Func, sheet: str):
@@ -361,7 +391,7 @@ class Evaluator:
             if name.startswith("_BARE."):
                 raise Unverifiable(f"{name[6:]} without Excel's _xlfn. prefix (Excel shows #NAME?)")
             raise Unverifiable(f"function {name} is outside the certified subset")
-        args = [self._eval(a, sheet) for a in n.args]
+        args = [(self._array if name == "SUMPRODUCT" else self._eval)(a, sheet) for a in n.args]
         try:
             v = fn(self, args)
         except _Err as exc:

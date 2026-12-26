@@ -60,7 +60,12 @@ def read_source(path: str | Path) -> dict[str, list[tuple[int, dict]]]:
     raw = p.read_bytes()
     ext = p.suffix.lower()
     if ext in (".csv", ".tsv", ".txt"):
-        text = raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig")
+        try:        # a UTF-16 BOM: UTF-16; else UTF-8; else Windows-1252, whose undefined bytes are refused
+            text = raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig")
+        except UnicodeDecodeError:
+            if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+                raise
+            text = raw.decode("cp1252")
         try:
             delim = "\t" if ext == ".tsv" else csv.Sniffer().sniff(text[:4096], delimiters=",;\t|").delimiter
         except csv.Error:
@@ -147,8 +152,10 @@ def said_percent(header, values) -> bool:
 
 
 def column_rules(region_cur: str | None, values, semicolon: bool = False, percent: bool = False,
-                 pts: bool = False, header=None) -> tuple:
-    """(currency, mark, pts) for ``to_decimal`` over one source column. Currency: the region's, else the one marked
+                 pts: bool = False, header=None, by_value: bool = False) -> tuple:
+    """(currency, mark, pts, each) for ``to_decimal`` over one source column. ``each``: a column mixing '12%' with
+    bare numbers, read ``by_value``: '12%' as usual, a bare 0 as 0, any other bare value invalid on
+    its own record (0.4: 40% or 0.4%?). Currency: the region's, else the one marked
     on the column's values (None if unmarked); False (no value is readable) if the values mix currencies, mix '12%'
     with bare numbers, are dates as often as not (fewer: the dates alone are invalid), give a ``percent`` field
     bare numbers above 1 (unless the column ``header`` says '%': then all above 1 are percentage points, pts
@@ -165,7 +172,8 @@ def column_rules(region_cur: str | None, values, semicolon: bool = False, percen
     if said and vals and all(big):
         pts = "hundredths"
     dated = sum(map(is_date, vals))
-    unclear = len(marked) > 1 or (any(pct) and not all(pct)) or (dated and 2 * dated >= len(vals)) or \
+    each = any(pct) and not all(pct)
+    unclear = len(marked) > 1 or (each and not by_value) or (dated and 2 * dated >= len(vals)) or \
         (percent and not any(pct) and (not all(big) if said else any(big))) or \
         (pts is True and vals and not any(pct) and not any(big))
     bodies = [_body(v) for v in strs if v.lower() not in _BLANKS]
@@ -176,7 +184,7 @@ def column_rules(region_cur: str | None, values, semicolon: bool = False, percen
     else:
         mark = "." if any(to_decimal(v)[1] and (_COMMAS.search(v) or re.search(r"\d\.(\d{1,2}|\d{4,})(?!\d)", v))
                           for v in strs) else None
-    return (False if unclear else region_cur or next(iter(marked), None)), mark, pts
+    return (False if unclear else region_cur or next(iter(marked), None)), mark, pts, each
 
 
 _DATE = re.compile(r"\d{4}-\d{1,2}-\d{1,2}(?:[ t][\d:.]+)?|\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}|\d{1,2}[ -][a-z]{3,9}[ -]\d{2,4}",
@@ -195,12 +203,14 @@ def _body(s: str) -> str:
     return (s[:-1] if s.endswith("-") else s).strip().lstrip("+-").strip()
 
 
-def to_decimal(raw, currency=None, mark: str | None = ".", pts: bool | str = False) -> tuple[Decimal | None, bool]:
+def to_decimal(raw, currency=None, mark: str | None = ".", pts: bool | str = False,
+               each: bool = False) -> tuple[Decimal | None, bool]:
     """(value, ok). None/blank -> (None, True). Invalid -> (None, False): unparseable; ',' other than in
     thousands groups of three ('1,5', '1.234,56', '1 234'); '1.100' unless ``mark`` is '.'; '1,100' if it is ',';
     beyond Excel's range or (unless a float) its 15 significant digits; or marked with a currency other than
     ``currency`` (see ``column_rules``; False: no value of the column is valid). ``mark`` 'eu': a column of
-    decimal commas ('545.210,75'), where any other writing is invalid. ``pts`` 'hundredths': read 80 as 0.8."""
+    decimal commas ('545.210,75'), where any other writing is invalid. ``pts`` 'hundredths': read 80 as 0.8.
+    ``each``: a bare value other than 0 is invalid (its column mixes it with '12%')."""
     if raw is None or isinstance(raw, float) and raw != raw:
         return None, True
     if isinstance(raw, bool) or currency is False and str(raw).strip().lower() not in _BLANKS:
@@ -236,6 +246,8 @@ def to_decimal(raw, currency=None, mark: str | None = ".", pts: bool | str = Fal
         v = Decimal(s.replace(",", ""))
         v = (-v if neg else v) / (100 if pct and not pts else 1)      # '7.5%' is 7.5 percentage points
     v = v / 100 if pts == "hundredths" else v        # a column headed '%' holding 80 for 80%
+    if each and v and "%" not in str(raw):
+        return None, False
     if not v.is_finite() or abs(v) > EXCEL_MAX or not isinstance(raw, float) and len(v.normalize().as_tuple()
                                                                                     .digits) > 15:
         return None, False
@@ -277,6 +289,58 @@ def years_named(text, file: bool = False) -> list[str]:
         split = m[2] and int(m[2]) % 100 == (int(m[1]) + 1) % 100
         out |= {str(int(m[1]) + 1)} if split else {m[1]} | ({m[2]} if m[2] and len(m[2]) == 4 else set())
     return sorted(out | {"20" + m[1] for m in _SHORT.finditer(t)})
+
+
+_MON3 = "|".join(f"{m[:3]}(?:{m[3:]})?" for m in _MONTHS).replace("sep(?:tember)?", "sep(?:t(?:ember)?)?")
+# a quarter or a month with its year, read here and not with the planner's rules: 'Q1 2026', '2026-Q1', 'q1_26',
+# 'Dec 2026', 'December-26', 'dec2026', '2026-12', '12/2026'; not a month with a day ('31 Dec 2025', '2025-12-31')
+_SUB = re.compile(r"(?<![a-z0-9])(?:q([1-4])[\s_\-/]*((?:19|20)\d\d|\d\d)|((?:19|20)\d\d)[\s_\-/]*q([1-4])|"
+                  rf"(?<!\d[\s_\-/.])({_MON3})[\s_\-'/.,]*((?:19|20)\d\d|\d\d)(?![,\s]*\d)|"
+                  r"(?<!\d[\s_\-/.])((?:19|20)\d\d)[-_](0?[1-9]|1[0-2])(?![-/._]?\d)|"
+                  r"(?<!\d[\s_\-/.])(0?[1-9]|1[0-2])/((?:19|20)\d\d))(?![a-z0-9])", re.I)
+
+
+def sub_periods(text) -> set[tuple[int, str, int]]:
+    """The quarters and months a name or label names: {(year, 'quarter' | 'month', index)}."""
+    out = set()
+    for m in _SUB.finditer(str(text or "")):
+        y = lambda g: int(g) if len(g) == 4 else 2000 + int(g)       # noqa: E731
+        if m[1] or m[4]:
+            out.add((y(m[2] or m[3]), "quarter", int(m[1] or m[4])))
+        elif m[5]:
+            out.add((y(m[6]), "month", [x[:3] for x in _MONTHS].index(m[5][:3].lower()) + 1))
+        elif m[7] and int(m[8]) % 100 != (int(m[7]) + 1) % 100 or m[9]:      # '2025-26' is a split year
+            out.add((int(m[7] or m[10]), "month", int(m[8] or m[9])))
+    return out
+
+
+def as_period(text) -> tuple[int, str, int] | None:
+    """A whole period ('2026', 'FY2026', 'FY26', 'Q1 2026', 'Dec 2026', '2026-12'): (year, kind, index), else
+    None."""
+    t = str(text or "").strip()
+    if m := re.fullmatch(r"(?:fy\s?)?((?:19|20)\d\d)|fy\s?(\d\d)", t, re.I):
+        return int(m[1] or "20" + m[2]), "year", 0
+    found = [m for m in _SUB.finditer(t)]
+    return next(iter(sub_periods(t))) if len(found) == 1 and found[0].group(0) == t else None
+
+
+def other_period(given, subs) -> bool:
+    """Whether the quarters and months a name gives (``subs``) say another period than ``given``, at its
+    granularity: for a quarter, another quarter, or months none of which fall in it; for a month, another month,
+    or quarters none of which hold it."""
+    qs = {(y, i) for y, k, i in subs if k == "quarter"}
+    ms = {(y, i) for y, k, i in subs if k == "month"}
+    y, kind, i = given
+    if kind == "quarter":
+        return bool(qs and (y, i) not in qs or ms and not any(my == y and (mi - 1) // 3 + 1 == i for my, mi in ms))
+    if kind == "month":
+        return bool(ms and (y, i) not in ms or qs and (y, (i - 1) // 3 + 1) not in qs)
+    return False
+
+
+def period_text(p) -> str:
+    return str(p[0]) if p[1] == "year" else f"Q{p[2]} {p[0]}" if p[1] == "quarter" else \
+        f"{_MONTHS[p[2] - 1][:3].title()} {p[0]}"
 
 
 _KIN = ({"amount", "amt", "balance", "value", "total", "sum", "net"}, {"type", "category", "class", "group", "kind"},

@@ -21,8 +21,9 @@ from decimal import Decimal, InvalidOperation
 from ..formulas.references import cell_name
 from ..formulas.translate import references_in
 from ..ir.schema import Check
-from .sources import (column_rules, file_sha256, is_date, key_text, month_axis_start, period_columns, points,
-                      read_source, region_currency, said_percent, same_header, source_years, to_decimal, years_named)
+from .sources import (_MONTHS, as_period, column_rules, file_sha256, is_date, key_text, month_axis_start,
+                      other_period, period_columns, period_text, points, read_source, region_currency, said_percent, same_header, source_years,
+                      sub_periods, to_decimal, years_named)
 
 
 def _dec(v) -> Decimal | None:
@@ -88,7 +89,9 @@ def reconcile(plan, bundle, out_model, final_rows, inputs) -> tuple[Check, dict]
             if (name, line) not in ledger:
                 problems.append(f"{name}:{line} is not accounted for in the plan ledger")
     # the period each source is used for (a history role's own, else the target) against what the source says
-    target, current = str(plan.params.get("period") or bp.period.reference), {
+    # (a quarter or month too: a current source named for another one is not current)
+    given = as_period(plan.params.get("period"))
+    target, current = str(given[0]) if given else str(plan.params.get("period") or bp.period.reference), {
         i.get("sha256") for i in plan.inputs if i.get("role", "current") == "current"}
     period_of = {n: r.split(":", 1)[1] if r.startswith("history:") else target for n, r in roles.items()}
     stats["periods"] = {}
@@ -96,9 +99,15 @@ def reconcile(plan, bundle, out_model, final_rows, inputs) -> tuple[Check, dict]
         name = inp["name"]
         ev = stats["periods"][name] = source_years([name, re.split(r"[\\/]", str(inp.get("source")))[-1]],
                                                    tables[name])
-        if ev and period_of[name] not in ev:     # bound: in the output; else its records wait (unresolved)
+        files = [name, re.split(r"[\\/]", str(inp.get("source")))[-1]]
+        subs = {p for n in files for p in sub_periods(re.sub(r"@FY\d+$", "", n))}
+        said = (f"FY{'/'.join(ev)}" if ev and period_of[name] not in ev else
+                ", ".join(map(period_text, sorted(subs))) if roles[name] == "current" and given and
+                other_period(given, subs) else None)
+        if said:                                 # bound: in the output; else its records wait (unresolved)
             (problems if name in {b.table for b in plan.bindings} else unresolved).append(
-                f"{name}: the source is for FY{'/'.join(ev)} but is used as FY{period_of[name]}")
+                f"{name}: the source is for {said} but is used as " + (
+                    f"FY{period_of[name]}" if said.startswith("FY") else period_text(given)))
         if roles[name] != "current" and inp.get("sha256") in current:
             problems.append(f"{name}: a {roles[name]} input is the current period's own file")
     bound_regions, used = set(), defaultdict(set)
@@ -120,6 +129,16 @@ def reconcile(plan, bundle, out_model, final_rows, inputs) -> tuple[Check, dict]
                               "allowed")
         _reconcile_region(bp, reg, b, tables[b.table], ledger, out_model, final_rows(reg), problems,
                           unresolved, stats, used[b.table])
+    # a table named for one bound region's sheet ('tb_jan_2026' for 'Jan') feeds that one, not another
+    fed = {b.table: regs[b.region_id] for b in plan.bindings if b.region_id in regs and b.table in tables
+           and roles.get(b.table, "current") == "current"}
+    marks = {g.id: _name_tokens(f"{g.sheet} {g.title or ''}") for g in fed.values()}
+    own = {rid: t - set().union(*(o for r, o in marks.items() if r != rid)) for rid, t in marks.items()}
+    for table, reg in fed.items():
+        named = _name_tokens(table)
+        other = next((regs[r] for r, t in own.items() if r != reg.id and named & t), None)
+        if other and not named & own[reg.id]:
+            unresolved.append(f"table '{table}' is named for sheet '{other.sheet}' but feeds '{reg.sheet}'")
     # every input lands somewhere: a table bound to nothing (a current one to no region, a history one to no
     # comparative field) leaves its records out of the output
     for name, recs in tables.items():
@@ -189,7 +208,7 @@ def _vs_reference(bp, reg, b, recs, year, rules=None) -> list[tuple[Decimal, boo
     out = []
     for fid, col in b.field_map.items():
         rule = rules[fid] if rules else column_rules(region_currency(reg), [r.get(col) for _l, r in recs], getattr(
-            recs, "decimal_comma", False), fields[fid].unit == "percent", points(fields[fid]), col)
+            recs, "decimal_comma", False), fields[fid].unit == "percent", points(fields[fid]), col, True)
         for _l, rec in recs:
             at = (rowof.get(key_text(rec.get(b.key_column), year, start)), fields[fid].col)
             if (v := to_decimal(rec.get(col), *rule)[0]) is not None and at in cells:
@@ -323,7 +342,8 @@ def _reconcile_region(bp, reg, b, recs, ledger, out_model, rows, problems, unres
     if dated and str(year) != bp.period.reference:
         unresolved.append(f"{dated[0]}: a date, not rolled from {bp.period.reference} to {year}")
     rules = {fid: column_rules(cur, [r.get(col) for _l, r in recs], getattr(recs, "decimal_comma", False), fid in pct,
-                               any(points(f) for f in reg.fields if f.id == fid), col) for fid, col in b.field_map.items()}
+                               any(points(f) for f in reg.fields if f.id == fid), col, True)
+             for fid, col in b.field_map.items()}
     unresolved += [f"{b.table}: column '{col}' is headed in percent, but not every value is above 1: percentage "
                    "points or fractions?" for fid, col in b.field_map.items() if fid in pct and rules[fid][2] !=
                    "hundredths" and said_percent(col, vals := [r.get(col) for _l, r in recs]) and any(
@@ -353,6 +373,7 @@ def _reconcile_region(bp, reg, b, recs, ledger, out_model, rows, problems, unres
     moved = {key_text(k): key_text(g) for k, g in bp.rules.region_policies.get(reg.id, {}).get("reclassify",
                                                                                               {}).items()}
     approved = bp.rules.field_bindings.get(reg.id, {})
+    heads = {c.col: c.value for c in bp.cells if c.sheet == reg.sheet and c.row == hr and c.kind == "d"}
     problems += [f"{b.table}: column '{c}' feeds {n} fields of {reg.id}; a source column feeds one"
                  for c, n in Counter(b.field_map.values()).items() if n > 1]
     for fid, col in b.field_map.items():
@@ -368,6 +389,8 @@ def _reconcile_region(bp, reg, b, recs, ledger, out_model, rows, problems, unres
             (unresolved if approved.get(fid) == col else problems).append(
                 f"{b.table}: column '{col}' is bound to {f.header or fid!r}" + (
                     f" but is labelled like {other.header!r}" if other else ", whose header it does not match"))
+        if f and (hd := _iso_day(heads.get(f.col))) and (cd := _iso_day(col)) and hd != cd:      # week of 5 Jan
+            unresolved.append(f"{b.table}: column '{col}' is dated {cd}, the field it feeds {hd}")
         want = (_scale_of(f.header) if f and _scale_of(f.header) != 1 else _scale_of(reg.title))
         said = getattr(recs, "stated", "")    # the source's title lines, file name, metadata: for columns silent
         sc = _scale_of(col) if _scale_of(col) != 1 else _scale_of(said)
@@ -492,7 +515,7 @@ def _reconcile_region(bp, reg, b, recs, ledger, out_model, rows, problems, unres
                 parts[fmt[r0]].append((line, rec.get(col)))
         for c, part in parts.items():
             rule = column_rules(cur, [v for _l, v in part], getattr(recs, "decimal_comma", False), c,
-                                points(fields[fid]), col)
+                                points(fields[fid]), col, True)
             by_row.update({(fid, line): rule for line, _v in part})
     for row, items in consumed_rows.items():
         if len(items) > 1 and pol.get("duplicates") != "sum":
@@ -600,6 +623,25 @@ def _read_by_name(bp, reg, col) -> bool:
                     (ref.end or ref.start).row or 1 << 20) >= reg.first_row for ref in references_in(c.formula)):
             return True
     return False
+
+
+def _iso_day(v) -> str | None:
+    """A date as 'YYYY-MM-DD': a date value, or text written so ('2026-04-06', '2026-04-06T00:00:00'); else None."""
+    if hasattr(v, "year") and hasattr(v, "day"):
+        return f"{v.year:04d}-{v.month:02d}-{v.day:02d}"
+    m = re.fullmatch(r"(\d{4}-\d{2}-\d{2})(?:[ T]00:00(?::00)?)?", str(v or "").strip())
+    return m[1] if m else None
+
+
+def _name_tokens(text) -> set[str]:
+    """The words a name is made of, numbers set aside: months (as 'jan'), quarters ('q1') and words of 2+ letters."""
+    t = str(text or "").casefold()
+    out = {f"q{q}" for q in re.findall(r"(?<![a-z])q([1-4])(?!\d)", t)}
+    for w in re.findall(r"[a-z]+", t):
+        mon = next((m[:3] for m in _MONTHS if len(w) >= 3 and m.startswith(w)), None)
+        if mon or len(w) >= 2:
+            out.add(mon or w)
+    return out
 
 
 def _pct_format(fmt) -> bool:

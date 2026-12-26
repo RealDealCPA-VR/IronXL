@@ -21,7 +21,8 @@ from ..adapters.package import SafePackage, declares_dtd
 from ..runtime.resources import building
 from ..errors import InvalidInputError, UnsafeInputError
 from ..formulas.evaluator import Cell, ExcelError
-from ..formulas.references import parse_ref
+from ..formulas.engine_form import TableDef
+from ..formulas.references import parse_ref, split_cell
 
 
 STYLE_ATTRS = ("number_format", "style_key", "bold", "italic", "font_size", "indent", "fill", "border_top",
@@ -89,6 +90,10 @@ class WorkbookModel:
         self.by_name = {s.name: s for s in sheets}
         self.names = names           # (lower name, scope sheet or None) -> text
         self.date1904 = date1904
+        self.tables: dict[str, TableDef] = {}       # upper-case table name -> definition
+
+    def table_defs(self) -> dict[str, TableDef]:
+        return self.tables
 
     # CellSource -------------------------------------------------------------------------------
     def cell(self, sheet: str, row: int, col: int) -> Cell:
@@ -379,9 +384,18 @@ def _load_model(pkg: SafePackage) -> WorkbookModel:
         for n, dn in ws.defined_names.items():
             names[(n.lower(), ws.title)] = dn.attr_text
     model = WorkbookModel(sheets, names, date1904)
+    model.tables = {t.displayName.upper(): _table_def(ws.title, t) for ws in wb.worksheets for t in ws.tables.values()
+                    if t.displayName and t.ref}
     _dispose(wb)
     _add_referenced_blanks(model)
     return model
+
+
+def _table_def(sheet: str, t) -> TableDef:
+    a, _, b = t.ref.replace("$", "").partition(":")
+    (r1, c1), (r2, c2) = split_cell(a), split_cell(b or a)
+    return TableDef(t.displayName, sheet, r1, c1, r2, c2, 1 if t.headerRowCount is None else int(t.headerRowCount),
+                    int(t.totalsRowCount or 0), tuple(c.name for c in t.tableColumns))
 
 
 def _dispose(wb) -> None:

@@ -1,9 +1,60 @@
 # Changelog
 
-## Unreleased
+## 0.14.0 — 2026-12-26
 
-Round fourteen, forged plans and honest runs: nine more wrong outputs that verified are now caught, eight of them
-reachable without forging anything. Each fix has a test that fails without it.
+Round fourteen. One reviewer forged plans; another built 13 new month-end workbooks (fixed assets, payroll,
+commission, prepayments, intercompany, a 13-week cash flow, aged payables, fund accounts, a monthly pack, Excel
+Tables, named ranges, two-row headers, drafts). Every wrong output that verified is now caught, and several dead ends
+now offer a way on. Each fix has a test that fails without it.
+
+**Quarters and months.** `--period` takes a quarter or a month as well as a year: `2026`, `FY26`, `Q1 2026`,
+`2026-Q1`, `Q1-26`, `Dec 2026`, `December 2026`, `Dec2026`, `Dec-26`, `2026-12`, `12/2026`.
+
+- A label names the new period at its own grain: "Sales commission Q4 2025" becomes "Q1 2026" for `--period
+  "Q1 2026"`. Before, only years rolled, and it became "Q4 2026", which verified.
+- A label finer than the period given (a quarter label with `--period 2026`) is left as it was, for review: give the
+  period as a quarter.
+- Labels that form a series (Jan/Feb/Mar sheets, Q1–Q4 columns, "Jul 2024 - Jun 2025") move by the period's step in
+  their own unit: with `--period "Q1 2026"`, "Sales Q4 2025" / "Compared with Q3 2025" become "Q1 2026" / "Q4 2025".
+  Under a year period they keep their quarter or month. A series that cannot move exactly is review.
+- A roll within a year (Q1 to Q2) is a roll: typed values under the rolled label, dated headers and an opening
+  balance that nothing feeds are review.
+- A data file named for another quarter or month is not this period's.
+
+**Binding by name.** Sheets with the same layout (one per month, one per entity) bind by what the file names say
+("tb_jan_2026", "uk_ltd_dec2026"), never by order; the verifier flags a table named for one sheet that feeds
+another. A field headed by a date is never fed from a column headed by another date.
+
+**Errors in drafts and in data.** An error the new data itself produces (a negative attainment below a tier table's
+first bound gives #N/A, as in Excel) is review, naming the cells; it used to fail. Errors over inputs a draft
+declares missing are review too. Any error the second engine does not compute the same way still fails.
+
+**Excel Tables and double negation.** The second engine computes structured references (`Orders[Qty]`, `[@Qty]`,
+`[[#This Row],[Qty]]`, `#All`/`#Data`/`#Headers`/`#Totals`, column ranges) from the workbook's own table
+definitions, and the writer fills their cached values. `--(x)` is computed correctly: the engine used to cancel it, so
+`SUMPRODUCT(--(Revenue<Costs))` gave 0 and a wrong cached 0 could verify.
+
+**Dead ends with a way on.**
+- A rate column mixing "20%" and bare numbers: only the ambiguous values are invalid, a bare 0 is 0, and a column
+  that cannot be read at all gives one review saying why.
+- A CSV saved by Excel as Windows-1252 is read, with a note.
+- An abbreviated name ("Mgmt Fee" for "Management Fee") is proposed as an alias.
+- A block of fixed parameters that no data file could feed is proposed `source: none`.
+- The absence proposal lists its options.
+- When history was given but a comparative is a formula total, the message says so instead of asking for history
+  again.
+
+**Names read by formulas.**
+- A source name written in the workbook's spelling ("Harbor Co." as "Harbor Co", folding case, punctuation and
+  "&"/"and") is said in an info item. Where a formula looks that column up by name, it is review: the record would be
+  counted under the workbook's name. Approve it with `reclassify` (a category) or `aliases` (a key). The verifier
+  checks it independently.
+- A new category waits for a line only where the formulas break down every existing category by name. A single
+  `SUMIFS(…,"Harbor Co")` leaves other categories without lines too, so a new customer is placed. A complete
+  breakdown without a line for the new category is now caught by the verifier too; before, it passed.
+- Excel Table references (`Orders[Customer]`) count as reading a column by name, exactly as their A1 ranges do.
+
+**Names, units and forged plans.**
 
 - **A renamed name that formulas look up** (`SUMIF(…,"Sales",…)`): kept, with a review saying the formulas must
   change; the verifier fails an output where the looked-up name is gone. A promotion that leaves the old grade on

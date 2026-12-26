@@ -35,6 +35,7 @@ from openpyxl import Workbook
 from openpyxl.styles.stylesheet import apply_stylesheet
 
 from ..adapters.package import SafePackage, sha256_bytes
+from ..formulas.engine_form import engine_formula
 from ..formulas.evaluator import ENGINE_NAME, ENGINE_VERSION, CircularReference, Evaluator, Unverifiable
 from ..formulas.graph import UNREPEATABLE_FUNCS, DependencyGraph, analyse_formula
 from ..formulas.references import cell_name, split_cell
@@ -50,7 +51,7 @@ from .reconcile import _aliases, _dec, load_inputs, reconcile
 from .shadow import Edit, ShadowUnsupported, _col_num, _key, _operand_spans, _shift, lookups, range_box, \
     relative_form, row_span, single_link, \
     split_sheet, translate_copy, translate_structural, Edits, RowMap
-from .sources import column_rules, key_text, month_axis_start, region_currency, to_decimal
+from .sources import column_rules, key_text, month_axis_start, points, region_currency, to_decimal
 
 STRUCTURAL = ("plan_integrity", "integrity", "package_parity", "feature_parity", "deletions", "cell_parity",
               "objects", "style_parity", "formula_graph")
@@ -526,9 +527,11 @@ def verify(output_path: str | Path, plan: Plan, bundle: Bundle, *, run_id: str |
                     (_pattern(nci.formula, nr) if gone else nci.formula) != want:
                 gen_fail.append(f"{o['sheet']}!{cell_name(nr, f.col)}: new row lacks the {f.role} "
                                 f"{eci.formula!r} of its exemplar row {ex or gone}")
-    checks.append(Check("planned_values", "Planned values written exactly (decimal)", "fail" if value_fail else "pass",
+    value_notes = _respelled(bundle.blueprint, plan, tables, out_model, region_rows, planned)
+    checks.append(Check("planned_values", "Planned values written exactly (decimal)",
+                        "fail" if value_fail else "warn" if value_notes else "pass",
                         f"{sum(1 for o in planned.values() if o['op'] == 'set_value')} planned cells checked",
-                        value_fail[:50]))
+                        (value_fail + value_notes)[:50]))
     checks.append(Check("generated_formulas", "Generated formulas exactly as derived independently",
                         "fail" if gen_fail else "pass",
                         f"{sum(1 for o in planned.values() if o['op'] != 'set_value')} generated formulas checked",
@@ -782,7 +785,7 @@ def _numerical(rep, out_path, out_model, ref_model, fmap, backends, incomplete, 
     unrepeatable = {k for k, info in graph.formulas.items() if UNREPEATABLE_FUNCS.intersection(info.functions)}
     if unrepeatable:
         unrepeatable = _downstream(graph, unrepeatable, anchors) | unrepeatable
-    mismatch, uncovered, new_err, excel_only, not_evidence = [], set(), [], [], []
+    mismatch, uncovered, new_err, excel_only, not_evidence, open_err = [], set(), [], [], [], []
     agreed: dict = {}
     ref_errs = _ref_errors(ref_model, fmap)
     xl_good = next((res for res in good if res.name == "excel"), None)
@@ -806,20 +809,30 @@ def _numerical(rep, out_path, out_model, ref_model, fmap, backends, incomplete, 
             vals = [(n, v) for n, v in vals if n == "excel"]      # for the error check below only
         elif not vals:
             uncovered.add(loc)
-            continue
         else:
             for name, v in vals:
                 if ci.cached is None:
                     uncovered.add(loc)
+                    next(res for res in good if res.name == name).uncovered[(s, r, c)] = "no cached value"
                 elif not _same(v, ci.cached):
                     mismatch.append(f"{loc}: cached {ci.cached!r} but {name} computes {v!r}")
             if (s, r, c) in outside and all(name == "excel" for name, _v in vals):
                 uncovered.add(loc)             # Excel may have supplied this result: it cannot also certify it
                 excel_only.append(loc)
             agreed[(s, r, c)] = vals[0][1]
+        # a new error (computed, or stored outside an array): over an input the plan declares missing, or the
+        # independent engine's own result from this period's inputs (the source's values, by reconciliation),
+        # review; otherwise a failure
         errs = [str(v).upper() for _n, v in vals if isinstance(v, str) and B.is_error(v)]
-        if errs and ref_errs.get((s, r, c)) != errs[0]:
-            new_err.append(f"{loc}: evaluates to {errs[0]} (not an error in the reference)")
+        stored = _err(ci.cached) if (s, r, c) not in anchors else None
+        err = errs[0] if errs else stored
+        if err and ref_errs.get((s, r, c)) != err:
+            if loc in incomplete:
+                open_err.append(f"{loc}: evaluates to {err} (not an error in the reference)")
+            elif stored == err and any(n != "excel" and str(v).upper() == err for n, v in vals):
+                open_err.append(f"{loc} evaluates to {err} from this period's data; check the data or the formula")
+            else:
+                new_err.append(f"{loc}: evaluates to {err} (not an error in the reference)")
     uncovered -= set(incomplete)
     if not chosen:
         status, detail = "warn", "no independent calculation engine available (install 'formulas' or LibreOffice)"
@@ -847,9 +860,13 @@ def _numerical(rep, out_path, out_model, ref_model, fmap, backends, incomplete, 
                    "workbook is calculated, so it is not compared (the formulas themselves are checked exactly)")
     rep.checks.append(Check("calculation", "Calculation equivalence (independent engine)", status, detail,
                             (mismatch + sorted(uncovered) + bad_engine)[:50]))
-    rep.checks.append(Check("new_errors", "No new Excel errors", "fail" if new_err else ("pass" if good else "warn"),
-                            f"{len(new_err)} formulas newly evaluate to an error" if good else
-                            "not established (no independent engine)", new_err[:30]))
+    rep.checks.append(Check("new_errors", "No new Excel errors",
+                            "fail" if new_err else ("pass" if good and not open_err else "warn"),
+                            (f"{len(new_err)} formulas newly evaluate to an error" + (
+                                f"; {len(open_err)} more over inputs the plan declares missing or from this "
+                                "period's data (review)"
+                                if open_err else "")) if good else "not established (no independent engine)",
+                            (new_err + open_err)[:30]))
     rep.calc |= {"engines": [{"name": r.name, "available": r.available, "failed": r.failed, "mode": r.mode,
                              "worker_peak_mb": r.worker_peak_mb,
                              "evaluated": len(r.values), "seconds": round(r.seconds, 2),
@@ -1093,11 +1110,17 @@ def _ref_errors(ref_model, fmap) -> dict:
     """Reference formula cells whose cached value is an Excel error, keyed by their output position."""
     out = {}
     for s, r, c, ci in ref_model.formula_cells():
-        if isinstance(ci.cached, str) and B.is_error(ci.cached):
+        if _err(ci.cached):
             fr = fmap(s, r)
             if fr is not None:
-                out[(s, fr, c)] = ci.cached.upper()
+                out[(s, fr, c)] = _err(ci.cached)
     return out
+
+
+def _err(v) -> str | None:
+    """The Excel error a stored or computed value is ('#N/A'), or None."""
+    v = getattr(v, "code", v)
+    return v.upper() if B.is_error(v) else None
 
 
 def _placement(bundle, ref_model, out_model, fmap, region_rows, edits, ref_pkg, out_pkg) -> Check:
@@ -1270,7 +1293,8 @@ def _placement(bundle, ref_model, out_model, fmap, region_rows, edits, ref_pkg, 
                                 f"approved 'sections' rule gives it (sections that could take it: {cands})")
     for f, nt, m in (_chains(regs, ref_model, out_model, fmap, region_rows),
                      _lookup_lines(bundle.blueprint, ref_model, out_model, fmap, region_rows),
-                     _renamed_labels(bundle.blueprint, ref_model, out_model, fmap, region_rows)):
+                     _renamed_labels(bundle.blueprint, ref_model, out_model, fmap, region_rows),
+                     _category_lines(bundle.blueprint, ref_model, out_model, region_rows)):
         fail, notes, n = fail + f, notes + nt, n + m
     return Check("placement", "Records placed where the reference's own structure puts them (independent of the plan)",
                  "fail" if fail else "warn" if notes else "pass",
@@ -1327,15 +1351,14 @@ def _lookup_lines(bp, ref_model, out_model, fmap, region_rows):
     records' keys): in the output every record has such a line and every line's key is a record. Whether a new record
     belongs on the statement cannot be told from the reference alone, so a gap is left for review."""
     notes, n = [], 0
-    pat = re.compile(r"\b(?:V?LOOKUP|XLOOKUP|MATCH|SUMIFS?|COUNTIFS?|AVERAGEIFS?|MAXIFS|MINIFS)\s*\(", re.I)
     regs = [r for r in bp.regions if r.kind == "records" and len(r.rows) > 1]
 
     def keyed(model, reg, rows, skip):    # key -> cells looking it up in ``reg``'s key column
         out = defaultdict(list)
         for fs, fr, fc, ci in model.formula_cells():
-            if not pat.search(ci.formula or "") or _key(fs) == _key(reg.sheet) and fr in skip:
+            if not _READERS.search(ci.formula or "") or _key(fs) == _key(reg.sheet) and fr in skip:
                 continue
-            for crit, rng, rule in lookups(ci.formula or ""):
+            for crit, rng, rule in lookups(_a1(model, fs, fr, ci.formula)):
                 x = range_box(rng, fs)
                 if not x or _key(x[0]) != _key(reg.sheet) or x[1] > rows[0] or x[2] < rows[-1] or \
                         x[3] != reg.key_col or rule == "row" or rule == "one" and x[4] != x[3]:
@@ -1349,7 +1372,7 @@ def _lookup_lines(bp, ref_model, out_model, fmap, region_rows):
                     out[key_text(v)].append(f"{fs}!{cell_name(fr, fc)}")
         return out
     ignored = {key_text(k) for k in bp.rules.ignore_keys}
-    for reg in regs if any(pat.search(ci.formula or "") for *_x, ci in ref_model.formula_cells()) else ():
+    for reg in regs if any(_READERS.search(ci.formula or "") for *_x, ci in ref_model.formula_cells()) else ():
         rows = sorted(rr.row for rr in reg.rows)
         ref_keys = {key_text(rr.key) for rr in reg.rows}
         ref_looked = keyed(ref_model, reg, rows, set(rows))
@@ -1370,6 +1393,110 @@ def _lookup_lines(bp, ref_model, out_model, fmap, region_rows):
     return [], notes, n
 
 
+_READERS = re.compile(r"\b(?:(?:SUM|COUNT|AVERAGE)IFS?|MAXIFS|MINIFS|[VHX]?LOOKUP|MATCH)\s*\(", re.I)  # by name
+
+
+def _a1(model, sheet, row, formula) -> str:
+    """``formula`` with its Excel Table structured references as the A1 ranges they denote (as the engines read
+    it), so a reader through ``Orders[Account]`` is found like one through ``B4:B9``."""
+    f = formula or ""
+    return (engine_formula(f, sheet, row, model.table_defs()) or f) if "[" in f else f
+
+
+def _respelled(bp, plan, tables, out_model, region_rows, planned) -> list[str]:
+    """A key, label or category written from a source in a spelling other than the source's own text (stripped):
+    an identity folding (case, punctuation, '&'/'and'). Where a formula of the output reads that column by name, it
+    now matches a name the source does not use: left for review, unless an approved rule writes it so (a category
+    by the region's 'reclassify' of the record, a key by an alias of the source's text). Respellings no formula
+    reads by name pass."""
+    regs, cells = {r.id: r for r in bp.regions}, defaultdict(list)    # (sheet, col) -> respelled cells
+    for b in plan.bindings:
+        reg, table = regs.get(b.region_id), tables.get(b.table)
+        if reg is None or not table:
+            continue
+        cols = {reg.key_col: b.key_column} | {f.col: b.group_column for f in reg.fields if f.role == "group"
+                                              and b.group_column} | \
+            {f.col: b.label_columns[f.id] for f in reg.fields if f.id in b.label_columns}
+        recs = defaultdict(list)
+        for _l, rec in table:
+            recs[key_text(rec.get(b.key_column))].append(rec)
+        recl = {key_text(k): v for k, v in (bp.rules.region_policies.get(reg.id, {}).get("reclassify") or {}).items()}
+        alias = {str(k).strip(): v for scope in ("*", reg.id) for k, v in bp.rules.aliases.get(scope, {}).items()}
+        for row in region_rows(reg):
+            got = recs.get(key_text(_value(out_model.get(reg.sheet, row, reg.key_col))), ())
+            for col, src in cols.items() if len(got) == 1 else ():
+                o, have, text = planned.get((reg.sheet, row, col)), _value(out_model.get(reg.sheet, row, col)), \
+                    got[0].get(src)
+                if o and o["op"] == "set_value" and isinstance(have, str) and isinstance(text, str) and \
+                        have != text.strip() and have != (alias.get(text.strip()) if col == reg.key_col else recl.get(
+                            key_text(got[0].get(b.key_column))) if src == b.group_column else None):
+                    cells[(_key(reg.sheet), col)].append((reg.sheet, row, col, have, text.strip()))
+    out, seen = [], set()
+    for fs, fr, fc, ci in out_model.formula_cells() if cells else ():
+        if not _READERS.search(ci.formula or ""):
+            continue
+        for _crit, rng, rule in lookups(_a1(out_model, fs, fr, ci.formula)):
+            x = range_box(rng, fs)
+            for s, r, c, have, text in (it for (sk, col), its in cells.items() if x and _key(x[0]) == sk and
+                                        x[3] <= col <= (x[3] if rule == "first" else x[4]) for it in its):
+                if (s, r, c) not in seen and (r == x[1] if rule == "row" else x[1] <= r <= x[2]):
+                    seen.add((s, r, c))
+                    out.append(f"{s}!{cell_name(r, c)}: written {have!r} where the source reads {text!r}; "
+                               f"{fs}!{cell_name(fr, fc)} reads that column by name: left for review")
+    return out
+
+
+def _named(model, sheet, col, rows) -> tuple[set, bool]:
+    """The names formulas outside ``rows`` look up by name in ``sheet`` column ``col`` over those rows (a literal
+    criterion, or a criterion cell's value), as identity text; and whether a criterion could not be told."""
+    names, unknown = set(), False
+    for fs, fr, fc, ci in model.formula_cells():
+        if not _READERS.search(ci.formula or "") or _key(fs) == _key(sheet) and fr in rows:
+            continue
+        for crit, rng, rule in lookups(_a1(model, fs, fr, ci.formula)):
+            x = range_box(rng, fs)
+            if not x or _key(x[0]) != _key(sheet) or not x[3] <= col <= (x[3] if rule == "first" else x[4]) or \
+                    rule == "row" or not any(x[1] <= r <= x[2] for r in rows):
+                continue
+            c = row_span(crit[1], fs) if crit[0] == "cell" else None
+            cc = model.get(c[0], c[1], c[3]) if c and c[1] == c[2] and c[3] == c[4] else None
+            v = crit[1] if crit[0] != "cell" else None if cc is None else cc.cached if cc.kind == "f" else cc.value
+            if v is None or _err(v) or isinstance(v, str) and re.search(r"[*?<>=~]", v):
+                unknown = True                    # a wildcard, a comparison or a value not told: any name
+            else:
+                names.add(key_text(v))
+    return names, unknown
+
+
+def _category_lines(bp, ref_model, out_model, region_rows):
+    """A region whose categories the reference's formulas outside it look up by name, every one of them (or by a
+    criterion that cannot be told: the cautious side), is broken down by category: a category new in the output
+    that no reader of the output names has no line, and the breakdown no longer adds up to its total. Left for
+    review. Readers naming only some categories pick lines out; a new category passes them."""
+    notes, n = [], 0
+    for reg in bp.regions:
+        g = next((f.col for f in reg.fields if f.role == "group"), None)
+        rows = {rr.row for rr in reg.rows}
+        if g is None or not rows:
+            continue
+        cats = {key_text(_value(ref_model.get(reg.sheet, r, g))) for r in rows} - {None}
+        named, unknown = _named(ref_model, reg.sheet, g, rows)
+        if not (unknown or named and cats <= named):
+            continue
+        out_rows = set(region_rows(reg))
+        out_named, _u = _named(out_model, reg.sheet, g, out_rows)
+        new = {}
+        for r in sorted(out_rows):
+            v = _value(out_model.get(reg.sheet, r, g))
+            if key_text(v) not in cats | out_named | {None}:
+                new.setdefault(key_text(v), v)
+        for v in new.values():
+            n += 1
+            notes.append(f"{reg.sheet}: new category {v!r} has no line among the formulas that read every category "
+                         "of the region by name: the breakdown no longer adds up to its total; left for review")
+    return [], notes, n
+
+
 def _renamed_labels(bp, ref_model, out_model, fmap, region_rows):
     """A label the reference's formulas outside its region look up by name (SUMIF, VLOOKUP, MATCH... on a typed
     name, or on a criterion that cannot be told, which may be any name in the column): renamed in the output with
@@ -1377,14 +1504,13 @@ def _renamed_labels(bp, ref_model, out_model, fmap, region_rows):
     reading the column follows the rename. Readers and names as the matcher finds and compares them."""
     fail, n, looked = [], 0, defaultdict(set)          # (region, column) -> names looked up (... for any)
     regs = [(reg, f.col, {rr.row for rr in reg.rows}) for reg in bp.regions for f in reg.fields if f.role == "label"]
-    pat = re.compile(r"\b(?:(?:SUM|COUNT|AVERAGE)IFS?|MAXIFS|MINIFS|[VHX]?LOOKUP|MATCH)\s*\(", re.I)
 
     def name(v):                # as the matcher compares names: case, spacing and punctuation aside
         if not isinstance(v, str):
             return v
         return re.sub(r"\s+", " ", re.sub(r"[^\w]+", " ", v.strip().casefold().replace("&", " and "))).strip()
     for fs, fr, fc, ci in ref_model.formula_cells() if regs else ():
-        for crit, rng, rule in lookups(ci.formula) if pat.search(ci.formula or "") else ():
+        for crit, rng, rule in lookups(_a1(ref_model, fs, fr, ci.formula)) if _READERS.search(ci.formula or "") else ():
             x, c = range_box(rng, fs), row_span(crit[1], fs) if crit[0] == "cell" else None
             cc = ref_model.get(c[0], c[1], c[3]) if c and c[1] == c[2] and c[3] == c[4] else None
             v = name(crit[1]) if crit[0] != "cell" else ... if cc is None or cc.kind == "f" else name(cc.value)
@@ -1392,7 +1518,8 @@ def _renamed_labels(bp, ref_model, out_model, fmap, region_rows):
                 if _key(x[0]) == _key(reg.sheet) and not (_key(fs) == _key(reg.sheet) and fr in rows) and \
                         x[3] <= col <= (x[3] if rule == "first" else x[4]) and \
                         (x[1] in rows if rule == "row" else x[1] <= max(rows) and x[2] >= min(rows)) and \
-                        not (cc is not None and _col_rows(cc.formula or "", c[0], reg.sheet, col) & rows):
+                        not (cc is not None and _col_rows(_a1(ref_model, c[0], c[1], cc.formula), c[0], reg.sheet,
+                                                          col) & rows):
                     looked[(reg.id, col)].add(v)
     for reg, col, rows in regs:
         names = looked.get((reg.id, col))
@@ -1425,10 +1552,10 @@ def _cell_readers(model, regs, reg, one, own) -> list[str]:
     cols = (min(f.col for f in reg.fields), max(f.col for f in reg.fields))
     out = []
     for fs, fr, fc, ci in model.formula_cells():
-        if (fs, fr, fc) in links or _key(fs) == _key(reg.sheet) and fr in own or \
-                not any(str(r) in (ci.formula or "") for r in one):
+        text = _a1(model, fs, fr, ci.formula)
+        if (fs, fr, fc) in links or _key(fs) == _key(reg.sheet) and fr in own or not any(str(r) in text for r in one):
             continue
-        for _a, _b, v in _safe_spans(ci.formula or ""):
+        for _a, _b, v in _safe_spans(text):
             x = row_span(v, fs)
             if x and ":" not in v and _key(x[0]) == _key(reg.sheet) and x[1] in one and cols[0] <= x[3] <= cols[1]:
                 out.append(f"{fs}!{cell_name(fr, fc)}")
@@ -1518,9 +1645,10 @@ def _formula_at(model, sheet, row, col):
 def _historical(plan, bundle, out_model, ref_model, fmap, region_rows, tables) -> Check:
     """Each comparative column's label period must equal the period of the data under it."""
     bp = bundle.blueprint
-    ref_p = int(bp.period.reference) if (bp.period.reference or "").isdigit() else None
     tgt = plan.params.get("period")
-    delta = (int(tgt) - ref_p) if (tgt and str(tgt).isdigit() and ref_p is not None) else 0
+    rp, tp = _period(bp.period.reference), _period(tgt)       # a year, a quarter or a month
+    delta = tp[1] - rp[1] if tp and rp else 0
+    moved = bool(delta) or bool(tp and tp[0] != "Y" and tp != rp)       # a roll within a year moves it too
     sv = {(o["sheet"], o["row"], o["col"]): o for o in plan.operations if o["op"] == "set_value"}
     prov = {k: o for k, o in sv.items() if o.get("provenance")}
     fail, notes, n = [], [], 0
@@ -1625,9 +1753,11 @@ def _historical(plan, bundle, out_model, ref_model, fmap, region_rows, tables) -
                         continue
                     b = next((x for x in plan.bindings if x.table == pv.get("table")), None)
                     col = b.field_map.get(pv.get("field")) if b else None
+                    fld = next((x for x in reg.fields if x.id == pv.get("field")), None)     # read as the plan reads
                     v, ok = to_decimal(rec.get(col), *column_rules(
                         region_currency(reg), [r.get(col) for _l, r in table], getattr(table, "decimal_comma", False),
-                        any(x.id == pv.get("field") and x.unit == "percent" for x in reg.fields))) if col else (None, False)
+                        fld is not None and fld.unit == "percent", fld is not None and points(fld), col, True)) \
+                        if col else (None, False)
                     sign = next((s for _k, s in links(row)), 1)     # the line's own link sign; a record's: 1
                     if not ok or v is None or got is None or got != v * sign:
                         fail.append(f"{loc}: {ci.value!r} != FY{label} source value {v} "
@@ -1651,9 +1781,19 @@ def _historical(plan, bundle, out_model, ref_model, fmap, region_rows, tables) -
                 fail.append(f"{sd.name}!{cell_name(fr or r, c)}: period label {ci.value!r} became "
                             f"{oc and oc.value!r} over typed values that are neither rolled nor mapped")
     # every period label and title the blueprint recorded names the new period: its years rolled, nothing else
-    years = {int(y) for y in (bp.period.years or (bp.period.reference, bp.period.prior)) if y and y.isdigit()}
+    years = {int(y) for y in (bp.period.years or (bp.period.reference, bp.period.prior)) if y and y.isdigit()} | \
+        ({rp[1]} if rp and not bp.period.years else set())
     hist_heads = {(r.sheet, r.header_row, f.col) for r in bp.regions for f in r.fields if f.role == "historical"}
-    rolled = []
+    rolled, series, last = [], defaultdict(set), -1     # Q or M -> the quarters or months the workbook's labels name
+    for ref in bp.period.cells:
+        sheet, a1 = ref.rsplit("!", 1)
+        ci = ref_model.get(sheet, *split_cell(a1))
+        for k, v, y in _subs(ci.value) if ci is not None and ci.kind == "s" else ():
+            series[k].add(v)
+            if y is not None and tp and tp[0] != "Y" and (k == "M" or tp[0] == "Q"):    # at the plan's grain
+                last = max(last, y * 4 + (v - 1 if k == "Q" else (v - 1) // 3) if tp[0] == "Q" else y * 12 + v - 1)
+    unit = {"Q": 4, "M": 12}.get(tp[0]) if tp else None
+    step = tp[1] * unit + tp[2] - 1 - last if unit and last >= 0 else None     # periods from the reference's latest
     for ref in bp.period.cells:
         sheet, a1 = ref.rsplit("!", 1)
         r, c = split_cell(a1)
@@ -1663,7 +1803,7 @@ def _historical(plan, bundle, out_model, ref_model, fmap, region_rows, tables) -
         oc = out_model.get(sheet, fr, c)
         got = oc.value if oc is not None else None
         if ci.kind not in ("s", "n"):
-            if delta:
+            if moved:
                 notes.append(f"{ref}: a {ci.kind!r} period cell is not rolled to {tgt}: left for review")
             continue
         was = _periods(ci.value) if ci.kind == "s" else [int(ci.value)] if float(ci.value).is_integer() else []
@@ -1680,8 +1820,42 @@ def _historical(plan, bundle, out_model, ref_model, fmap, region_rows, tables) -
             fail.append(f"{sheet}!{cell_name(fr, c)}: {got!r} where the period label {ci.value!r} may change only "
                         "in its periods")
             continue
-        if have == want:
-            rolled += [(sheet, r, c)] if delta else []
+        # its quarters and months: the plan's own at the plan's granularity; finer than the plan, not established,
+        # unless the workbook's labels form a series (between them they name two or more quarters or months: an
+        # axis, a sheet per month, a range 'Jul 2024 - Jun 2025'), whose labels all move by the plan's step from
+        # the latest period they name (under a year plan, by its years)
+        subs = _subs(ci.value) if ci.kind == "s" else []
+        axis = not tp or any(len(v) > 1 for v in series.values())
+        if axis and tp and tp[0] != "Y":
+            shifted = _shift_subs(subs, step, tp[0])
+            if shifted is None or Counter(was) - Counter(y for *_k, y in subs):    # a year outside its periods
+                if got == ci.value:
+                    notes.append(f"{ref}: period label {ci.value!r} is one of a series with no exact step to {tgt} "
+                                 "(a year outside its quarters and months, or a reference period not told exactly at "
+                                 "the plan's grain): left for review")
+                else:
+                    fail.append(f"{sheet}!{cell_name(fr, c)}: {got!r} where the series label {ci.value!r} has no "
+                                f"exact step to {tgt}: it may not be relabelled")
+            elif _subs(got if isinstance(got, str) else "") == shifted:
+                rolled += [(sheet, r, c)] if shifted != subs else []
+            else:
+                fail.append(f"{sheet}!{cell_name(fr, c)}: {got!r} where the series label {ci.value!r} should name "
+                            + ", ".join(f"{k}{v} {y}" for k, v, y in shifted) + f" for period {tgt}")
+            continue
+        subs = [(k, v) for k, v, _y in subs]
+        finer = [] if axis else [k for k, _v in subs if k == "M" and tp[0] != "M" or k == "Q" and tp[0] == "Y"]
+        if finer:
+            what = {"Q": "quarter", "M": "month"}[finer[0]]
+            if got == ci.value:
+                notes.append(f"{ref}: period label {ci.value!r} names a {what}, finer than the plan's period {tgt}: "
+                             "left for review")
+            else:
+                fail.append(f"{sheet}!{cell_name(fr, c)}: {got!r} where the period label {ci.value!r} names a {what} "
+                            f"that the plan's period {tgt} does not")
+            continue
+        want_subs = subs if axis else [(k, tp[2] if k == tp[0] else (tp[2] - 1) // 3 + 1) for k, _v in subs]
+        if have == want and [(k, v) for k, v, _y in _subs(got if isinstance(got, str) else "")] == want_subs:
+            rolled += [(sheet, r, c)] if (want, want_subs) != (was, subs) else []
             continue
         if bp.period.confidence < 0.9 or ci.kind == "s" and below is not None and below.kind == "n" and \
                 (sheet, r, c) not in may and got == ci.value:
@@ -1689,8 +1863,8 @@ def _historical(plan, bundle, out_model, ref_model, fmap, region_rows, tables) -
                          "clearly, or it labels typed values that are neither rolled nor mapped): left for review")
             continue
         fail.append(f"{sheet}!{cell_name(fr, c)}: {got!r} where the period label {ci.value!r} should name "
-                    f"{'/'.join(map(str, want))} for period {tgt}")
-    notes += _kept_constants(bp, ref_model, out_model, fmap, sv, rolled)
+                    f"{'/'.join(map(str, want))}" + "".join(f" {k}{v}" for k, v in want_subs) + f" for period {tgt}")
+    notes += _kept_constants(bp, ref_model, out_model, fmap, sv, rolled, mapped)
     return Check("historical_provenance", "Comparative columns hold data for the period they are labelled with",
                  "fail" if fail else ("warn" if notes else "pass"),
                  f"{n} comparative values checked against their labelled period" +
@@ -1698,18 +1872,19 @@ def _historical(plan, bundle, out_model, ref_model, fmap, region_rows, tables) -
 
 
 _YEARS = re.compile(r"(?<!\d)((?:19|20)\d\d)(?!\d)(?:\s*[-/\u2013\u2014]\s*((?:19|20)?\d\d)(?![-/\u2013\u2014]?\d))?")
-_SHORT = re.compile(r"(?<![a-z])(?:fy|cy|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*[-'])\s?'?(\d{2})"
+_SHORT = re.compile(r"(?<![a-z])(?:fy|cy|q[1-4][-']|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*[-'])\s?'?(\d{2})"
                     r"(?!\s*[\d,/:])", re.I)
 
 
 _NUMBERS = re.compile(r"^=?[\d\s.+\-*/^()%]+$")
 
 
-def _kept_constants(bp, ref_model, out_model, fmap, sv, rolled) -> list[str]:
-    """Typed numbers and dates outside every region row, under a period label that now names the new period: kept
-    as they were, last period's value stands for this one, which nothing establishes unless an approved rule says
-    the cell is an assumption. A label heads its column (numbers below it), its row (numbers right of it), or, a
-    title, its whole sheet. A formula of numbers alone (=12*6250) is a typed number too."""
+def _kept_constants(bp, ref_model, out_model, fmap, sv, rolled, fed) -> list[str]:
+    """Typed numbers and dates outside every region row (or the inputs of a region no data feeds, directly or as
+    the mirror of one), under a period label that now names the new period: kept as they were, last period's value
+    stands for this one, which nothing establishes unless an approved rule says the cell is an assumption. A label
+    heads its column (numbers below it), its row (numbers right of it), or, a title, its whole sheet. A formula of
+    numbers alone (=12*6250) is a typed number too."""
     out, seen = [], set()
 
     def typed(ci):
@@ -1718,6 +1893,8 @@ def _kept_constants(bp, ref_model, out_model, fmap, sv, rolled) -> list[str]:
     def text(ci):
         return ci.formula if ci.kind == "f" else ci.value
     rows = {(_key(r.sheet), rr.row) for r in bp.regions for rr in r.rows}
+    unfed = {(_key(r.sheet), rr.row, f.col) for r in bp.regions if r.id not in fed and r.source_region not in fed
+             for rr in r.rows for f in r.fields if f.role == "input"}
     labels = set(bp.period.cells)
     for sheet, r, c in rolled:
         sd = ref_model.by_name.get(sheet)
@@ -1726,7 +1903,7 @@ def _kept_constants(bp, ref_model, out_model, fmap, sv, rolled) -> list[str]:
         for rr, cc, ci in scope:
             loc, fr = f"{sheet}!{cell_name(rr, cc)}", fmap(sheet, rr)
             oc = out_model.get(sheet, fr, cc) if fr else None
-            if loc in seen or (_key(sheet), rr) in rows or loc in labels or (sheet, fr, cc) in sv or oc is None or \
+            if loc in seen or (_key(sheet), rr) in rows and (_key(sheet), rr, cc) not in unfed or loc in labels or (sheet, fr, cc) in sv or oc is None or \
                     _numbering(sd, rr, cc) or \
                     oc.kind != ci.kind or text(oc) != text(ci) or bp.rules.role_overrides.get(loc) == "assumption":
                 continue
@@ -1755,10 +1932,80 @@ def _numbering(sd, r: int, c: int) -> bool:
 
 
 def _unyear(text) -> str:
-    """A label with the digits of its periods masked: two labels alike but for their periods read the same."""
-    for rx in (_YEARS, _SHORT):
-        text = rx.sub(lambda m: re.sub(r"\d", "#", m.group(0)), text)
-    return text
+    """A label with its periods masked (the digits of its years and quarters, its month names): two labels alike but
+    for their periods read the same."""
+    chars = list(text)
+    for rx in (_YEARS, _SHORT, _SUBS):
+        for m in rx.finditer(text):
+            chars[m.start():m.end()] = ["#" if x.isdigit() else x for x in chars[m.start():m.end()]]
+            if rx is _SUBS and m.group(2):
+                chars[m.start(2):m.end(2)] = ["@"] + [""] * (m.end(2) - m.start(2) - 1)
+    return "".join(chars)
+
+
+_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+_MONTH = r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|" \
+         r"oct(?:ober)?|nov(?:ember)?|dec(?:ember)?"
+# a quarter (Q1 2026, 2026-Q1, 2026Q1, Q1-26) or a month with its year (Dec 2026, Dec2026, Dec-26, 2026-12, 12/2026)
+_SUBS = re.compile(rf"(?<![a-z])q([1-4])(?!\d)|(?<![a-z])({_MONTH})\.?(?=\s*[-/]?\s*(?:19|20)\d\d(?!\d)|[-']\d\d(?![\d/,:]))"
+                   r"|(?<!\d)((?:19|20)\d\d)-(0[1-9]|1[0-2])(?![\d/-])|(?<![\d/])(0?[1-9]|1[0-2])/(?:19|20)\d\d(?!\d)", re.I)
+
+
+def _subs(text) -> list[tuple[str, int, int | None]]:
+    """The quarters ('Q', 1-4, year) and months ('M', 1-12, year) a label names, in order, each with the year next to
+    it (None if none is). A month of a full date ('31 December 2025') is the date's, not a period; '2011-12' is a
+    split year."""
+    out, t = [], str(text or "")
+
+    def year(after, before=""):
+        m = re.match(r"\.?\s*[-/']?\s*((?:19|20)\d\d)(?!\d)|\.?[-'](\d\d)(?!\d)", after) or \
+            re.search(r"((?:19|20)\d\d)\s*-?\s*$", before)
+        return (int(m.group(1)) if m.group(1) else 2000 + int(m.group(2))) if m else None
+    for m in _SUBS.finditer(t):
+        if m.group(1):
+            out.append(("Q", int(m.group(1)), year(t[m.end():], t[:m.start()])))
+        elif m.group(2) and not re.search(r"(?<!\d)\d{1,2}(?:st|nd|rd|th)?[\s./-]*$", t[:m.start()], re.I):
+            out.append(("M", _MONTHS.index(m.group(2)[:3].lower()) + 1, year(t[m.end():])))
+        elif m.group(4) and int(m.group(4)) != (int(m.group(3)) + 1) % 100:
+            out.append(("M", int(m.group(4)), int(m.group(3))))
+        elif m.group(5):
+            out.append(("M", int(m.group(5)), int(m.group(0).split("/")[1])))
+    return out
+
+
+def _shift_subs(subs, step, grain):
+    """A series label's quarters and months moved ``step`` periods of ``grain`` ('Q' or 'M'), years rolling over;
+    None when that cannot be told (a period without its year, or a quarter moved by months not a whole quarter)."""
+    if step is None:
+        return None
+    out = []
+    for k, v, y in subs:
+        by = step if k == grain else step * 3 if k == "M" else step / 3
+        if y is None or by != int(by):
+            return None
+        n = 4 if k == "Q" else 12
+        o = y * n + v - 1 + int(by)
+        out.append((k, o % n + 1, o // n))
+    return out
+
+
+def _period(text) -> tuple | None:
+    """A plan's or reference's period: ('Y', year), ('Q', year, quarter) or ('M', year, month)."""
+    t = str(text or "").strip().casefold()
+
+    def yr(y):
+        return int(y) if len(y) == 4 else 2000 + int(y)
+    if m := re.fullmatch(r"(?:fy\s?)?((?:19|20)\d\d)|fy\s?(\d\d)", t):
+        return "Y", yr(m.group(1) or m.group(2))
+    if m := re.fullmatch(r"q([1-4])\s*[-']?\s*((?:19|20)\d\d|\d\d)", t):
+        return "Q", yr(m.group(2)), int(m.group(1))
+    if m := re.fullmatch(r"((?:19|20)\d\d)\s*-?\s*q([1-4])", t):
+        return "Q", int(m.group(1)), int(m.group(2))
+    if m := re.fullmatch(rf"({_MONTH})\.?\s*[-']?\s*((?:19|20)\d\d|\d\d)", t):
+        return "M", yr(m.group(2)), _MONTHS.index(m.group(1)[:3]) + 1
+    if m := re.fullmatch(r"((?:19|20)\d\d)-(0?[1-9]|1[0-2])|(0?[1-9]|1[0-2])/((?:19|20)\d\d)", t):
+        return "M", int(m.group(1) or m.group(4)), int(m.group(2) or m.group(3))
+    return None
 
 
 def _periods(text) -> list[int]:

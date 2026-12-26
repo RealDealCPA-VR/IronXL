@@ -269,3 +269,79 @@ def test_local_mode_catches_tampered_caches(produced, forced_local, name, old, n
     st = {c.id: c.status for c in rep.checks}
     assert st["calculation"] == "fail", rep.human()
     assert rep.status == "failed"
+
+
+def _orders(tmp_path, wrong=None):
+    """An Excel table with a calculated column of structured references and a summary reading it, with the
+    engine's own results as caches (one replaced by ``wrong``)."""
+    from openpyxl.worksheet.table import Table
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Orders"
+    ws.append(["Order", "Qty", "Price", "Total"])
+    for i, (q, p) in enumerate([(10, 2.5), (4, 12.0), (3, 7.0)], start=2):
+        ws.append([f"SO-{i}", q, p, "=Orders[[#This Row],[Qty]]*Orders[[#This Row],[Price]]" if i < 4 else "=[@Qty]*[@Price]"])
+    ws.add_table(Table(displayName="Orders", ref="A1:D4"))
+    s = wb.create_sheet("Summary")
+    for i, f in enumerate(["=SUM(Orders[Total])", "=COUNTA(Orders[#All])", "=SUM(Orders[[Qty]:[Price]])",
+                           "=SUMPRODUCT(--(Orders[Qty]>3))", "=COUNTA(Orders[#Headers])"], start=1):
+        s.cell(i, 1, f)
+    p = tmp_path / "orders.xlsx"
+    wb.save(p)
+    want = {("Orders", 2, 4): 25.0, ("Orders", 3, 4): 48.0, ("Orders", 4, 4): 21.0, ("Summary", 1, 1): 94.0,
+            ("Summary", 2, 1): 16, ("Summary", 3, 1): 38.5, ("Summary", 4, 1): 2.0, ("Summary", 5, 1): 4}
+    if wrong:
+        p.write_bytes(_inject_caches(p.read_bytes(), {**want, **wrong}))
+    return p, want
+
+
+def test_structured_references_are_evaluated_from_the_tables(tmp_path):
+    p, want = _orders(tmp_path)
+    res = B.run_formulas(p, ["Orders", "Summary"])
+    assert not res.failed, res.failed
+    assert all(_same(res.values.get(k), v) for k, v in want.items()), {k: res.values.get(k) for k in want}
+
+
+def test_a_wrong_cache_next_to_a_structured_reference_is_caught(tmp_path):
+    p, _ = _orders(tmp_path, wrong={("Orders", 3, 4): 49.0})
+    res = B.run_formulas(p, ["Orders", "Summary"])
+    assert ("Orders", 3, 4) in res.values and not _same(res.values[("Orders", 3, 4)], 49.0)
+
+
+def test_a_double_negation_counts_booleans(tmp_path):
+    # the engine cancels "--" and keeps a boolean, which SUMPRODUCT then ignores: Excel counts it as 1
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Data"
+    for r, (a, b) in enumerate([(905, 655), (120, 180), (75, 60)], start=1):
+        ws.cell(r, 1, a)
+        ws.cell(r, 2, b)
+    wb.defined_names["Revenue"] = DefinedName("Revenue", attr_text="Data!$A$1:$A$3")
+    wb.defined_names["Costs"] = DefinedName("Costs", attr_text="Data!$B$1:$B$3")
+    ws["D1"], ws["D2"], ws["D3"] = "=SUMPRODUCT(--(Revenue<Costs))", "=--TRUE+0", "=-+-(A1>A2)*2"
+    p = tmp_path / "neg.xlsx"
+    wb.save(p)
+    res = B.run_formulas(p, ["Data"])
+    assert [res.values.get(("Data", r, 4)) for r in (1, 2, 3)] == [1.0, 1.0, 2.0]
+
+
+def test_local_mode_catches_a_wrong_double_negation_cache_and_reads_tables(tmp_path):
+    # the engine cancels "--": a cached 0 for SUMPRODUCT(--(A<B)) (Excel: 1) would agree with it
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Data"
+    for r, (a, b) in enumerate([(905, 655), (120, 180), (75, 60)], start=1):
+        ws.cell(r, 1, a)
+        ws.cell(r, 2, b)
+    ws["D1"] = "=SUMPRODUCT(--(A1:A3<B1:B3))"
+    p = tmp_path / "neg.xlsx"
+    wb.save(p)
+    p.write_bytes(_inject_caches(p.read_bytes(), {("Data", 1, 4): 0.0}))
+    model = load_model(SafePackage(p.read_bytes(), name="neg.xlsx"))
+    res = B.run_formulas_local(model, [("Data", 1, 4)])
+    assert res.values.get(("Data", 1, 4)) == 1.0, res.uncovered
+    t, want = _orders(tmp_path, wrong={("Orders", 3, 4): 49.0})
+    model = load_model(SafePackage(t.read_bytes(), name="orders.xlsx"))
+    res = B.run_formulas_local(model, [(s, r, c) for s, r, c, _ in model.formula_cells()])
+    want[("Summary", 1, 1)] += 1                      # local consistency: computed from the cached (wrong) 49
+    assert not res.uncovered and all(_same(res.values[k], v) for k, v in want.items()), res.values

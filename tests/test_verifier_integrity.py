@@ -1352,3 +1352,370 @@ def test_a_plan_verified_against_other_blueprint_bytes_fails(tmp_path):
     for other in (tmp_path / "b2.ixl", load_bundle(tmp_path / "b2.ixl")):      # a path, or a bundle loaded from it
         c = _checks(ironxl.verify(tmp_path / "same.xlsx", plan=plan, blueprint=other))["plan_integrity"]
         assert c.status == "fail" and "bundle bytes changed" in c.detail, c.detail
+
+
+def _quarterly(d, title, period):
+    """A commission sheet titled for one quarter; the new quarter's sales arrive."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Commission"
+    ws["A1"] = title
+    ws.append(["Rep", "Sales"])
+    for r in [("Jon", 112000), ("Maria", 95000), ("Li", 135000)]:
+        ws.append(list(r))
+    ws.append(["Total", "=SUM(B3:B5)"])
+    wb.save(d / "ref.xlsx")
+    ironxl.learn(d / "ref.xlsx", out=d / "b.ixl")
+    (d / "d.csv").write_text("Rep,Sales\nJon,104500\nMaria,126000\nLi,70500\n")
+    plan = ironxl.plan(d / "b.ixl", [d / "d.csv"], period=period)
+    _ready(plan)
+    return plan
+
+
+@pytest.mark.parametrize("period,title,status", [("2026", "Sales commission Q4 2026", "fail"),
+                                                 ("2026", None, "warn"),
+                                                 ("Q1 2026", "Sales commission Q1 2026", "pass"),
+                                                 ("Q1 2026", "Sales commission Q4 2026", "fail"),
+                                                 ("Jan 2026", "Sales commission Q1 2026", "pass"),
+                                                 ("2026-02", "Sales commission Q2 2026", "fail")])
+def test_a_quarter_label_names_the_plans_quarter(tmp_path, period, title, status):
+    plan = _quarterly(tmp_path, "Sales commission Q4 2025", period)
+
+    def label(ops):
+        ops[:] = [o for o in ops if o.get("cell") != "A1"]
+        if title:
+            ops.append({"op": "set_value", "sheet": "Commission", "row": 1, "col": 1, "cell": "A1", "value": title,
+                        "type": "text", "reason": "period"})
+    c = _checks(_forge(tmp_path, plan, "q", label))["historical_provenance"]
+    assert c.status == status, c.items
+
+
+@pytest.mark.parametrize("dated", [False, True])
+def test_a_roll_within_the_year_leaves_kept_constants_and_unfed_inputs_for_review(tmp_path, dated):
+    import datetime as dt
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "CF"
+    ws["A1"] = "Cash flow forecast Q1 2026"
+    for r in [["Week commencing", dt.date(2026, 1, 5)] if dated else [], ["Line", "W1", "W2", "W3"], ["Opening cash", 125000, "=B8", "=C8"],
+              ["Receipts", 42000, 43000, 44000], ["Payments", -30000, -31000, -32000],
+              ["Net", "=B5+B6", "=C5+C6", "=D5+D6"], ["Closing cash", "=B4+B7", "=C4+C7", "=D4+D7"], [],
+              ["Overdraft limit", 50000]]:
+        ws.append(r)
+    wb.save(tmp_path / "ref.xlsx")
+    ironxl.learn(tmp_path / "ref.xlsx", out=tmp_path / "b.ixl")
+    (tmp_path / "d.csv").write_text("Line,W1,W2,W3\nReceipts,45000,46000,47000\nPayments,-33000,-34000,-35000\n")
+    plan = ironxl.plan(tmp_path / "b.ixl", [tmp_path / "d.csv"], period="Q2 2026")
+    _ready(plan)
+    if dated:                          # a period cell that is a date: nothing here rolls it
+        plan._bundle.blueprint.period.cells.append("CF!B2")
+    c = _checks(_forge(tmp_path, plan, "q2", lambda ops: None))["historical_provenance"]
+    # the opening balance: a region's input no data feeds; the limit: a typed number outside every region
+    assert sorted(i.split(":")[0] for i in c.items if "kept from the reference" in i) == ["CF!B10", "CF!B4"], c.items
+    assert any("CF!B2: a 'd' period cell is not rolled to Q2 2026" in i for i in c.items) == dated, c.items
+
+
+def test_an_error_over_an_input_the_plan_declares_missing_is_left_for_review(tmp_path):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Register"
+    ws["A1"] = "Fixed asset register FY2025"
+    ws.append([])
+    ws.append(["Asset", "Cost", "Life", "Depreciation"])
+    for i, (a, cost, life) in enumerate([("FA001", 12000, 4), ("FA002", 9000, 3), ("FA003", 5000, 5)], 4):
+        ws.append([a, cost, life, f"=B{i}/C{i}"])
+    ws.append(["Total", "=SUM(B4:B6)", None, "=SUM(D4:D6)"])
+    wb.save(tmp_path / "ref.xlsx")
+    ironxl.learn(tmp_path / "ref.xlsx", out=tmp_path / "b.ixl")
+    (tmp_path / "d.csv").write_text("Asset,Cost,Life\nFA001,12000,4\nFA003,5500,5\n")     # FA002 still to come
+    plan = ironxl.plan(tmp_path / "b.ixl", [tmp_path / "d.csv"], period="2026")
+    assert plan.expected.get("missing_cells"), [e.message for e in plan.exceptions]
+    from ironxl.writer.recreate import execute
+    execute(plan, plan._bundle, tmp_path / "draft.xlsx", allow_partial=True)       # a draft, as --allow-partial
+    rep = ironxl.verify(tmp_path / "draft.xlsx", plan=plan, backends=["formulas"])
+    c = _checks(rep)["new_errors"]
+    assert c.status == "warn" and any("#DIV/0!" in i for i in c.items), (c.status, c.items)
+    assert rep.status == "review_required", rep.human()
+
+
+def test_a_formula_with_no_cached_value_is_not_covered_and_says_why(tmp_path):
+    from ironxl.ir.plan_integrity import seal
+    plan = _statement(tmp_path, {"expansion": "authorized"}, "")
+    _forge(tmp_path, plan, "cached", lambda ops: None)
+    seal(plan)
+    src, out = zipfile.ZipFile(tmp_path / "cached.xlsx"), zipfile.ZipFile(tmp_path / "bare.xlsx", "w")
+    for i in src.infolist():                 # every cached result of the trial balance dropped
+        data = src.read(i)
+        out.writestr(i, re.sub(rb"(</f>)<v>[^<]*</v>", rb"\1", data) if i.filename.endswith("sheet1.xml") else data)
+    src.close()
+    out.close()
+    rep = ironxl.verify(tmp_path / "bare.xlsx", plan=plan, backends=["formulas"])
+    why = {k: v for e in rep.calc["engines"] for k, v in e["not_covered"].items()}
+    assert _checks(rep)["calculation"].status == "warn" and why and set(why.values()) == {"no cached value"}, why
+
+
+def test_a_pack_of_one_sheet_per_month_rolls_its_years_and_keeps_its_months(tmp_path):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    for i, m in enumerate(("Jan", "Feb", "Mar")):
+        ws = wb.active if i == 0 else wb.create_sheet()
+        ws.title = m
+        ws["A1"] = f"Management accounts {m} 2025"
+        ws.append(["Account", "Amount"])
+        for a, x in [("Revenue", 80000 + i), ("Costs", -30000 - i)]:
+            ws.append([a, x])
+        ws.append(["Net profit", "=SUM(B3:B4)"])
+    s = wb.create_sheet("Summary")
+    s["A1"] = "Q1 2025 summary"
+    s.append(["Account", "Jan", "Feb", "Mar"])
+    s.append(["Net profit", "=Jan!B5", "=Feb!B5", "=Mar!B5"])
+    wb.save(tmp_path / "ref.xlsx")
+    ironxl.learn(tmp_path / "ref.xlsx", out=tmp_path / "b.ixl")
+    files = []
+    for i, m in enumerate(("jan", "feb", "mar")):
+        (tmp_path / f"tb_{m}_2026.csv").write_text(f"Account,Amount\nRevenue,{90000 + i}\nCosts,{-35000 - i}\n")
+        files.append(tmp_path / f"tb_{m}_2026.csv")
+    plan = ironxl.plan(tmp_path / "b.ixl", files, period="2026")
+    _ready(plan)
+
+    def titles(ops):           # every label rolled by its year alone, as the planner should
+        ops[:] = [o for o in ops if o.get("cell") != "A1"]
+        for sheet, text in [("Jan", "Management accounts Jan 2026"), ("Feb", "Management accounts Feb 2026"),
+                            ("Mar", "Management accounts Mar 2026"), ("Summary", "Q1 2026 summary")]:
+            ops.append({"op": "set_value", "sheet": sheet, "row": 1, "col": 1, "cell": "A1", "value": text,
+                        "type": "text", "reason": "period"})
+    c = _checks(_forge(tmp_path, plan, "pack", titles))["historical_provenance"]
+    assert c.status == "pass", c.items
+
+    def jan_on_feb(ops):       # a month moved: the series rolls by its years only
+        titles(ops)
+        next(o for o in ops if o["sheet"] == "Feb" and o.get("cell") == "A1")["value"] = "Management accounts Jan 2026"
+    c = _checks(_forge(tmp_path, plan, "moved", jan_on_feb))["historical_provenance"]
+    assert c.status == "fail" and any(i.startswith("Feb!A1") for i in c.items), c.items
+
+
+def _labelled(d, labels, period):
+    """A small sales table under period labels (one per row above it); the new period's sales arrive."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Sales"
+    for text in labels:
+        ws.append([text])
+    ws.append([])
+    ws.append(["Rep", "Sales"])
+    top = len(labels) + 3
+    for r in [("Jon", 112000), ("Maria", 95000), ("Li", 135000)]:
+        ws.append(list(r))
+    ws.append(["Total", f"=SUM(B{top}:B{top + 2})"])
+    wb.save(d / "ref.xlsx")
+    ironxl.learn(d / "ref.xlsx", out=d / "b.ixl")
+    (d / "d.csv").write_text("Rep,Sales\nJon,104500\nMaria,126000\nLi,70500\n")
+    plan = ironxl.plan(d / "b.ixl", [d / "d.csv"], period=period)
+    _ready(plan)
+    assert len(plan._bundle.blueprint.period.cells) == len(labels), plan._bundle.blueprint.period.cells
+
+    def relabel(texts):
+        def mutate(ops):
+            ops[:] = [o for o in ops if not (o.get("col") == 1 and o.get("row", 99) <= len(labels))]
+            ops.extend({"op": "set_value", "sheet": "Sales", "row": i, "col": 1, "cell": f"A{i}", "value": t,
+                        "type": "text", "reason": "period"} for i, t in enumerate(texts, 1))
+        return mutate
+    return plan, relabel
+
+
+@pytest.mark.parametrize("labels,period,texts,status", [
+    (["Sales Q4 2025", "Compared with Q3 2025"], "Q1 2026", ["Sales Q1 2026", "Compared with Q4 2025"], "pass"),
+    (["Sales Q4 2025", "Compared with Q3 2025"], "Q1 2026", ["Sales Q4 2026", "Compared with Q3 2026"], "fail"),
+    (["Sales Oct 2025", "Sales Nov 2025", "Sales Dec 2025"], "Q1 2026",
+     ["Sales Jan 2026", "Sales Feb 2026", "Sales Mar 2026"], "pass"),
+    (["Sales Oct 2025", "Sales Nov 2025", "Sales Dec 2025"], "Q1 2026",
+     ["Sales Oct 2026", "Sales Nov 2026", "Sales Dec 2026"], "fail"),
+    (["Sales Q4 2025", "Compared with Q3 2025"], "Jan 2026", ["Sales Q4 2025", "Compared with Q3 2025"], "warn"),
+    (["Sales Q4 2025", "Compared with Q3 2025"], "Jan 2026", ["Sales Q1 2026", "Compared with Q4 2025"], "fail"),
+    (["Sales Nov 2025", "Sales Dec 2025"], "Mar 2026", ["Sales Feb 2026", "Sales Mar 2026"], "pass"),
+    (["Sales Q4 2025", "Sales Q3 2025", "Budget FY2025"], "Q1 2026",       # a year outside its quarters: no step
+     ["Sales Q1 2026", "Sales Q4 2025", "Budget FY2025"], "warn"),
+    (["Sales Q4 2025", "Sales Q3 2025", "Budget FY2025"], "Q1 2026",
+     ["Sales Q1 2026", "Sales Q4 2025", "Budget FY2026"], "fail")])
+def test_a_series_of_period_labels_moves_by_the_plans_step(tmp_path, labels, period, texts, status):
+    plan, relabel = _labelled(tmp_path, labels, period)
+    c = _checks(_forge(tmp_path, plan, "s", relabel(texts)))["historical_provenance"]
+    assert c.status == status, c.items
+
+
+def test_a_comparative_rate_column_mixing_percent_and_zero_is_read_as_the_plan_reads_it(tmp_path):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Rates"
+    ws["A1"] = "Margin by line FY2025"
+    ws.append([])
+    ws.append(["Line", "Margin", "FY2024"])
+    for i, (line, a, h) in enumerate([("Retail", 0.12, 0.1), ("Online", 0.0, 0.05), ("Trade", 0.08, 0.07)], 4):
+        ws.append([line, a, h])
+        ws.cell(i, 2).number_format = ws.cell(i, 3).number_format = "0%"
+    wb.save(tmp_path / "ref.xlsx")
+    rid = ironxl.learn(tmp_path / "ref.xlsx", out=tmp_path / "b.ixl").blueprint.regions[0].id
+    ironxl.amend(tmp_path / "b.ixl", {"historical": {f"{rid}:fy2024": {"policy": "rollforward"}}})
+    (tmp_path / "a26.csv").write_text("Line,Margin\nRetail,13%\nOnline,2%\nTrade,9%\n")
+    (tmp_path / "a25.csv").write_text("Line,Margin\nRetail,12%\nOnline,0\nTrade,8%\n")    # a bare 0 among '%'
+    plan = ironxl.plan(tmp_path / "b.ixl", [tmp_path / "a26.csv"], period="2026",
+                       history={"2025": [tmp_path / "a25.csv"]})
+    assert any(o.get("provenance", {}).get("table", "").startswith("a25") for o in plan.operations), \
+        [e.message for e in plan.exceptions]
+    _ready(plan)
+    c = _checks(_forge(tmp_path, plan, "rates", lambda ops: None))["historical_provenance"]
+    assert c.status == "pass", c.items
+
+
+def _tiered(d, sales):
+    """Commission by attainment tier (INDEX/MATCH on the tier table, approximate); this period's sales arrive."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Commission"
+    ws["A1"] = "Sales commission FY2025"
+    ws.append(["Rep", "Quota", "Sales", "Attainment", "Rate", "Commission"])
+    for i, (rep, q, x) in enumerate([("Jon", 100000, 112000), ("Li", 90000, 135000), ("Sam", 110000, 99000)], 3):
+        ws.append([rep, q, x, f"=C{i}/B{i}", f"=INDEX(Tiers!$B$3:$B$5,MATCH(D{i},Tiers!$A$3:$A$5,1))",
+                   f"=C{i}*E{i}"])
+    ws.append(["Total", "=SUM(B3:B5)", "=SUM(C3:C5)", None, None, "=SUM(F3:F5)"])
+    t = wb.create_sheet("Tiers")
+    t["A1"] = "Tiers"
+    t.append(["From", "Rate"])
+    for row in [(0, 0), (0.8, 0.03), (1, 0.05)]:
+        t.append(list(row))
+    wb.save(d / "ref.xlsx")
+    ironxl.learn(d / "ref.xlsx", out=d / "b.ixl")
+    (d / "d.csv").write_text("Rep,Quota,Sales\n" + "".join(f"{r},{q},{x}\n" for r, q, x in sales))
+    plan = ironxl.plan(d / "b.ixl", [d / "d.csv"], period="2026")
+    _ready(plan)
+    return plan
+
+
+def test_an_error_this_periods_data_produces_is_left_for_review(tmp_path):
+    plan = _tiered(tmp_path, [("Jon", 100000, 104500), ("Li", 90000, -2000), ("Sam", 110000, 88000)])
+    rep = _forge(tmp_path, plan, "neg", lambda ops: None, backends=["formulas"])
+    c = _checks(rep)["new_errors"]
+    assert c.status == "warn" and "Commission!E4 evaluates to #N/A from this period's data; check the data or the " \
+        "formula" in c.items, (c.status, c.items)
+    assert rep.status == "review_required", rep.human()
+
+
+def test_a_stored_error_the_engine_does_not_reproduce_fails(tmp_path):
+    from ironxl.ir.plan_integrity import seal
+    plan = _tiered(tmp_path, [("Jon", 100000, 104500), ("Li", 90000, 70500), ("Sam", 110000, 88000)])
+    assert _sound(_forge(tmp_path, plan, "ok", lambda ops: None))
+    seal(plan)
+    src, out = zipfile.ZipFile(tmp_path / "ok.xlsx"), zipfile.ZipFile(tmp_path / "forged.xlsx", "w")
+    for i in src.infolist():                 # Li's rate stored as #N/A, though its inputs compute 0
+        data = src.read(i)
+        if i.filename.endswith("sheet1.xml"):
+            data = re.sub(rb'<c r="E4"([^>]*?)(?: t="[a-z]+")?>(<f>[^<]*</f>)<v>[^<]*</v>', rb'<c r="E4"\1 t="e">\2<v>#N/A</v>',
+                          data)
+            assert b"#N/A" in data
+        out.writestr(i, data)
+    src.close()
+    out.close()
+    c = _checks(ironxl.verify(tmp_path / "forged.xlsx", plan=plan, backends=["formulas"]))["new_errors"]
+    assert c.status == "fail" and any(i.startswith("Commission!E4: evaluates to #N/A") for i in c.items), c.items
+
+
+@pytest.mark.parametrize("by_name,approved", [(True, False), (False, False), (True, True)])
+def test_a_name_written_in_another_spelling_than_the_source_is_review_where_formulas_read_it(tmp_path, by_name,
+                                                                                            approved):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Orders"
+    ws["A1"] = "Open orders December 2025"
+    ws.append(["Order", "Customer", "Qty", "Unit Price", "Line Total"])
+    for o in [("SO-1001", "Harbor Co", 10, 25.0), ("SO-1002", "Pine & Co", 4, 120.0), ("SO-1003", "Quill Ltd", 25, 8.5),
+              ("SO-1004", "Harbor Co", 2, 499.0)]:
+        ws.append(list(o) + ["=Orders[[#This Row],[Qty]]*Orders[[#This Row],[Unit Price]]"])
+    t = Table(displayName="Orders", ref="A2:E6")
+    t.tableStyleInfo = TableStyleInfo(name="TableStyleMedium2", showRowStripes=True)
+    ws.add_table(t)
+    s = wb.create_sheet("Summary")
+    s["A1"], s["B3"] = "Order book summary", "=SUM(Orders[Line Total])"
+    if by_name:
+        s["B5"] = '=SUMIFS(Orders[Line Total],Orders[Customer],"Harbor Co")'
+    wb.save(tmp_path / "ref.xlsx")
+    ironxl.learn(tmp_path / "ref.xlsx", out=tmp_path / "b.ixl")
+    rid = ironxl.inspect(tmp_path / "b.ixl")["regions"][0]["id"]
+    ironxl.amend(tmp_path / "b.ixl", {"table_bindings": {rid: "d"}, "region_policies": {rid: {
+        "expansion": "authorized", "absence": "remove"} | ({"reclassify": {"SO-1103": "Harbor Co"}} if approved
+                                                           else {})}})      # the reviewer approved that spelling
+    (tmp_path / "d.csv").write_text("Order,Customer,Qty,Unit Price\nSO-1003,Quill Ltd,25,8.50\n"
+                                    "SO-1101,Harbor Co,12,26\nSO-1103,Harbor Co.,3,499\n")
+    plan = ironxl.plan(tmp_path / "b.ixl", [tmp_path / "d.csv"], period="Dec 2026")
+    _ready(plan)
+
+    def folded(ops):          # the source's 'Harbor Co.' written in the workbook's spelling
+        row = next(o["row"] for o in ops if o["op"] == "set_value" and o["col"] == 1 and o["value"] == "SO-1103")
+        next(o for o in ops if o["op"] == "set_value" and o["row"] == row and o["col"] == 2)["value"] = "Harbor Co"
+    c = _checks(_forge(tmp_path, plan, "folded", folded))["planned_values"]
+    hit = [i for i in c.items if "written 'Harbor Co' where the source reads 'Harbor Co.'" in i]
+    assert (c.status, len(hit)) == (("warn", 1) if by_name and not approved else ("pass", 0)), c.items
+    assert all("Summary!B5 reads that column by name" in i for i in hit), hit
+
+
+def test_a_label_read_by_name_through_a_table_column_keeps_its_name(tmp_path):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "TB"
+    ws["A1"] = "Trial balance FY2025"
+    ws.append([])
+    ws.append(["Code", "Account", "Balance"])
+    rows = [("4000", "Sales", 900000), ("4100", "Services", 210000), ("6000", "Salaries", 150000),
+            ("6100", "Rent", 40000)]
+    for r in rows:
+        ws.append(list(r))
+    t = Table(displayName="Ledger", ref="A3:C7")
+    t.tableStyleInfo = TableStyleInfo(name="TableStyleMedium2", showRowStripes=True)
+    ws.add_table(t)
+    s = wb.create_sheet("Summary")
+    s["A1"], s["B3"] = "Summary FY2025", '=SUMIFS(Ledger[Balance],Ledger[Account],"Rent")'
+    wb.save(tmp_path / "ref.xlsx")
+    ironxl.learn(tmp_path / "ref.xlsx", out=tmp_path / "b.ixl")
+    (tmp_path / "d.csv").write_text("Code,Account,Balance\n" + "".join(f"{c},{a},{v + 1}\n" for c, a, v in rows))
+    plan = ironxl.plan(tmp_path / "b.ixl", [tmp_path / "d.csv"], period="2026")
+    _ready(plan)
+
+    def rename(ops):
+        ops.append({"op": "set_value", "sheet": "TB", "row": 7, "col": 2, "cell": "B7", "value": "Office rent",
+                    "type": "text", "reason": "name in the data"})
+    c = _checks(_forge(tmp_path, plan, "renamed", rename))["placement"]
+    assert c.status == "fail" and any("look 'Rent' up by name; it is gone" in i for i in c.items), c.items
+
+
+@pytest.mark.parametrize("readers", ["every", "some", "untold"])
+def test_a_new_category_needs_a_line_where_the_readers_break_down_every_category(tmp_path, readers):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Orders"
+    ws["A1"] = "Open orders FY2025"
+    ws.append(["Order", "Customer", "Value"])
+    for o in [("SO-1001", "Harbor Co", 250), ("SO-1002", "Pine & Co", 480), ("SO-1003", "Quill Ltd", 212),
+              ("SO-1004", "Harbor Co", 998)]:
+        ws.append(list(o))
+    ws.append(["Total", None, "=SUM(C3:C6)"])
+    s = wb.create_sheet("Summary")
+    s["A1"] = "Order book summary"
+    names = ["Harbor Co", "Pine & Co", "Quill Ltd"] if readers == "every" else ["Harbor Co"]
+    for i, name in enumerate(names, 3):      # untold: a criterion computed, its value not stored
+        s[f"A{i}"], s[f"B{i}"] = "=Orders!B3" if readers == "untold" else name, \
+            f"=SUMIFS(Orders!$C$3:$C$6,Orders!$B$3:$B$6,A{i})"
+    wb.save(tmp_path / "ref.xlsx")
+    ironxl.learn(tmp_path / "ref.xlsx", out=tmp_path / "b.ixl")
+    rid = ironxl.inspect(tmp_path / "b.ixl")["regions"][0]["id"]
+    ironxl.amend(tmp_path / "b.ixl", {"table_bindings": {rid: "d"},
+                                      "region_policies": {rid: {"expansion": "authorized", "absence": "remove"}}})
+    (tmp_path / "d.csv").write_text("Order,Customer,Value\nSO-1003,Quill Ltd,212\nSO-1101,Harbor Co,312\n"
+                                    "SO-1104,Pine & Co,708\n")
+    plan = ironxl.plan(tmp_path / "b.ixl", [tmp_path / "d.csv"], period="2026")
+    _ready(plan)
+
+    def northwind(ops):       # a new record's category written as one the summary has no line for
+        row = next(o["row"] for o in ops if o["op"] == "set_value" and o["col"] == 1 and o["value"] == "SO-1101")
+        next(o for o in ops if o["op"] == "set_value" and o["row"] == row and o["col"] == 2)["value"] = "Northwind"
+    c = _checks(_forge(tmp_path, plan, "nw", northwind))["placement"]
+    hit = [i for i in c.items if "new category 'Northwind'" in i]
+    assert len(hit) == (0 if readers == "some" else 1), c.items

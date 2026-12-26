@@ -28,6 +28,7 @@ from ..adapters.package import NS, SafePackage, serialize_xml
 from ..errors import UnsupportedOperationError
 from ..inventory.cells import array_bounds
 from ..formulas import tokenizer as T
+from ..formulas.engine_form import table_from_xml
 from ..formulas.evaluator import (Cell, CircularReference, Evaluator, ExcelError, Unverifiable)
 from ..formulas.graph import UNREPEATABLE_FUNCS, DependencyGraph, analyse_formula
 from ..formulas.references import (MAX_COL, MAX_ROW, ambiguous_sheet_names, cell_name, idx_to_col, parse_ref,
@@ -1352,6 +1353,11 @@ class PatchedSource:
 
     def used_bounds(self, sheet):
         return self._bounds.get(sheet, (0, 0))
+
+    def table_defs(self):
+        """Tables as the patched parts now define them (read each time: edits move them)."""
+        return {t.name.upper(): t for s in self.p.worksheet_names() for t in
+                (table_from_xml(s, self.p.tree(part)) for part in self.p.sheet_rel_parts(s, _REL_TABLE))}
 
 
 def _group_analysis(src: PatchedSource, sheet: str, si: str):

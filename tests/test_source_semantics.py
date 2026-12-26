@@ -158,8 +158,8 @@ def test_csv_encodings(tmp_path):
     (tmp_path / "u16.csv").write_text("account,amount\nCafé,100\n", encoding="utf-16")
     assert load_tables([tmp_path / "u16.csv"])[0].rows == [{"account": "Café", "amount": "100"}]
     (tmp_path / "cp.csv").write_bytes("account,amount\nCafé,100\n".encode("cp1252"))
-    with pytest.raises(InvalidInputError, match="UTF-8"):
-        load_tables([tmp_path / "cp.csv"])
+    t = load_tables([tmp_path / "cp.csv"])[0]          # not UTF-8: cp1252, said so
+    assert t.rows == [{"account": "Café", "amount": "100"}] and t.encoding == "cp1252"
 
 
 def _xlsx(path, rows, dimension=None):
@@ -386,13 +386,14 @@ def _pct_plan(tmp_path, margins):
     return p, [o.get("value") for o in p.operations if o["op"] == "set_value" and o["cell"][0] == "C"]
 
 
-@pytest.mark.parametrize("margins,want", [(["12.5", "13", "9"], [None] * 3), (["12.5%", "13", "9%"], [None] * 3),
+@pytest.mark.parametrize("margins,want", [(["12.5", "13", "9"], [None] * 3),
+                                          (["12.5%", "13", "9%"], ["0.125", None, "0.09"]),   # each on its own
                                           (["12.5%", "13%", "9%"], ["0.125", "0.13", "0.09"]),
                                           (["0.125", "0.13", "0.09"], ["0.125", "0.13", "0.09"])])
 def test_percent_values_are_read_only_when_unambiguous(tmp_path, margins, want):
     p, vals = _pct_plan(tmp_path, margins)
-    assert vals == want and (p.status == "ready") == (want[0] is not None)
-    assert (column_rules(None, margins, percent=True)[0] is False) == (want[0] is None)
+    assert vals == want and (p.status == "ready") == (None not in want)
+    assert (column_rules(None, margins, percent=True)[0] is False) == (None in want)
 
 
 def test_dot_thousands_need_a_decimal_point_elsewhere_in_the_column(tmp_path):
@@ -1904,11 +1905,11 @@ def test_expansion_is_not_proposed_where_the_writer_could_not_add_the_row(tmp_pa
 def test_a_header_only_source_is_zero_records_and_absence_zero_verifies(tmp_path):
     rows = [["Deposits in transit December 2025"], [], ["Deposit ref", "Description", "Amount"],
             ["DEP-1230", "Cash", 120.5], ["DEP-1231", "Card", 80], ["Total", None, "=SUM(C4:C5)"]]
-    _book(tmp_path, rows, [["Deposit ref", "Description", "Amount"]])
+    _book(tmp_path, rows, [["Deposit ref", "Description", "Amount"]], period="Dec 2026")
     assert next(iter(read_source(tmp_path / "w.csv").values())) == []
     rid = ironxl.inspect(tmp_path / "w.ixl")["regions"][0]["id"]
     ironxl.amend(tmp_path / "w.ixl", {"region_policies": {rid: {"absence": "zero", "empty": "allowed"}}})
-    p = ironxl.plan(tmp_path / "w.ixl", [tmp_path / "w.csv"], period="2026")
+    p = ironxl.plan(tmp_path / "w.ixl", [tmp_path / "w.csv"], period="Dec 2026")
     assert p.status == "ready", [e.message for e in p.exceptions]
     rec = next(c for c in ironxl.verify(ironxl.recreate(p, tmp_path / "o.xlsx")).checks
                if c.id == "source_reconciliation")
@@ -2012,16 +2013,16 @@ def test_last_periods_distinctive_values_again_are_questioned_though_a_record_ca
 def test_a_source_of_no_records_needs_its_empty_approved(tmp_path):
     rows = [["Deposits in transit December 2025"], [], ["Deposit ref", "Description", "Amount"],
             ["DEP-1230", "Cash", 120.5], ["DEP-1231", "Card", 80], ["Total", None, "=SUM(C4:C5)"]]
-    _book(tmp_path, rows, [["Deposit ref", "Description", "Amount"]])
+    _book(tmp_path, rows, [["Deposit ref", "Description", "Amount"]], period="Dec 2026")
     rid = ironxl.inspect(tmp_path / "w.ixl")["regions"][0]["id"]
     ironxl.amend(tmp_path / "w.ixl", {"region_policies": {rid: {"absence": "zero"}}})
-    p = ironxl.plan(tmp_path / "w.ixl", [tmp_path / "w.csv"], period="2026")
+    p = ironxl.plan(tmp_path / "w.ixl", [tmp_path / "w.csv"], period="Dec 2026")
     e = next(e for e in p.exceptions if e.id == f"empty-{rid}")
     assert p.status == "review" and e.proposal == {"rule": "region_policies.empty", "region": rid, "empty": "allowed"}
     rec = _forged(tmp_path, p, lambda ops, pl: _ready(pl))
     assert rec.status == "fail" and any("no records" in i for i in rec.items), rec.items
     ironxl.amend(tmp_path / "w.ixl", {"region_policies": {rid: {"absence": "zero", "empty": "allowed"}}})
-    p = ironxl.plan(tmp_path / "w.ixl", [tmp_path / "w.csv"], period="2026")
+    p = ironxl.plan(tmp_path / "w.ixl", [tmp_path / "w.csv"], period="Dec 2026")
     assert p.status == "ready" and ironxl.verify(ironxl.recreate(p, tmp_path / "o.xlsx")).status == "verified"
 
 
@@ -2062,3 +2063,213 @@ def test_a_record_of_no_identity_is_not_read_by_the_format_of_a_reference_row_of
     rec = _forged(tmp_path, p, lambda ops, pl: _ready(pl))
     assert rec.status == "fail" and any("'Growth'" in i for i in rec.items) and not any(
         "C4" in i for i in rec.items), rec.items
+
+
+def test_a_quarter_or_month_workbook_rolls_to_the_quarter_or_month_given_and_never_only_its_year(tmp_path):
+    from ironxl.infer.periods import parse_period
+    assert [parse_period(t) for t in ("FY2026", "FY26", "2026Q1", "Q1-26", "December 2026", "Dec-26", "12/2026",
+                                      "H1 2026", "31 December 2026")] \
+        == [(2026, "year", 0), (2026, "year", 0), (2026, "quarter", 1), (2026, "quarter", 1), (2026, "month", 12),
+            (2026, "month", 12), (2026, "month", 12), None, None]
+    data = [["Account", "Amount"], ["Rent", 11], ["Travel", 21]]
+
+    def run(title, period, more=()):
+        return _book(tmp_path, [[title], *more, [], ["Account", "Amount"], ["Rent", 10], ["Travel", 20]], data,
+                     period=period)
+    for title, period, want in (("Sales Q4 2025", "Q1 2026", "Sales Q1 2026"),
+                                ("Sales 2026-Q1", "Q2 2026", "Sales 2026-Q2"),
+                                ("Sales December 2025", "Jan 2026", "Sales January 2026"),
+                                ("Sales DEC-25", "2026-01", "Sales JAN-26"),
+                                ("Sales FY2025", "FY2026", "Sales FY2026"),
+                                ("Sales FY2025", "Q1 2026", "Sales FY2026"),      # a year label: its year only
+                                ("Staff at 31 December 2025", "2026", "Staff at 31 December 2026")):     # a date
+        p, vals = run(title, period)
+        assert p.status == "ready" and vals["A1"] == want, (title, vals.get("A1"), [e.message for e in p.exceptions])
+    for title, period, why in (("Sales Q4 2025", "2026", "give the period as e.g. 'Q1 2026'"),
+                               ("Sales December 2025", "Q1 2026", "give the period as e.g. 'Jan 2026'"),
+                               ("Sales Q4 2025", "H1 2026", "not a year, quarter or month")):
+        p, vals = run(title, period)
+        assert "A1" not in vals and any(why in e.message for e in p.exceptions if e.severity == "review"), (
+            title, period, [e.message for e in p.exceptions])
+    p, vals = run("Sales Q4 2025", "Q1 2026", [["Compared with Q4 2024"]])      # the same quarter a year before
+    assert vals["A2"] == "Compared with Q1 2025", [e.message for e in p.exceptions]
+    p, vals = run("Sales Q4 2025", "Q1 2026", [["Compared with Q3 2025"]])      # a series: shifted by one quarter
+    assert (vals["A1"], vals["A2"]) == ("Sales Q1 2026", "Compared with Q4 2025"), [e.message for e in p.exceptions]
+
+
+def test_a_current_source_named_for_another_quarter_or_month_is_not_current(tmp_path):
+    data = [["Account", "Amount"], ["Rent", 11], ["Travel", 21]]
+    for title, fn, given, other in (("Sales Q4 2025", "sales_q1_2026.csv", "Q1 2026", "Q2 2026"),
+                                    ("AP December 2025", "ap_dec2026.csv", "Dec 2026", "Nov 2026")):
+        _book(tmp_path, [[title], [], ["Account", "Amount"], ["Rent", 10], ["Travel", 20]], data)
+        p = ironxl.plan(tmp_path / "w.ixl", [G.write_csv(tmp_path / fn, data[0], data[1:])], period=given)
+        assert p.status == "ready", [e.message for e in p.exceptions]
+        assert _forged(tmp_path, p, lambda ops, pl: None).status == "pass"
+
+        def moved(ops, pl, other=other):
+            pl.params = dict(pl.params, period=other)
+        rec = _forged(tmp_path, p, moved)
+        assert rec.status == "fail" and any(f"is for {given} but is used as {other}" in i for i in rec.items), rec.items
+
+
+def test_a_table_named_for_one_sheet_must_not_feed_another(tmp_path):
+    wb = Workbook()
+    for i, m in enumerate(("Jan", "Feb", "Mar")):
+        ws = wb.active if i == 0 else wb.create_sheet()
+        ws.title = m
+        for r in [[f"Management accounts {m} 2025"], ["Account", "Amount"], ["Revenue", 80 + i], ["Rent", -6 - i],
+                  ["Net profit", "=SUM(B3:B4)"]]:
+            ws.append(r)
+    wb.save(tmp_path / "w.xlsx")
+    ironxl.learn(tmp_path / "w.xlsx", out=tmp_path / "w.ixl")
+    rid = {g["sheet"]: g["id"] for g in ironxl.inspect(tmp_path / "w.ixl")["regions"]}
+    srcs = [G.write_csv(tmp_path / f"tb_{m}_2026.csv", ["Account", "Amount"], [["Revenue", 90 + i], ["Rent", -7 - i]])
+            for i, m in enumerate(("jan", "feb", "mar"))]
+    ironxl.amend(tmp_path / "w.ixl", {"table_bindings": {rid["Jan"]: "tb_jan_2026", rid["Feb"]: "tb_feb_2026",
+                                                         rid["Mar"]: "tb_mar_2026"}})
+    p = ironxl.plan(tmp_path / "w.ixl", srcs, period="2026")
+    assert p.status == "ready" and _forged(tmp_path, p, lambda ops, pl: None).status == "pass"
+    ironxl.amend(tmp_path / "w.ixl", {"table_bindings": {rid["Jan"]: "tb_mar_2026", rid["Mar"]: "tb_jan_2026"}})
+    p = ironxl.plan(tmp_path / "w.ixl", srcs, period="2026")
+    rec = _forged(tmp_path, p, lambda ops, pl: _ready(pl))
+    assert rec.status == "fail" and "table 'tb_jan_2026' is named for sheet 'Jan' but feeds 'Mar'" in rec.items, \
+        rec.items
+
+
+def test_a_field_headed_by_a_date_takes_no_column_of_another_date(tmp_path):
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["Cash flow forecast 2026"])
+    ws.append([])
+    ws.append(["Line", dt.datetime(2026, 1, 5), dt.datetime(2026, 1, 12)])
+    for r in (["Receipts", 100, 110], ["Payroll", -50, -55]):
+        ws.append(r)
+    wb.save(tmp_path / "w.xlsx")
+    ironxl.learn(tmp_path / "w.xlsx", out=tmp_path / "w.ixl")
+    g = ironxl.inspect(tmp_path / "w.ixl")["regions"][0]
+    cols = [f["id"] for f in g["fields"] if f["role"] == "input"]
+    for days, ok in ((("2026-01-05", "2026-01-12"), True), (("2026-04-06", "2026-04-13"), False)):
+        ironxl.amend(tmp_path / "w.ixl", {"field_bindings": {g["id"]: dict(zip(cols, days))}})
+        src = G.write_csv(tmp_path / "w.csv", ["Line", *days], [["Receipts", 120, 130], ["Payroll", -60, -65]])
+        p = ironxl.plan(tmp_path / "w.ixl", [src], period="2026")
+        rec = _forged(tmp_path, p, lambda ops, pl: _ready(pl))
+        assert (rec.status == "pass") if ok else (rec.status == "fail" and any(
+            "column '2026-04-06' is dated 2026-04-06, the field it feeds 2026-01-05" in i for i in rec.items)), (
+            days, rec.items, [e.message for e in p.exceptions])
+
+
+def test_with_history_given_the_comparative_of_a_formula_total_says_history_holds_no_totals(tmp_path):
+    wb = Workbook()
+    for r in [["Funds FY2025"], [], ["Line", "Unrestricted", "Restricted", "Total 2025", "Total 2024"],
+              ["Grants", 10, 20, "=B4+C4", 25], ["Donations", 5, 1, "=B5+C5", 7]]:
+        wb.active.append(r)
+    wb.save(tmp_path / "w.xlsx")
+    ironxl.learn(tmp_path / "w.xlsx", out=tmp_path / "w.ixl")
+    rid = ironxl.inspect(tmp_path / "w.ixl")["regions"][0]["id"]
+    ironxl.amend(tmp_path / "w.ixl", {"historical": {f"{rid}:total_2024": {"policy": "rollforward"}}})
+    head = ["Line", "Unrestricted", "Restricted"]
+    cur = G.write_csv(tmp_path / "funds_2026.csv", head, [["Grants", 11, 21], ["Donations", 6, 2]])
+    his = G.write_csv(tmp_path / "funds_2025.csv", head, [["Grants", 10, 20], ["Donations", 5, 1]])
+    for history, says, proposal in ((None, "supply it with history", {"supply_history": "2025"}),
+                                    ({"2025": [his]}, "'Total 2025' is a formula total, and history supplies data",
+                                     None)):
+        p = ironxl.plan(tmp_path / "w.ixl", [cur], period="2026", history=history)
+        e = next(e for e in p.exceptions if e.id == f"hist-missing-{rid}-total_2024")
+        assert p.status == "review" and says in e.message and e.proposal == proposal, (e.message, e.proposal)
+
+
+def test_the_opening_input_of_a_region_nothing_feeds_is_a_kept_constant_under_a_rolled_title(tmp_path):
+    wb = Workbook()
+    for r in [["Cash forecast FY2025"], [], ["Line", "W1", "W2", "W3"], ["Opening cash", 100, "=B8", "=C8"],
+              ["Receipts", 50, 60, 70], ["Payments", -20, -30, -40], ["Net", "=SUM(B5:B6)", "=SUM(C5:C6)", "=SUM(D5:D6)"],
+              ["Closing", "=B4+B7", "=C4+C7", "=D4+D7"]]:
+        wb.active.append(r)
+    wb.save(tmp_path / "w.xlsx")
+    ironxl.learn(tmp_path / "w.xlsx", out=tmp_path / "w.ixl")
+    cur = G.write_csv(tmp_path / "cash_2026.csv", ["Line", "W1", "W2", "W3"],
+                      [["Receipts", 55, 65, 75], ["Payments", -25, -35, -45]])
+    p = ironxl.plan(tmp_path / "w.ixl", [cur], period="2026")
+    e = next(e for e in p.exceptions if e.kind == "stale_constant")
+    assert p.status == "review" and e.refs == ["Sheet!B4"] and e.proposal == {
+        "rule": "role_overrides", "role_overrides": {"Sheet!B4": "assumption"}}, [x.message for x in p.exceptions]
+
+
+def test_a_pack_of_month_sheets_rolls_its_years_and_keeps_its_quarters_and_months(tmp_path):
+    wb = Workbook()
+    wb.active.title = "Jan"
+    for m in ("Jan", "Feb", "Mar"):
+        ws = wb[m] if m == "Jan" else wb.create_sheet(m)
+        for r in [[f"Management accounts {m} 2025"], [], ["Account", "Amount"], ["Rent", 10], ["Travel", 20]]:
+            ws.append(r)
+    wb.create_sheet("Summary")["A1"] = "Q1 2025 summary"
+    wb.save(tmp_path / "w.xlsx")
+    ironxl.learn(tmp_path / "w.xlsx", out=tmp_path / "w.ixl")
+    files = [G.write_csv(tmp_path / f"tb_{m.lower()}_2026.csv", ["Account", "Amount"], [["Rent", 11], ["Travel", 21]])
+             for m in ("Jan", "Feb", "Mar")]
+    p = ironxl.plan(tmp_path / "w.ixl", files, period="2026")
+    got = {o["sheet"]: o["value"] for o in p.operations if o["op"] == "set_value" and o["cell"] == "A1"}
+    assert got == {"Jan": "Management accounts Jan 2026", "Feb": "Management accounts Feb 2026",
+                   "Mar": "Management accounts Mar 2026", "Summary": "Q1 2026 summary"}, [
+        e.message for e in p.exceptions]
+
+
+def test_one_review_for_an_unreadable_column_and_the_absence_proposal_names_its_options(tmp_path):
+    wb = Workbook()
+    for r in [["KPIs FY2025"], [], ["Region", "Revenue", "Margin"], ["North", 1000, 0.1], ["South", 2000, 0.2],
+              ["East", 3000, 0.3]]:
+        wb.active.append(r)
+    for r in (4, 5, 6):
+        wb.active.cell(r, 3).number_format = "0.0%"
+    wb.save(tmp_path / "k.xlsx")
+    ironxl.learn(tmp_path / "k.xlsx", out=tmp_path / "k.ixl")
+    src = G.write_csv(tmp_path / "k.csv", ["region", "revenue", "margin"], [["North", 1, "12.5"], ["South", 2, "13"]])
+    p = ironxl.plan(tmp_path / "k.ixl", [src], period="2026")
+    kinds = [e.id.split("-")[0] for e in p.exceptions if e.kind == "invalid_value"]
+    assert kinds == ["unclear"], [e.message for e in p.exceptions]
+    e = next(e for e in p.exceptions if e.kind == "missing_input")
+    assert e.proposal == {"supply": "East", "or_rule": "region_policies.absence", "region": e.region_id,
+                          "options": ["carryforward", "remove", "zero"]}
+
+
+def test_the_independent_reading_takes_cp1252_mixed_percents_by_value_and_periods_at_their_grain(tmp_path):
+    from ironxl.verify.sources import as_period, column_rules, other_period, read_source, sub_periods, to_decimal
+    (tmp_path / "cp.csv").write_bytes("account,amount\nCafé,100\n".encode("cp1252"))
+    assert [r for _l, r in read_source(tmp_path / "cp.csv")["cp"]] == [{"account": "Café", "amount": "100"}]
+    (tmp_path / "bad.csv").write_bytes(b"account,amount\nCaf\x81,100\n")       # undefined in cp1252: refused
+    with pytest.raises(ValueError):
+        read_source(tmp_path / "bad.csv")
+    vals = ["12.5%", "0", "0.4", None]
+    rule = column_rules(None, vals, percent=True, by_value=True)
+    assert column_rules(None, vals, percent=True)[0] is False and [to_decimal(v, *rule) for v in vals] == [
+        (Decimal("0.125"), True), (Decimal(0), True), (None, False), (None, True)]
+    assert as_period("FY26") == (2026, "year", 0)
+    q1, jan, apr = as_period("Q1 2026"), as_period("Jan 2026"), as_period("Apr 2026")
+    assert [other_period(g, sub_periods(n)) for g, n in ((q1, "tb_jan_2026"), (q1, "tb_apr_2026"),
+                                                          (q1, "sales_q2_2026"), (jan, "sales_q1_2026"),
+                                                          (apr, "sales_q1_2026"), (jan, "tb_jan_2026"))] == [
+        False, True, True, False, True, False]
+
+
+def test_a_series_shifts_by_the_plans_delta_in_each_labels_own_unit(tmp_path):
+    def book(titles, period):
+        wb = Workbook()
+        wb.active.title = titles[0][0]
+        for sheet, title in titles:
+            ws = wb[sheet] if sheet in wb.sheetnames else wb.create_sheet(sheet)
+            for r in [[title], [], ["Account", "Amount"], ["Rent", 10], ["Travel", 20]]:
+                ws.append(r)
+        wb.save(tmp_path / "w.xlsx")
+        ironxl.learn(tmp_path / "w.xlsx", out=tmp_path / "w.ixl")
+        files = [G.write_csv(tmp_path / f"tb_{sheet.lower()}.csv", ["Account", "Amount"], [["Rent", 11], ["Travel", 21]])
+                 for sheet, _t in titles]
+        p = ironxl.plan(tmp_path / "w.ixl", files, period=period)
+        return p, {o["sheet"]: o["value"] for o in p.operations if o["op"] == "set_value" and o["cell"] == "A1"}
+    # a month series under a quarter plan: the latest month (Dec 2025) is in Q4 2025, one quarter -> three months
+    p, got = book([("Oct", "Accounts Oct 2025"), ("Nov", "Accounts Nov 2025"), ("Dec", "Accounts Dec 2025")], "Q1 2026")
+    assert got == {"Oct": "Accounts Jan 2026", "Nov": "Accounts Feb 2026", "Dec": "Accounts Mar 2026"}, [
+        e.message for e in p.exceptions]
+    # a month series under a month plan, across the year end; and a quarter series under a month plan: not exact
+    p, got = book([("Nov", "Accounts Nov 2025"), ("Dec", "Accounts Dec 2025")], "Mar 2026")
+    assert got == {"Nov": "Accounts Feb 2026", "Dec": "Accounts Mar 2026"}, [e.message for e in p.exceptions]
+    p, got = book([("Q3", "Sales Q3 2025"), ("Q4", "Sales Q4 2025")], "Jan 2026")
+    assert got == {} and {e.id for e in p.exceptions if e.kind == "period"} >= {"relabel-Q3!A1", "relabel-Q4!A1"}

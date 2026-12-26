@@ -32,6 +32,7 @@ class Table:
     decimal_comma: bool = False     # ';'-delimited: the source likely writes decimals with ','
     stated: str = ""        # what the source says of all its values outside the columns (file name, title lines,
     #                         JSON metadata): the scale and currency of columns that state none of their own
+    encoding: str = ""      # 'cp1252': a CSV that is not UTF-8, read as Windows-1252
 
     def manifest(self) -> dict:
         return {"name": self.name, "source": self.source, "format": self.format, "sha256": self.sha256,
@@ -124,10 +125,18 @@ def _columns(p: Path, header: list, rows: list) -> list[str]:
 
 
 def _csv(p: Path, raw: bytes, digest: str, delim: str | None) -> Table:
+    utf16 = raw[:2] in (b"\xff\xfe", b"\xfe\xff")
+    encoding = ""
     try:
-        text = raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig")
+        text = raw.decode("utf-16" if utf16 else "utf-8-sig")
     except UnicodeDecodeError as exc:
-        raise InvalidInputError(f"{p.name}: not UTF-8 or UTF-16 text ({exc}); re-save it as UTF-8") from exc
+        try:        # not UTF-8: Excel's 'CSV' on Windows writes Windows-1252 ('£', 'é' as one byte each)
+            text, encoding = (None, "") if utf16 else (raw.decode("cp1252"), "cp1252")
+        except UnicodeDecodeError:
+            text = None
+        if text is None:
+            raise InvalidInputError(f"{p.name}: not UTF-8, UTF-16 or Windows-1252 text ({exc}); re-save it as "
+                                    "UTF-8") from exc
     if delim is None:
         try:
             delim = csv.Sniffer().sniff(text[:4096], delimiters=",;\t|").delimiter
@@ -140,7 +149,8 @@ def _csv(p: Path, raw: bytes, digest: str, delim: str | None) -> Table:
     h = _csv_header_row(rows)
     header = _columns(p, rows[h], rows[h + 1:])
     t = Table(p.stem, str(p), header, sha256=digest, format="csv" if delim != "\t" else "tsv",
-              decimal_comma=delim == ";", stated=_stated([p.stem] + [c for r in rows[:h] for c in r]))
+              decimal_comma=delim == ";", stated=_stated([p.stem] + [c for r in rows[:h] for c in r]),
+              encoding=encoding)
     for i, r in enumerate(rows[h + 1:], start=h + 2):
         if not any(cell.strip() for cell in r):
             continue

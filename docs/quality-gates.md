@@ -1,4 +1,4 @@
-# Quality gates: honest status (v0.13.0)
+# Quality gates: honest status (v0.14.0)
 
 The PRD's thresholds are *release acceptance targets*. This page reports what is measured today, on which fixtures,
 and what is not yet measured. Nothing here is a claim beyond the evidence listed. Per-capability evidence is in
@@ -35,7 +35,17 @@ v0.13.0, without and with Microsoft Excel joining every verification:
 | 20,000 (Excel) | 100,006 | 3.91–4.04 s | 4.66–4.79 s | 16.81–17.07 s | 12.00–12.04 s | 25.5–25.8 s | 389 + 568 MiB | verified |
 | 200,000 (Excel) | 1,000,006 | 48.97 s | 56.12 s | 156.72 s | 94.04 s | 261.8 s | 3,264 + 659 MiB | verified |
 
-Releasing the Excel worker's sheet objects before ending its COM session, tried this round, cost about 2 s per
+v0.14.0 was timed against v0.13.0 at 100k cells, alternating runs on the same machine while other applications kept
+it 40–75% busy. Both versions slowed equally:
+
+| Version | recreate+verify | total |
+|---|---:|---:|
+| v0.14.0 | 21.3–24.3 s | 35.4–37.6 s |
+| v0.13.0 | 21.5–22.0 s | 34.7–37.0 s |
+
+The tables above are the quiet-machine figures.
+
+Releasing the Excel worker's sheet objects before ending its COM session, tried in v0.13.0, cost about 2 s per
 verification with Excel (recreate+verify 19.5–19.6 s at 100k in three runs, against 16.9–19.0 s for v0.12.0 the
 same hour): Excel is already quitting, and each release waits on it. It was not kept.
 

@@ -107,6 +107,13 @@ ironxl ui            # local Learn / Recreate / Results app
 ironxl mcp           # MCP server on stdio
 ```
 
+`--period` is a year (`2026`, `FY2026`, `FY26`), a quarter (`Q1 2026`, `2026-Q1`, `2026Q1`, `Q1-26`) or a month
+(`Dec 2026`, `December 2026`, `Dec2026`, `Dec-26`, `2026-12`, `12/2026`).
+- **Matching grain:** give it at the grain of the workbook's own labels. A workbook titled "Sales commission Q4 2025"
+  needs a quarter. With a year it is left unchanged, for review.
+- **Series:** labels that form a series (one sheet per month, Q1–Q4 columns, "Jul 2024 - Jun 2025") move by the
+  period's step in their own unit.
+
 | Exit | Meaning |
 |---|---|
 | 0 | verified success (or command succeeded) |
