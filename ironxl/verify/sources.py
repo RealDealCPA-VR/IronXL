@@ -136,8 +136,9 @@ _PCT_WORD = re.compile(r"%|(?<![a-z])(?:per ?cent|pct)(?![a-z])", re.I)
 
 
 def points(f) -> bool:
-    """A field of percentage points: headed '%' (or 'percent', 'pct') but not %-formatted ('Rate (%)' holding 7.5)."""
-    return f.unit != "percent" and bool(_PCT_WORD.search(f.header or ""))
+    """A field of percentage points: headed '%' (or 'percent', 'pct') or showing a literal '%' ('0.00"%"', '0.00\\%'),
+    but not %-formatted ('Rate (%)' holding 7.5)."""
+    return f.unit != "percent" and bool(_PCT_WORD.search(f.header or "") or "%" in (f.number_format or ""))
 
 
 def said_percent(header, values) -> bool:
@@ -151,10 +152,10 @@ def column_rules(region_cur: str | None, values, semicolon: bool = False, percen
     on the column's values (None if unmarked); False (no value is readable) if the values mix currencies, mix '12%'
     with bare numbers, are dates as often as not (fewer: the dates alone are invalid), give a ``percent`` field
     bare numbers above 1 (unless the column ``header`` says '%': then all above 1 are percentage points, pts
-    'hundredths'; any at most 1, unreadable), or a field of
-    percentage points (``pts``) only bare fractions (0.075: 7.5 points, or 0.075?). Mark: 'eu' for a column of
-    decimal commas ('545.210,75'); ',' for a ';'-delimited file or a decimal comma ('1,5'); '.' if a value shows a
-    decimal point ('950.5') or ',' thousands; else None."""
+    'hundredths'; any at most 1, unreadable), or give a field of percentage points (``pts``) only bare fractions
+    (0.075: 7.5 points, or 0.075?). Mark: 'eu' for a column of decimal commas ('545.210,75'); ',' for a
+    ';'-delimited file or a decimal comma ('1,5'); '.' if a value shows a decimal point ('950.5') or ','
+    thousands; else None."""
     vals = [v.strip() if isinstance(v, str) else v for v in values if v not in (None, "")]
     strs = [v for v in vals if isinstance(v, str)]
     marked = {c for v in strs for c in _marks(v)}
@@ -166,7 +167,7 @@ def column_rules(region_cur: str | None, values, semicolon: bool = False, percen
     dated = sum(map(is_date, vals))
     unclear = len(marked) > 1 or (any(pct) and not all(pct)) or (dated and 2 * dated >= len(vals)) or \
         (percent and not any(pct) and (not all(big) if said else any(big))) or \
-        (pts is True and vals and not any(pct) and all(abs(to_decimal(v)[0] or 0) <= 1 for v in vals))
+        (pts is True and vals and not any(pct) and not any(big))
     bodies = [_body(v) for v in strs if v.lower() not in _BLANKS]
     if bodies and all(_EU.fullmatch(b) for b in bodies) and any(_EU_SURE.fullmatch(b) for b in bodies):
         mark = "eu"

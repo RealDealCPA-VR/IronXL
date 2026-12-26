@@ -84,8 +84,7 @@ def apply_operations(p: Patcher, operations: list[dict]) -> None:
         if kind == "insert_rows":
             exts = [Extension(**e) for e in op.get("extensions", [])]
             p.insert_rows(op["sheet"], op["at"], op["count"], op.get("exemplar_row"), exts)
-            for fill in early.get(i, ()):
-                apply_operations(p, [fill])
+            apply_operations(p, early.get(i, []))
         elif kind == "delete_rows":         # a run of deletions on one sheet is handed over whole, at its first
             if i and operations[i - 1]["op"] == "delete_rows" and operations[i - 1]["sheet"] == op["sheet"]:
                 continue

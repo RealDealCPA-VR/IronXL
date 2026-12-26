@@ -26,10 +26,8 @@ class _BadRequest(E.InvalidInputError):
     """The request itself is malformed (not JSON, a field missing or of the wrong type): HTTP 400."""
 
 
-def _field(req: dict, key: str, kind: type = str, required: bool = True):
-    """``req[key]`` checked to be a ``kind`` (a list: of names); None when absent and not required."""
-    if key not in req and not required:
-        return None
+def _field(req: dict, key: str, kind: type = str):
+    """``req[key]``, checked to be a ``kind`` (a list: of names)."""
     v = req.get(key)
     if not isinstance(v, kind) or kind is list and not all(isinstance(x, str) for x in v):
         raise _BadRequest(f"'{key}' must be " + ("a list of names" if kind is list else f"a {kind.__name__}"))
@@ -180,7 +178,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise
             return {"blueprint": out.name, "inspect": api.inspect(b)}
         if path == "/api/plan":
-            hist = _field(req, "history", dict, required=False) or {}         # {"2025": ["tb_2025.csv"]}
+            hist = _field(req, "history", dict) if "history" in req else {}     # {"2025": ["tb_2025.csv"]}
             bp, data = W(_field(req, "blueprint")), [W(d) for d in _field(req, "data", list)]
             history = {y: [W(f) for f in _field(hist, y, list)] for y in hist} or None
             job = "job-" + uuid.uuid4().hex[:12]          # every plan is its own job directory

@@ -54,6 +54,7 @@ out-of-workspace plan), `ReviewRequiredError` (2), `VerificationError` (4).
   "region_policies": {"<region-id>": {"expansion": "authorized", "absence": "flag|zero|remove|carryforward",
                                        "duplicates": "conflict|sum",
                                        "source": "none",
+                                       "empty": "allowed",
                                        "reclassify": {"<record key>": "<new group>"},
                                        "sections": {"<record key>": "<section region-id>"},
                                        "fields": {"balance": {"null_policy": "flag|zero|default", "default": 0}}}},
@@ -68,7 +69,8 @@ out-of-workspace plan), `ReviewRequiredError` (2), `VerificationError` (4).
 
 Rules are validated (unknown regions, fields, policies and policy values are rejected), merged, versioned and
 recorded in history. `"source": "none"` approves a fixed table (rates, tiers) that no data feeds: its values must
-stay unchanged. `reclassify` approves records moving to another group (a department transfer); it applies only to a group the
+stay unchanged. `"empty": "allowed"` approves a region fed by a data table with no records (all its records absent).
+`reclassify` approves records moving to another group (a department transfer); it applies only to a group the
 region already has, in a region not laid out in group blocks. `sections` says which linked section (for example
 Revenue or Expenses) a new record goes into when several could take it.
 

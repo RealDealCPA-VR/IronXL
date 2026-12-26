@@ -784,3 +784,13 @@ def test_ui_refuses_a_malformed_request_with_400_and_plans_with_history(tmp_path
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_amend_accepts_and_merges_an_empty_region_approval_and_refuses_a_bad_value(tmp_path):
+    bp, rid, _f = _two_input_fields(tmp_path)
+    for bad in ({"region_policies": {rid: {"empty": "yes"}}}, {"region_policies": {"nope": {"empty": "allowed"}}}):
+        with pytest.raises(InvalidInputError):
+            api.amend(bp, bad)
+    api.amend(bp, {"region_policies": {rid: {"empty": "allowed"}}})
+    b = api.amend(bp, {"region_policies": {rid: {"duplicates": "sum"}}})          # merged, not replaced
+    assert b.blueprint.rules.region_policies[rid] == {"empty": "allowed", "duplicates": "sum"}

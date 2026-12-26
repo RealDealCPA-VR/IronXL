@@ -407,8 +407,9 @@ def range_box(operand: str, home_sheet: str | None) -> tuple[str, int, int, int,
     return row_span(operand, home_sheet)
 
 
-# lookup functions: (criterion argument, searched argument, the key column: the range's "first" or its "one")
-_LOOKUPS = {"VLOOKUP": (0, 1, "first"), "MATCH": (0, 1, "one"), "XLOOKUP": (0, 1, "one"), "LOOKUP": (0, 1, "one"),
+# lookup functions: (criterion argument, searched argument, what is searched: the range's "first" column, its "one"
+# column, or its first "row")
+_LOOKUPS = {"VLOOKUP": (0, 1, "first"), "HLOOKUP": (0, 1, "row"), "MATCH": (0, 1, "one"), "XLOOKUP": (0, 1, "one"), "LOOKUP": (0, 1, "one"),
             "SUMIF": (1, 0, "one"), "COUNTIF": (1, 0, "one"), "AVERAGEIF": (1, 0, "one")}
 _LOOKUPS_N = {"SUMIFS": 1, "AVERAGEIFS": 1, "MAXIFS": 1, "MINIFS": 1, "COUNTIFS": 0}   # first criteria range
 

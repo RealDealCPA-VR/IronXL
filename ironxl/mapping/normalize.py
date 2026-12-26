@@ -18,6 +18,14 @@ _MONTH_RE = re.compile(r"^(?:(\d{4})[-/.](\d{1,2})(?:[-/.]\d{1,2})?|(\d{1,2})[-/
 CURRENCIES = {"us$": "USD", "$": "USD", "a$": "AUD", "c$": "CAD", "nz$": "NZD", "hk$": "HKD", "s$": "SGD",
               "r$": "BRL", "mx$": "MXN", "€": "EUR", "£": "GBP", "¥": "JPY", "usd": "USD", "eur": "EUR",
               "gbp": "GBP", "jpy": "JPY", "cad": "CAD", "aud": "AUD", "chf": "CHF", "inr": "INR", "mxn": "MXN"}
+# active ISO 4217 codes: in headers and source titles they name a currency written in capitals ('SEK', 'kEUR')
+ISO4217 = frozenset("""AED AFN ALL AMD ANG AOA ARS AUD AWG AZN BAM BBD BDT BGN BHD BIF BMD BND BOB BOV BRL BSD BTN BWP
+BYN BZD CAD CDF CHE CHF CHW CLF CLP CNY COP COU CRC CUP CVE CZK DJF DKK DOP DZD EGP ERN ETB EUR FJD FKP GBP GEL GHS GIP
+GMD GNF GTQ GYD HKD HNL HTG HUF IDR ILS INR IQD IRR ISK JMD JOD JPY KES KGS KHR KMF KPW KRW KWD KYD KZT LAK LBP LKR LRD
+LSL LYD MAD MDL MGA MKD MMK MNT MOP MRU MUR MVR MWK MXN MXV MYR MZN NAD NGN NIO NOK NPR NZD OMR PAB PEN PGK PHP PKR PLN
+PYG QAR RON RSD RUB RWF SAR SBD SCR SDG SEK SGD SHP SLE SOS SRD SSP STN SVC SYP SZL THB TJS TMT TND TOP TRY TTD TWD TZS
+UAH UGX USD USN UYI UYU UYW UZS VED VES VND VUV WST XAF XAG XAU XBA XBB XBC XBD XCD XCG XDR XOF XPD XPF XPT XSU XUA YER
+ZAR ZMW ZWG""".split())
 # codes must stand alone ('_' separates: 'balance_eur'); symbols may touch digits ('$1', '1€'); any other
 # '<letters>$' ('Z$') is a dollar of its own, never USD
 _CURRENCY = re.compile("|".join(rf"(?<![a-z]){re.escape(c)}" + "(?![a-z])" * c.isalpha()
@@ -269,7 +277,7 @@ def column_rules(region_cur: str | None, values, semicolon: bool = False, percen
     big = [abs(parse_number(v)[0] or 0) > 1 for v in vals]
     unclear = len(marked) > 1 or (any(pct) and not all(pct)) or (
         percent and not any(pct) and not all(big) if headed else percent and not any(pct) and any(big)) or (
-        points and vals and not any(pct) and all(abs(parse_number(v)[0] or 0) <= 1 for v in vals))
+        points and vals and not any(pct) and not any(big))
     return (False if unclear else region_cur or next(iter(marked), None)), (
         "eu" if eu_column(vals) else decimal_mark(vals, semicolon))
 

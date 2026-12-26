@@ -42,7 +42,7 @@ def account_type(text: str) -> str | None:
 def unit_from_format(fmt: str | None) -> str | None:
     if not fmt:
         return None
-    if "%" in fmt:
+    if "%" in re.sub(r'"[^"]*"|\\.', "", fmt):         # a quoted '"%"' or escaped '\%' is literal text
         return "percent"
     tag, body = re.search(r"\[\$([^\]-]+)", fmt), re.sub(r"\[[^\]]*\]", "", fmt)
     cur = currencies(tag.group(1) if tag else body)     # '[$A$-C09]#,##0': the symbol before the locale

@@ -199,8 +199,7 @@ def _run(a) -> int:
         _print(s_, a.json, human)
         if any(j["status"] == "rejected" and not j.get("needs_review") for j in s_["jobs"]):
             return E.EXIT_VERIFY_FAILED
-        review = c["review"] or any(j.get("needs_review") for j in s_["jobs"]) or not s_["published"]
-        return E.EXIT_REVIEW if review else E.EXIT_VERIFIED
+        return E.EXIT_REVIEW if c["review"] or any(j.get("needs_review") for j in s_["jobs"]) else E.EXIT_VERIFIED
     if a.cmd == "diff":
         d = api.diff(a.a, a.b)
         human = (f"parts: +{len(d['parts']['added'])} -{len(d['parts']['removed'])} ~{len(d['parts']['changed'])}; "

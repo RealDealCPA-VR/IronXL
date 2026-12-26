@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+Round fourteen, forged plans and honest runs: nine more wrong outputs that verified are now caught, eight of them
+reachable without forging anything. Each fix has a test that fails without it.
+
+- **A renamed name that formulas look up** (`SUMIF(…,"Sales",…)`): kept, with a review saying the formulas must
+  change; the verifier fails an output where the looked-up name is gone. A promotion that leaves the old grade on
+  other rows is still data.
+- **Units and currencies in other words:** kEUR, TEUR, Tsd., Mio., Mrd. and any ISO 4217 code (SEK, CAD…), and named
+  currencies such as "Canadian dollars", are read wherever a source states them; English words that are also codes
+  (ALL, TOP, TRY) are not.
+- **Last period's number typed as a formula** (`=12*6250`) under a rolled label is review, as a typed number is.
+- **A literal "%" in a number format** (`0.00"%"`) is text: the field holds points.
+- **The same data as last period** is questioned again when a record came or went, if its values are distinctive.
+- **A source with no records** needs `region_policies.<region>.empty: "allowed"`.
+- **Forged plans:** labels written where no data feeds them, inputs relabelled to hide a deletion, unknown input
+  roles, and a bundle other than the plan's are refused.
+
 ## 0.13.0 — 2026-12-26
 
 A thirteenth review round. One reviewer forged plans, one ran new end-to-end workbooks (VAT returns, bank

@@ -327,7 +327,7 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
             alive = [rr.row for rr in reg.rows if rr.row not in deletes[o.sheet]]
             # none stays (the whole list replaced): the row above the insert still stands when it is made (rows
             # are edited bottom up); it lends its style, and its formulas are copied right then (from_reference_row)
-            if alive or o.exemplar_row >= o.at or any(f.role == "link" for f in reg.fields):
+            if alive or any(f.role == "link" for f in reg.fields):
                 o.exemplar_row = min(alive, key=lambda r: (r >= o.at, abs(r - o.at)), default=None)
             if o.exemplar_row is None and not any(e.id == f"no-exemplar-{reg.id}" for e in excs):
                 excs.append(PlanException(f"no-exemplar-{reg.id}", "blocking", "unsupported",
@@ -370,6 +370,7 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
         mapped_by_row = {}
         absent_rows = {r.row for r in rm.absent}
         conflicted_rows = {r.row for r in rm.conflicted} | {r.row for r in rm.unaddressable}
+        renamed = {e.id for e in excs if e.kind == "renamed"}
         for m in rm.matches:
             if m.status in ("mapped", "aggregated"):
                 mapped_by_row.setdefault(m.target.row, []).append(m)
@@ -384,8 +385,9 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
             for f in reg.fields if ms and rm.binding else ():      # a bound name or grade is data
                 names = {str(m.labels.get(f.id) or "").strip() for m in ms}
                 old = ref_model.get(reg.sheet, rr.row, f.col)
-                if f.role == "label" and f.id in rm.binding.label_columns and len(names) == 1 and (
-                        new := names.pop()) and new != str(old.value if old is not None else "").strip():
+                if f.id in rm.binding.label_columns and len(names) == 1 and (new := names.pop()) and \
+                        new != str(old.value if old is not None else "").strip() and \
+                        f"renamed-{reg.id}-{ms[0].key}-{f.id}" not in renamed:     # formulas look the old name up
                     guard_cell(reg.sheet, rr.row, f.col)
                     ops.append(_setv(reg.sheet, frow, f.col, new, "text", "name in the data"))
             for f in inputs:
@@ -704,7 +706,6 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
                 frow = fin(sheet, r)
                 if frow is None:
                     continue
-                rolled.append((sheet, r, c))
                 if rec.kind == "n":
                     y = str(int(rec.value))
                     ops.append(_setv(sheet, frow, c, shift.get(y, y), "number", f"period {ref_p}->{period}"))
@@ -717,9 +718,9 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
                         excs.append(PlanException(f"relabel-{ref}", "review", "historical_period",
                                                   f"{ref} ({rec.value!r}) labels typed values that are neither "
                                                   "rolled forward nor mapped; label left unchanged", [ref]))
-                        rolled.pop()
                         continue
                     ops.append(_setv(sheet, frow, c, new, "text", f"period {ref_p}->{period}"))
+                rolled.append((sheet, r, c))
             excs += _kept_constants(bp, ref_model, ops, fin, rolled, set(dated))
     else:
         excs.append(PlanException("period-none", "info", "period", "no period supplied; period labels unchanged"))
@@ -945,16 +946,21 @@ def _history_values(bp, history: dict, policy: str, model=None):
     return out, ledger_all, excs_all, binds_all
 
 
+_TYPED_FORMULA = re.compile(r"=?[\d\s.+\-*/^()%]+")     # '=12*6250', '=-75000': a value typed as a formula
+
+
 def _kept_constants(bp, ref_model, ops, fin, rolled, dated) -> list[PlanException]:
-    """Typed numbers and dates outside every region row under a period label now rolled (its column below it, its
-    row right of it, or, a title, its sheet), that nothing writes: last period's value would stand for the new
-    one. Review, unless an approved rule makes the cell an assumption (header dates: reported as such, ``dated``)."""
+    """Typed numbers and dates (also a formula of numbers only, '=12*6250') outside every region row under a period
+    label now rolled (its column below it, its row right of it, or, a title, its sheet), that nothing writes: last
+    period's value would stand for the new one. Review, unless an approved rule makes the cell an assumption (header
+    dates: reported as such, ``dated``)."""
     rows = {(g.sheet, rr.row) for g in bp.regions for rr in g.rows}
     sv = {(o["sheet"], o["row"], o["col"]) for o in ops if o["op"] == "set_value"}
-    out, seen = [], set()
+    out, seen = [], set(dated)
     for sheet, r, c in rolled:
         sd = ref_model.by_name.get(sheet)
-        cells = [(rr, cc) for (rr, cc), ci in sd.cells.items() if ci.kind in ("n", "d")] if sd else []
+        cells = [(rr, cc) for (rr, cc), ci in sd.cells.items() if ci.kind in ("n", "d") or ci.kind == "f" and
+                 _TYPED_FORMULA.fullmatch(ci.formula or "")] if sd else []
         scope = [x for x in cells if x[1] == c and x[0] > r] or [x for x in cells if x[0] == r and x[1] > c] or cells
         numbered = set()        # a schedule's numbering (1, 2, 3 ... down its rows) holds no period's value
         for rr, cc in cells:
@@ -963,10 +969,9 @@ def _kept_constants(bp, ref_model, ops, fin, rolled, dated) -> list[PlanExceptio
                 while getattr(nx := sd.cells.get((rr + len(run), cc)), "kind", "") == "n" and nx.value == n + len(run):
                     run.append((rr + len(run), cc))
                 numbered.update(run if len(run) > 1 else ())
-        scope = [x for x in scope if x not in numbered]
-        kept = [loc for rr, cc in sorted(scope) if (loc := f"{sheet}!{cell_name(rr, cc)}") not in seen | dated and
-                (sheet, rr) not in rows and loc not in bp.period.cells and fin(sheet, rr) is not None and
-                (sheet, fin(sheet, rr), cc) not in sv and bp.rules.role_overrides.get(loc) != "assumption"]
+        kept = [loc for rr, cc in sorted(set(scope) - numbered) if (loc := f"{sheet}!{cell_name(rr, cc)}") not in seen
+                and (sheet, rr) not in rows and loc not in bp.period.cells and (fr := fin(sheet, rr)) is not None and
+                (sheet, fr, cc) not in sv and bp.rules.role_overrides.get(loc) != "assumption"]
         seen.update(kept)
         if kept:
             out.append(PlanException(f"kept-{sheet}!{cell_name(r, c)}", "review", "stale_constant",

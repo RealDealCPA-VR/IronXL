@@ -14,6 +14,7 @@ the exact operations executed. Three layers enforce that:
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from ..errors import IronXLError, EXIT_UNSAFE
@@ -103,6 +104,8 @@ def validate_plan_dict(d) -> list[str]:
     for i, inp in enumerate(d["inputs"]):
         if not isinstance(inp, dict) or not isinstance(inp.get("sha256"), str) or not inp.get("name"):
             problems.append(f"inputs[{i}]: needs name and sha256")
+        elif not re.fullmatch(r"current|history:\d{4}", str(inp.get("role"))):
+            problems.append(f"inputs[{i}].role {inp.get('role')!r}: not 'current' or 'history:YYYY'")
     return problems
 
 

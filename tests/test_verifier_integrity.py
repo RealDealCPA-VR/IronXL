@@ -1240,3 +1240,115 @@ def test_a_records_label_may_take_its_new_value(tmp_path):
         [e.message for e in plan.exceptions]
     p = _checks(_forge(tmp_path, plan, "promoted", lambda ops: None))["cell_parity"]
     assert p.status == "pass", p.items
+
+
+def _named_tb(d, label):
+    """A trial balance (code, account name, balance) and a summary reading it by account name: SUMIF on the text
+    "Sales", on a typed name, and on a name linked from the balance itself (which follows a rename)."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "TB"
+    ws["A1"] = "Trial balance FY2025"
+    ws.append([])
+    ws.append(["Code", "Account", "Balance"])
+    rows = [("4000", "Sales", 900000), ("4100", "Services", 210000), ("5000", "COGS", 400000),
+            ("6000", "Salaries", 150000), ("6100", "Rent", 40000), ("6200", "Utilities", 9800)]
+    for r in rows:
+        ws.append(list(r))
+    ws.append(["Total", None, "=SUM(C4:C9)"])
+    s = wb.create_sheet("Summary")
+    s["A1"] = "Summary FY2025"
+    s["A3"], s["B3"] = "Sales", '=SUMIF(TB!$B$4:$B$9,"Sales",TB!$C$4:$C$9)'
+    s["A4"], s["B4"] = "Salaries", "=SUMIF(TB!$B$4:$B$9,A4,TB!$C$4:$C$9)"
+    s["A5"], s["B5"] = "=TB!B8", "=SUMIF(TB!$B$4:$B$9,A5,TB!$C$4:$C$9)"
+    wb.save(d / "ref.xlsx")
+    ironxl.learn(d / "ref.xlsx", out=d / "b.ixl")
+    head = "Code,Account,Balance\n" if label else "Code,Balance\n"
+    (d / "d.csv").write_text(head + "".join(f"{c},{a + ',' if label else ''}{v + 1000}\n" for c, a, v in rows))
+    plan = ironxl.plan(d / "b.ixl", [d / "d.csv"], period="2026")
+    _ready(plan)
+    return plan
+
+
+@pytest.mark.parametrize("cell,name,gone", [("B4", "Product sales", "Sales"), ("B7", "Wages", "Salaries"),
+                                            ("B4", "SALES", None), ("B8", "Rent and rates", None)])
+def test_a_label_formulas_look_up_by_name_keeps_its_name(tmp_path, cell, name, gone):
+    plan = _named_tb(tmp_path, True)
+
+    def rename(ops):
+        r, c = split_cell(cell)
+        ops.append({"op": "set_value", "sheet": "TB", "row": r, "col": c, "cell": cell, "value": name,
+                    "type": "text", "reason": "name in the data"})
+    c = _checks(_forge(tmp_path, plan, "renamed", rename))["placement"]
+    if gone:
+        assert c.status == "fail" and any(f"look {gone!r} up by name; it is gone" in i for i in c.items), c.items
+    else:                     # a change of case only, or a name the summary takes from the balance itself
+        assert c.status == "pass", c.items
+
+
+def test_a_label_is_written_only_where_the_data_carries_one(tmp_path):
+    plan = _named_tb(tmp_path, False)
+
+    def rename(ops):
+        ops.append({"op": "set_value", "sheet": "TB", "row": 8, "col": 2, "cell": "B8", "value": "Sales",
+                    "type": "text", "reason": "name in the data"})
+    assert _sound(_forge(tmp_path, plan, "same", lambda ops: None))
+    c = _checks(_forge(tmp_path, plan, "labelled", rename))["cell_parity"]
+    assert c.status == "fail" and any("TB!B8: a planned value 'Sales'" in i for i in c.items), c.items
+
+
+def test_a_constant_typed_as_a_formula_of_numbers_is_kept_under_a_rolled_label(tmp_path):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "PL"
+    for r in [["Income statement"], [], ["Line", "FY2025"], ["Revenue", 500000], ["Cost of sales", -200000],
+              ["Gross profit", "=B4+B5"], ["Overheads", "=-12*12500"], ["Operating profit", "=B6+B7"],
+              ["Tax", "=-(20000+10000)"], ["Net profit", "=B8+B9"]]:
+        ws.append(r)
+    wb.save(tmp_path / "ref.xlsx")
+    ironxl.learn(tmp_path / "ref.xlsx", out=tmp_path / "b.ixl")
+    (tmp_path / "d.csv").write_text("Line,FY2026\nRevenue,620000\nCost of sales,-250000\n")
+    plan = ironxl.plan(tmp_path / "b.ixl", [tmp_path / "d.csv"], period="2026")
+    _ready(plan)
+    c = _checks(_forge(tmp_path, plan, "kept", lambda ops: None))["historical_provenance"]
+    assert [i.split(":")[0] for i in c.items if "kept from the reference" in i] == ["PL!B7", "PL!B9"], c.items
+
+
+def test_a_record_deleted_while_an_input_relabelled_off_history_holds_it_fails(tmp_path):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "TB"
+    ws["A1"] = "Trial balance FY2025"
+    ws.append([])
+    ws.append(["Account", "Balance"])
+    for r in [("Sales", 900000), ("Services", 210000), ("COGS", 400000), ("Insurance", 5400), ("Rent", 40000)]:
+        ws.append(list(r))
+    ws.append(["Total", "=SUM(B4:B8)"])
+    wb.save(tmp_path / "ref.xlsx")
+    ironxl.learn(tmp_path / "ref.xlsx", out=tmp_path / "b.ixl")
+    rid = ironxl.inspect(tmp_path / "b.ixl")["regions"][0]["id"]
+    ironxl.amend(tmp_path / "b.ixl", {"region_policies": {rid: {"absence": "remove"}}})
+    (tmp_path / "tb.csv").write_text("Account,Balance\nSales,905000\nServices,230000\nCOGS,450000\nRent,41000\n")
+    (tmp_path / "late.csv").write_text("Account,Balance\nInsurance,6100\n")
+    plan = ironxl.plan(tmp_path / "b.ixl", [tmp_path / "tb.csv", tmp_path / "late.csv"], period="2026")
+    assert any(o["op"] == "delete_rows" for o in plan.operations)
+    _ready(plan)
+    for i in plan.inputs:
+        if i["name"] == "late":
+            i["role"] = "prior"           # not a past year's input: what it holds is still this period's
+    c = _checks(_forge(tmp_path, plan, "prior", lambda ops: None))["deletions"]
+    assert c.status == "fail" and any("'Insurance'" in i and "still contains" in i for i in c.items), c.items
+
+
+def test_a_plan_verified_against_other_blueprint_bytes_fails(tmp_path):
+    from ironxl.ir.plan_integrity import seal
+    plan = _statement(tmp_path, {"expansion": "authorized"}, "")
+    assert _sound(_forge(tmp_path, plan, "same", lambda ops: None))
+    (tmp_path / "b2.ixl").write_bytes((tmp_path / "b.ixl").read_bytes() + b"\0")    # the plan's own file unchanged
+    seal(plan)
+    ok = ironxl.verify(tmp_path / "same.xlsx", plan=plan, blueprint=tmp_path / "b.ixl")
+    assert _checks(ok)["plan_integrity"].status == "pass"
+    from ironxl.ir.bundle import load_bundle
+    for other in (tmp_path / "b2.ixl", load_bundle(tmp_path / "b2.ixl")):      # a path, or a bundle loaded from it
+        c = _checks(ironxl.verify(tmp_path / "same.xlsx", plan=plan, blueprint=other))["plan_integrity"]
+        assert c.status == "fail" and "bundle bytes changed" in c.detail, c.detail

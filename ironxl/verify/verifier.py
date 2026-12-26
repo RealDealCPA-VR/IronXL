@@ -98,9 +98,10 @@ def verify(output_path: str | Path, plan: Plan, bundle: Bundle, *, run_id: str |
         pi.append("plan was made for a different reference package")
     if plan.blueprint_id != bundle.blueprint.blueprint_id or plan.blueprint_version != bundle.blueprint.version:
         pi.append("plan was made for a different blueprint version")
-    bp_path = Path(plan.blueprint_path or "")
-    if plan.blueprint_sha256 and plan.blueprint_path and bp_path.is_file() and \
-            sha256_bytes(bp_path.read_bytes()) != plan.blueprint_sha256:
+    own = getattr(bundle.stored, "_zip", None)    # the bytes this bundle was loaded from, else the file it names
+    paths = [plan.blueprint_path] + ([] if own else [getattr(bundle, "path", "")])
+    if plan.blueprint_sha256 and any(sha256_bytes(x) != plan.blueprint_sha256 for x in [own] * bool(own) +
+                                     [Path(f).read_bytes() for f in paths if f and Path(f).is_file()]):
         pi.append("blueprint bundle bytes changed since the plan was made")
     checks.append(Check("plan_integrity", "Plan sealed and bound to this blueprint", "fail" if pi else "pass",
                         "; ".join(pi) or f"seal {plan.content_sha256[:16]} verified"))
@@ -244,10 +245,10 @@ def verify(output_path: str | Path, plan: Plan, bundle: Bundle, *, run_id: str |
         if owner is not None:
             b = next((x for x in plan.bindings if x.region_id == owner.id and x.table in tables), None)
             if b is not None:
-                if owner.id not in present_of:   # in the bound table or any other current-period input
+                if owner.id not in present_of:   # in the bound table or any other input not a past year's
                     present_of[owner.id] = _present(bundle.blueprint, owner, b, [tables[b.table]] + [
                         tables[i["name"]] for i in plan.inputs if i["name"] in tables and i["name"] != b.table
-                        and (i.get("role") or "current") == "current"])
+                        and not re.fullmatch(r"history:\d{4}", i.get("role") or "")])
                 present, ident = present_of[owner.id]
                 keys = {rr.row: rr for rr in owner.rows}
                 lf = next((f for f in reg.fields if f.role == "link"), None) if reg.kind == "mirror" else None
@@ -347,12 +348,12 @@ def verify(output_path: str | Path, plan: Plan, bundle: Bundle, *, run_id: str |
                 cell_fail.append(f"{sd.name}!{cell_name(r, c)}: unplanned content or style {oc.value or oc.formula!r}")
     # a planned value only where the reference's own roles put data: a record's input, a comparative, a period
     # label, a cell of a new row (judged from the blueprint, not the plan): never a total, link or other formula
-    may_set = set()
+    may_set, named = set(), {(b.region_id, f) for b in plan.bindings for f in b.label_columns}   # labels data feeds
     for reg in regions.values():
         recl = bool(bundle.blueprint.rules.region_policies.get(reg.id, {}).get("reclassify"))
         rows_out = region_rows(reg)
         for f in reg.fields:
-            if f.role in ("input", "historical", "label") or f.role == "group" and recl:
+            if f.role in ("input", "historical") or f.role == "group" and recl or (reg.id, f.id) in named:
                 may_set |= {(reg.sheet, r, f.col) for r in rows_out}
             if f.role == "historical" and reg.header_row and fmap(reg.sheet, reg.header_row):
                 may_set.add((reg.sheet, fmap(reg.sheet, reg.header_row), f.col))
@@ -382,9 +383,7 @@ def verify(output_path: str | Path, plan: Plan, bundle: Bundle, *, run_id: str |
     # 5. planned values, generated formulas, link semantics ------------------------------------------
     value_fail, gen_fail, link_fail = [], [], []
     region_at = {(reg.sheet, fmap(reg.sheet, rr.row)) for reg in regions.values() for rr in reg.rows}   # final rows
-    new_ex = {(o["sheet"], nr): o.get("exemplar_row") for k, o in enumerate(struct_ops) for nr in inserted.get(k, ())}
-    new_reg = {(o["sheet"], nr): regions.get(o.get("region_id") or "") for k, o in enumerate(struct_ops)
-               for nr in inserted.get(k, ())}
+    new_op = {(o["sheet"], nr): o for k, o in enumerate(struct_ops) for nr in inserted.get(k, ())}  # row -> insert
 
     def replaced(reg) -> bool:         # a list replaced whole: none of the region's reference rows survives
         return reg is not None and all(fmap(reg.sheet, rr.row) is None for rr in reg.rows)
@@ -417,23 +416,24 @@ def verify(output_path: str | Path, plan: Plan, bundle: Bundle, *, run_id: str |
         # where a formula may be generated, by the reference alone: a new row's cell under its exemplar's formula
         # (a statement line's link among them), or a records row's formula, rewritten to its own pattern
         r0 = rowmap.inverse(sheet, r)
-        rci = ref_model.get(sheet, new_ex[(sheet, r)] if (sheet, r) in new_ex else r0 or 0, c)
-        if rci is None or rci.kind != "f" or (sheet, r) not in new_ex and (
+        ins = new_op.get((sheet, r))
+        ex_row, reg = (ins.get("exemplar_row"), regions.get(ins.get("region_id") or "")) if ins else (None, None)
+        rci = ref_model.get(sheet, ex_row if ins else r0 or 0, c)
+        if rci is None or rci.kind != "f" or not ins and (
                 (sheet, r0) not in record_rows or _pattern(rci.formula, r0) != _pattern(oc.formula, r)):
             gen_fail.append(f"{loc}: a generated formula over " + ("a cell with no formula" if rci is None or
                             rci.kind != "f" else f"the formula {rci.formula!r}") + " (not a new row's formula, nor "
                             "a records row's own)")
             continue
-        gone = (sheet, r) in new_ex and replaced(new_reg[(sheet, r)])      # its exemplar deleted with its list
-        if "from_reference_row" in o and not (gone and o["from_reference_row"] in {
-                rr.row for rr in new_reg[(sheet, r)].rows}):
+        gone = bool(ins) and replaced(reg)      # its exemplar deleted with its list
+        if "from_reference_row" in o and not (gone and o["from_reference_row"] in {rr.row for rr in reg.rows}):
             gen_fail.append(f"{loc}: exemplar reference row {o['from_reference_row']} is not a row of the new row's "
                             "region, or that region is not replaced whole")
             continue
         if gone:                         # the reference exemplar's pattern, as the blueprint's region rows hold it
-            if o["op"] == "fill_formula" and _pattern(oc.formula, r) != _pattern(rci.formula, new_ex[(sheet, r)]):
+            if o["op"] == "fill_formula" and _pattern(oc.formula, r) != _pattern(rci.formula, ex_row):
                 gen_fail.append(f"{loc}: formula {oc.formula!r} is not the pattern of {rci.formula!r}, the formula "
-                                f"of the reference exemplar row {new_ex[(sheet, r)]}")
+                                f"of the reference exemplar row {ex_row}")
             continue
         if ex is None or ex.kind != "f":
             gen_fail.append(f"{loc}: exemplar {sheet}!{cell_name(o['from_row'], c)} holds no formula")
@@ -1269,7 +1269,8 @@ def _placement(bundle, ref_model, out_model, fmap, region_rows, edits, ref_pkg, 
                                 f"which that section's filter {m.filter_values or 'none'} does not admit and no "
                                 f"approved 'sections' rule gives it (sections that could take it: {cands})")
     for f, nt, m in (_chains(regs, ref_model, out_model, fmap, region_rows),
-                     _lookup_lines(bundle.blueprint, ref_model, out_model, fmap, region_rows)):
+                     _lookup_lines(bundle.blueprint, ref_model, out_model, fmap, region_rows),
+                     _renamed_labels(bundle.blueprint, ref_model, out_model, fmap, region_rows)):
         fail, notes, n = fail + f, notes + nt, n + m
     return Check("placement", "Records placed where the reference's own structure puts them (independent of the plan)",
                  "fail" if fail else "warn" if notes else "pass",
@@ -1337,7 +1338,7 @@ def _lookup_lines(bp, ref_model, out_model, fmap, region_rows):
             for crit, rng, rule in lookups(ci.formula or ""):
                 x = range_box(rng, fs)
                 if not x or _key(x[0]) != _key(reg.sheet) or x[1] > rows[0] or x[2] < rows[-1] or \
-                        x[3] != reg.key_col or rule != "first" and x[4] != x[3]:
+                        x[3] != reg.key_col or rule == "row" or rule == "one" and x[4] != x[3]:
                     continue
                 if crit[0] == "cell":
                     c = row_span(crit[1], fs)
@@ -1367,6 +1368,45 @@ def _lookup_lines(bp, ref_model, out_model, fmap, region_rows):
                 notes.append(f"{', '.join(out_looked[k][:3])}: look(s) up {k!r}, no longer a record of {reg.sheet}: "
                              "left for review")
     return [], notes, n
+
+
+def _renamed_labels(bp, ref_model, out_model, fmap, region_rows):
+    """A label the reference's formulas outside its region look up by name (SUMIF, VLOOKUP, MATCH... on a typed
+    name, or on a criterion that cannot be told, which may be any name in the column): renamed in the output with
+    its old name nowhere left in that column, those formulas find nothing. A criterion that is itself a formula
+    reading the column follows the rename. Readers and names as the matcher finds and compares them."""
+    fail, n, looked = [], 0, defaultdict(set)          # (region, column) -> names looked up (... for any)
+    regs = [(reg, f.col, {rr.row for rr in reg.rows}) for reg in bp.regions for f in reg.fields if f.role == "label"]
+    pat = re.compile(r"\b(?:(?:SUM|COUNT|AVERAGE)IFS?|MAXIFS|MINIFS|[VHX]?LOOKUP|MATCH)\s*\(", re.I)
+
+    def name(v):                # as the matcher compares names: case, spacing and punctuation aside
+        if not isinstance(v, str):
+            return v
+        return re.sub(r"\s+", " ", re.sub(r"[^\w]+", " ", v.strip().casefold().replace("&", " and "))).strip()
+    for fs, fr, fc, ci in ref_model.formula_cells() if regs else ():
+        for crit, rng, rule in lookups(ci.formula) if pat.search(ci.formula or "") else ():
+            x, c = range_box(rng, fs), row_span(crit[1], fs) if crit[0] == "cell" else None
+            cc = ref_model.get(c[0], c[1], c[3]) if c and c[1] == c[2] and c[3] == c[4] else None
+            v = name(crit[1]) if crit[0] != "cell" else ... if cc is None or cc.kind == "f" else name(cc.value)
+            for reg, col, rows in regs if x else ():
+                if _key(x[0]) == _key(reg.sheet) and not (_key(fs) == _key(reg.sheet) and fr in rows) and \
+                        x[3] <= col <= (x[3] if rule == "first" else x[4]) and \
+                        (x[1] in rows if rule == "row" else x[1] <= max(rows) and x[2] >= min(rows)) and \
+                        not (cc is not None and _col_rows(cc.formula or "", c[0], reg.sheet, col) & rows):
+                    looked[(reg.id, col)].add(v)
+    for reg, col, rows in regs:
+        names = looked.get((reg.id, col))
+        now = {name(_value(out_model.get(reg.sheet, r, col))) for r in region_rows(reg)} if names else ()
+        for r in sorted(rows) if names else ():
+            o, old = fmap(reg.sheet, r), _value(ref_model.get(reg.sheet, r, col))
+            if o is None or old is None:
+                continue
+            n += 1
+            new = _value(out_model.get(reg.sheet, o, col))
+            if name(new) != name(old) and name(old) not in now and names & {name(old), ...}:
+                fail.append(f"{reg.sheet}!{cell_name(o, col)}: formulas look {old!r} up by name; it is gone (the "
+                            f"cell now reads {new!r})")
+    return fail, [], n
 
 
 def _no_data(model, sheet, rows, clo, chi, data_rows) -> bool:
@@ -1662,27 +1702,36 @@ _SHORT = re.compile(r"(?<![a-z])(?:fy|cy|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|
                     r"(?!\s*[\d,/:])", re.I)
 
 
+_NUMBERS = re.compile(r"^=?[\d\s.+\-*/^()%]+$")
+
+
 def _kept_constants(bp, ref_model, out_model, fmap, sv, rolled) -> list[str]:
     """Typed numbers and dates outside every region row, under a period label that now names the new period: kept
     as they were, last period's value stands for this one, which nothing establishes unless an approved rule says
     the cell is an assumption. A label heads its column (numbers below it), its row (numbers right of it), or, a
-    title, its whole sheet."""
+    title, its whole sheet. A formula of numbers alone (=12*6250) is a typed number too."""
     out, seen = [], set()
+
+    def typed(ci):
+        return ci.kind in ("n", "d") or ci.kind == "f" and bool(_NUMBERS.match(ci.formula or ""))
+
+    def text(ci):
+        return ci.formula if ci.kind == "f" else ci.value
     rows = {(_key(r.sheet), rr.row) for r in bp.regions for rr in r.rows}
     labels = set(bp.period.cells)
     for sheet, r, c in rolled:
         sd = ref_model.by_name.get(sheet)
-        cells = [(rr, cc, ci) for (rr, cc), ci in sd.cells.items() if ci.kind in ("n", "d")] if sd else []
+        cells = [(rr, cc, ci) for (rr, cc), ci in sd.cells.items() if typed(ci)] if sd else []
         scope = [x for x in cells if x[1] == c and x[0] > r] or [x for x in cells if x[0] == r and x[1] > c] or cells
         for rr, cc, ci in scope:
             loc, fr = f"{sheet}!{cell_name(rr, cc)}", fmap(sheet, rr)
             oc = out_model.get(sheet, fr, cc) if fr else None
             if loc in seen or (_key(sheet), rr) in rows or loc in labels or (sheet, fr, cc) in sv or oc is None or \
                     _numbering(sd, rr, cc) or \
-                    oc.kind != ci.kind or oc.value != ci.value or bp.rules.role_overrides.get(loc) == "assumption":
+                    oc.kind != ci.kind or text(oc) != text(ci) or bp.rules.role_overrides.get(loc) == "assumption":
                 continue
             seen.add(loc)
-            out.append(f"{sheet}!{cell_name(fr, cc)}: {ci.value!r} kept from the reference under the period label "
+            out.append(f"{sheet}!{cell_name(fr, cc)}: {text(ci)!r} kept from the reference under the period label "
                        f"{sheet}!{cell_name(r, c)}, now rolled; not established for the new period (approve it as an "
                        "assumption with role_overrides): left for review")
     return out

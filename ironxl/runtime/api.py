@@ -33,7 +33,7 @@ from .trace import emit
 
 ALLOWED = {"expansion": {"none", "proposed", "authorized"}, "absence": {"flag", "zero", "remove", "carryforward"},
            "historical": {"rollforward", "retain", "clear"}, "null_policy": {"flag", "zero", "default"},
-           "duplicates": {"conflict", "sum"}, "source": {"none"}}
+           "duplicates": {"conflict", "sum"}, "source": {"none"}, "empty": {"allowed"}}
 
 
 # --- learn ---------------------------------------------------------------------------------------

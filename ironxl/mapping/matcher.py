@@ -31,7 +31,7 @@ from ..adapters.data import Table, _blank
 from ..infer.regions import YEAR_RE, name_years, years_in
 from ..infer.roles import unit_from_format
 from ..ir.schema import Binding, Blueprint, LedgerEntry, PlanException, Region, RegionRow
-from .normalize import (column_rules, currencies, fiscal_start, fold_years, header_similarity, is_numeric_column,
+from .normalize import (CURRENCIES, ISO4217, column_rules, currencies, fiscal_start, fold_years, header_similarity, is_numeric_column,
                         month_token, norm_header, norm_key, norm_text, parse_number)
 
 FUZZY_PROPOSAL = 0.78
@@ -162,28 +162,52 @@ def assign(scores: list[list[float]]) -> list[int | None]:
 _MONEY = r"(?:usd|eur|gbp|aud|cad|chf|jpy|inr|nzd|[$£€¥])"
 
 
+# ISO codes that are also English words name no currency: 'TRIAL BALANCE - ALL ENTITIES'
+_ISO = "(?:" + "|".join(sorted(ISO4217 - {"ALL", "TOP", "TRY", "PEN", "MAD", "SOS", "CUP", "BOB", "MOP", "GEL"})) + ")"
+
+
 def _scale(text: str | None) -> int:
-    """'Revenue (000s)', '£m', '(USD m)', 'EURm', '$bn', '(k)': the multiplier a header names."""
-    t = (text or "").lower().replace("_", " ")
-    if re.search(rf"(?<!\w)(billions?|bn|{_MONEY} ?bn)(?!\w)", t):
+    """'Revenue (000s)', '£m', '(USD m)', 'EURm', '$bn', '(k)', 'kEUR', 'TEUR', 'Tsd.', 'Mio.', 'MEUR', 'Mrd.': the
+    multiplier a header or a source title names (an ISO code prefixed by k, K or T: thousands; by M or m:
+    millions)."""
+    raw = (text or "").replace("_", " ")
+    t = raw.lower()
+    if re.search(rf"(?<!\w)(billions?|bn|{_MONEY} ?bn|mrd|milliarden?)(?!\w)", t):
         return 1_000_000_000
-    if re.search(rf"(?<!\w)(millions?|mm|mn|\(m\)|in m|{_MONEY} ?mn?)(?!\w)", t):
+    if re.search(rf"(?<!\w)(millions?|millionen|mio|mm|mn|\(m\)|in m|{_MONEY} ?mn?)(?!\w)", t) or re.search(
+            rf"(?<![A-Za-z])[Mm]{_ISO}(?![A-Za-z])", raw):
         return 1_000_000
-    if re.search(rf"(?<!\w)(thousands?|000s?|'000|\(000\)|\(k\)|in k|{_MONEY} ?k)(?!\w)", t):
+    if re.search(rf"(?<!\w)(thousands?|tausend|tsd|000s?|'000|\(000\)|\(k\)|in k|{_MONEY} ?k)(?!\w)", t) or re.search(
+            rf"(?<![A-Za-z])[kKT]{_ISO}(?![A-Za-z])", raw):
         return 1000
     return 1
 
 
 _PCT_WORD = re.compile(r"%|(?<![a-z])(?:per ?cent|pct)(?![a-z])", re.I)      # 'Rate (%)', 'Margin percent'
-_NAMED = (("EUR", r"euros?"), ("GBP", r"sterling|pounds?"), ("JPY", r"yen"), ("USD", r"us dollars?"),
-          ("CHF", r"swiss francs?"))
+_NAMED = (("EUR", r"euros?"), ("GBP", r"sterling|pounds?"), ("JPY", r"yen"),
+          ("USD", r"(?:us|u\.s\.|american) dollars?"), ("CHF", r"swiss francs?"))
+# a currency named but not known: it matches no other ('Canadian dollars', 'kronor', 'francs'); 'dollars' alone
+# (or 'in dollars') is what '$' is
+_DOLLARS = re.compile(r"(?<![a-z])(?:([a-z][a-z.]*) )?dollars?(?![a-z])")
+_OTHER = re.compile(r"(?<![a-z])(krona|krone|kronor|kroner|yuan|renminbi|rupees?|pesos?|rand|ringgit|baht|zloty|"
+                    r"forint|lira|dirham|riyal|shekel|(?<!swiss )francs?)(?![a-z])")
 
 
 def _money(text) -> set[str]:
-    """Currencies a header names, also fused with a scale ('EURm', 'USDbn') or by name ('euros', 'sterling')."""
-    t = str(text or "")
-    return currencies(re.sub(r"(?i)(?<![a-z])([a-z]{3})(?:mn|bn|m|k)(?![a-z])", r"\1", t)) | {
-        code for code, name in _NAMED if re.search(rf"(?<![a-z])(?:{name})(?![a-z])", t.lower().replace("_", " "))}
+    """Currencies a header or source title names: known symbols and codes (also fused with a scale: 'EURm', 'USDbn',
+    'kEUR'), any ISO 4217 code in capitals ('SEK'), names ('euros', 'sterling'); a currency named but not known
+    ('Canadian dollars', 'kronor') is '?<name>', which matches no code."""
+    t = str(text or "").replace("_", " ")
+    low = re.sub(r"\s+", " ", t.lower())
+    out = currencies(re.sub(r"(?i)(?<![a-z])([a-z]{3})(?:mn|bn|m|k)(?![a-z])", r"\1", t))
+    out |= set(re.findall(rf"(?<![A-Za-z])(?:[kKTMm](?={_ISO}(?![A-Za-z])))?({_ISO})(?![A-Za-z])", t))
+    out |= {code for code, name in _NAMED if re.search(rf"(?<![a-z])(?:{name})(?![a-z])", low)}
+    for word in _DOLLARS.findall(low):
+        if word in ("", "in"):
+            out.add(CURRENCIES["$"])
+        elif word not in ("us", "u.s.", "american"):
+            out.add(f"?{word} dollars")
+    return out | {f"?{noun}" for noun in _OTHER.findall(low)}
 
 
 _GRAINS = (("month", r"jan(uary)?|feb(ruary)?|mar(ch)?|apr(il)?|may|june?|july?|aug(ust)?|sep(t|tember)?|"
@@ -409,6 +433,11 @@ def bind(bp: Blueprint, tables: list[Table], period: str | None) -> tuple[list[B
                               f"key column '{key_col}' overlaps {sc:.0%} of region keys"])
         _bind_fields(bp, reg, t, b, period, excs)
         bindings.append(b)
+        if not t.rows and bp.rules.region_policies.get(reg.id, {}).get("empty") != "allowed":
+            excs.append(PlanException(f"empty-{reg.id}", "review", "empty_source",
+                                      f"data table '{t.name}' has no records: every record of the region would be "
+                                      "absent", [t.source], region_id=reg.id,
+                                      proposal={"rule": "region_policies.empty", "region": reg.id, "empty": "allowed"}))
     for reg in unbound:                 # a table headed exactly like the region, but with too few known keys
         like = [t.name for t in tables if t.name not in used_t and t.name not in stale and _headed_like(bp, reg, t)]
         excs.append(PlanException(f"unbound-{reg.id}", "review", "unbound_region",
@@ -757,7 +786,8 @@ def match_records(bp: Blueprint, tables: list[Table], bindings: list[Binding], p
         ctx = region_context(reg)
         fields = {f.id: f for f in reg.fields}
         pct = {f.id for f in reg.fields if f.unit == "percent"}
-        pts = {f.id for f in reg.fields if f.unit != "percent" and _PCT_WORD.search(f.header or "")}  # 'Rate (%)'
+        pts = {f.id for f in reg.fields if f.unit != "percent" and (    # 'Rate (%)', '0.00"%"', '0.00\%': points
+            _PCT_WORD.search(f.header or "") or "%" in (f.number_format or ""))}
         hun = {fid for fid, col in b.field_map.items() if fid in pct and _PCT_WORD.search(col)}   # 'Margin (%)': 80
         want = {fid: column_rules(ctx["currency"], [r.get(col) for r in t.rows], t.decimal_comma, fid in pct,
                                   fid in pts, fid in hun) for fid, col in b.field_map.items()}   # (currency|False, mark)
@@ -801,11 +831,13 @@ def match_records(bp: Blueprint, tables: list[Table], bindings: list[Binding], p
         key_pos = ident.index("key") if "key" in ident else None
         no_col = [fid for fid in ident if not b.key_columns.get(fid)]       # reported once (identity-...)
         by_row = {}         # (field, line) -> (currency|False, mark) where the field's cells differ in format by row
+        hun_rows = set()    # (field, line) read as percentage points of a %-formatted row
         for fid, col in b.field_map.items() if model is not None else ():
             fmt = {rr.row: unit_from_format(ci.number_format) == "percent" for rr in reg.rows
                    if (ci := model.get(reg.sheet, rr.row, fields[fid].col)) is not None}
             if len(set(fmt.values())) < 2:
-                continue        # a Parameter/Value table: '7.25%' feeds the %-formatted row, '250000' a number row
+                continue        # one format for every row: the column's rule (``want``) reads them all
+            # a Parameter/Value table: '7.25%' feeds the %-formatted row, '250000' a number row
             cls = {}
             for row, line in zip(t.rows, t.lines):
                 parts = [sk(row.get(b.key_columns.get(g))) if b.key_columns.get(g) else None for g in ident]
@@ -813,9 +845,12 @@ def match_records(bp: Blueprint, tables: list[Table], bindings: list[Binding], p
                 if rr is not None and rr.row in fmt:
                     cls.setdefault(fmt[rr.row], []).append((line, row.get(col)))
             for c, items in cls.items():
-                rule = column_rules(ctx["currency"], [v for _l, v in items], t.decimal_comma, c, fid in pts)
+                headed = c and bool(_PCT_WORD.search(col))          # 'Value (%)': 7.25 into a % row is 0.0725
+                rule = column_rules(ctx["currency"], [v for _l, v in items], t.decimal_comma, c, fid in pts, headed)
                 by_row.update({(fid, line): rule for line, _v in items})
+                hun_rows.update((fid, line) for line, _v in items if headed)
         keyless = []
+        relabels = []           # (record, label field, new, old)
         for row, line in zip(t.rows, t.lines):
             raw_key = row.get(b.key_column)
             parts = [sk(row.get(b.key_columns.get(fid))) if b.key_columns.get(fid) else None for fid in ident]
@@ -825,7 +860,8 @@ def match_records(bp: Blueprint, tables: list[Table], bindings: list[Binding], p
                 cur_want, mark = by_row.get((fid, line), want[fid])
                 v, st, cur = parse_number(row.get(col), mark)
                 v = v.scaleb(2) if fid in pts and v is not None and "%" in str(row.get(col)) else v    # 7.5% -> 7.5
-                v = v.scaleb(-2) if fid in hun and v is not None and "%" not in str(row.get(col)) else v   # 80 -> 0.8
+                hundredths = (fid, line) in hun_rows if (fid, line) in by_row else fid in hun
+                v = v.scaleb(-2) if hundredths and v is not None and "%" not in str(row.get(col)) else v   # 80 -> 0.8
                 if st != "null" and (cur_want is False or (cur and cur != cur_want)):   # not the region's currency
                     v, st = None, "invalid"
                 m.values[fid], m.value_status[fid] = v, st
@@ -895,11 +931,8 @@ def match_records(bp: Blueprint, tables: list[Table], bindings: list[Binding], p
                             "reclassify": {str(raw_key): m.group}}))
             for fid, text in m.labels.items() if m.status == "mapped" and model is not None else ():
                 ci = model.get(reg.sheet, m.target.row, fields[fid].col)      # a bound label is data, like an input
-                if fid != reg.group_field and norm_text(text or "") != norm_text("" if ci is None else ci.value or ""):
-                    excs.append(PlanException(f"relabelled-{reg.id}-{m.key}-{fid}", "info", "relabelled",
-                                              f"'{m.raw_key}': {fields[fid].header or fid} is '{text}' in the data, "
-                                              f"'{ci and ci.value}' in {reg.sheet}", [f"{t.name}:{m.line}"],
-                                              region_id=reg.id))
+                if norm_text(text or "") != norm_text("" if ci is None else ci.value or ""):
+                    relabels.append((m, fid, text, None if ci is None else ci.value))
         for m, e in keyless:            # ',153098' under the accounts: an unlabelled total line
             if _blank(m.raw_key) and _sums_the_rest(m, rm.matches):
                 e.message += "; its values are the sum of the other records (an unlabelled total)"
@@ -929,7 +962,7 @@ def match_records(bp: Blueprint, tables: list[Table], bindings: list[Binding], p
                                           [f"{reg.sheet}!R{row}"], region_id=reg.id,
                                           proposal=None if per else {"rule": "region_policies.duplicates",
                                                                      "region": reg.id, "duplicates": "sum"}))
-        same = []
+        same, seen = [], []
         for fid, col in b.field_map.items():
             f = fields[fid]
             ref = [(m.values[fid], ci.value) for m in rm.matches if model is not None and m.status == "mapped"
@@ -937,6 +970,7 @@ def match_records(bp: Blueprint, tables: list[Table], bindings: list[Binding], p
                    and type(ci.value) in (int, float)]
             flips = [(v > 0) != (r > 0) for v, r in ref if v and r]
             same += [v == Decimal(repr(r)) for v, r in ref]
+            seen += [v for v, _r in ref]
             if len(flips) > 1 and all(flips):
                 excs.append(PlanException(f"sign-{reg.id}-{fid}", "review", "sign",
                                           f"every value of '{col}' has the opposite sign to '{f.header or fid}' in "
@@ -1039,14 +1073,16 @@ def match_records(bp: Blueprint, tables: list[Table], bindings: list[Binding], p
                                           [f"{t.name}:{m.line}"],
                                           region_id=reg.id, proposal={"rule": "field_bindings"}))
             new_keys.add(m.key)
-        for cand, es in claims.items() if any(len(es) > 1 for es in claims.values()) else ():
+        for es in claims.values():
             for e in es if len(es) > 1 else ():          # one old key is renamed to one new key, never to several
                 e.proposal = None
                 e.message = e.message.replace("Approve an alias to map it.", f"So do {len(es) - 1} other new keys; "
                                               "none is proposed as its alias")
         rm.absent = [r for r in reg.rows if r.row not in matched_rows and r not in rm.unaddressable]
-        if len(same) > 2 and all(same) and b.period not in (None, bp.period.reference) and not rm.absent and all(
-                m.target is not None or m.status == "ignored" for m in rm.matches):    # same records, same values
+        _relabel(reg, rm, relabels, model, t, excs)
+        distinctive = 2 * len({v for v in seen if v}) >= len(seen)      # not a list of 1s and 0.5s that rarely change
+        if len(same) > 2 and all(same) and b.period not in (None, bp.period.reference) and (distinctive or (
+                not rm.absent and all(m.target is not None or m.status == "ignored" for m in rm.matches))):
             excs.append(PlanException(f"unchanged-{reg.id}", "review", "unchanged",
                                       f"every value from '{t.name}' for {reg.sheet} equals the reference workbook's "
                                       f"({len(same)} values): is this last period's data again?", region_id=reg.id))
@@ -1068,6 +1104,37 @@ def match_records(bp: Blueprint, tables: list[Table], bindings: list[Binding], p
 
 _TOTAL = re.compile(r"(?<![a-z])(?:sub ?)?total(?![a-z])", re.I)         # 'Total Opex', 'Subtotal', 'Grand total'
 _CRITERIA = re.compile(r"\b(?:[VHX]?LOOKUP|X?MATCH|(?:SUM|COUNT|AVERAGE|MAX|MIN)IFS?)\s*\(", re.I)
+
+
+_BY_NAME = re.compile(r"\b(?:(?:SUM|COUNT|AVERAGE)IFS?|MAXIFS|MINIFS|[VHX]?LOOKUP|MATCH)\s*\(", re.I)
+
+
+def _relabel(reg: Region, rm: RegionMapping, relabels: list, model, t: Table, excs) -> None:
+    """A record's bound label that changed is data (a promotion G1 -> G2), unless formulas read the label column by
+    name (``_BY_NAME`` over it, see ``_column_readers``) and the old name would then be left in no row of it."""
+    gone = {r.row for r in rm.absent} if reg.absence == "remove" else set()
+    for fid in dict.fromkeys(fid for _m, fid, _n, _o in relabels):
+        col = next(f.col for f in reg.fields if f.id == fid)
+        readers = _column_readers(model, reg, col, _BY_NAME)
+        after = {r.row: (ci.value if (ci := model.get(reg.sheet, r.row, col)) is not None else None)
+                 for r in reg.rows if r.row not in gone}
+        after.update({m.target.row: m.labels.get(fid) for m in rm.matches if m.status == "mapped" and fid in m.labels})
+        names = {norm_text(v or "") for v in after.values()} | {
+            norm_text(m.labels.get(fid) or "") for m in rm.matches if m.status == "new"}
+        for m, f, new, old in relabels:
+            if f != fid:
+                continue
+            header = next(x.header for x in reg.fields if x.id == fid) or fid
+            if readers and norm_text(old or "") not in names:
+                excs.append(PlanException(f"renamed-{reg.id}-{m.key}-{fid}", "review", "renamed",
+                                          f"'{m.raw_key}': {header} is '{new}' in the data, '{old}' in {reg.sheet}; "
+                                          f"formulas look '{old}' up by name ({readers[0]}); renaming it would leave "
+                                          "them reading nothing: update the formulas or keep the name",
+                                          [f"{t.name}:{m.line}"], region_id=reg.id))
+            else:
+                excs.append(PlanException(f"relabelled-{reg.id}-{m.key}-{fid}", "info", "relabelled",
+                                          f"'{m.raw_key}': {header} is '{new}' in the data, '{old}' in {reg.sheet}",
+                                          [f"{t.name}:{m.line}"], region_id=reg.id))
 
 
 def _sums_the_rest(m: RecordMatch, matches: list[RecordMatch]) -> bool:
