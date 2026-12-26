@@ -648,14 +648,16 @@ def test_a_title_left_at_the_old_period_fails(statement, tmp_path):
 
 @pytest.fixture(scope="module")
 def annual(tmp_path_factory):
-    """The bundled annual report: a FY2024 comparative column, period headers and titles."""
-    import shutil
+    """The annual report of the bundled example: a FY2024 comparative column, period headers and titles."""
     d = tmp_path_factory.mktemp("annual")
-    ex = Path(__file__).resolve().parents[1] / "examples" / "annual_report"
-    for f in ("reference.xlsx", "tb_2026_full.csv", "monthly_2026.csv", "rules.json"):
-        shutil.copy(ex / f, d / f)
-    ironxl.learn(d / "reference.xlsx", out=d / "b.ixl")
-    ironxl.amend(d / "b.ixl", d / "rules.json")
+    G.write_csv(d / "tb_2026_full.csv", *G.tb_2026_rows(include_insurance=True))
+    G.write_csv(d / "monthly_2026.csv", *G.monthly_2026_rows())
+    regions = ironxl.learn(G.annual_report(d / "reference.xlsx"), out=d / "b.ixl").blueprint.regions
+    tb, mon = (next(r.id for r in regions if r.sheet == s) for s in ("TB", "Monthly"))
+    ironxl.amend(d / "b.ixl", {"aliases": {tb: {"Office Rent": "Rent"}},             # examples/annual_report's rules
+                               "region_policies": {tb: {"expansion": "authorized"}, mon: {"absence": "remove"}},
+                               "historical": {f"{r.id}:fy2024": {"policy": "rollforward"} for r in regions
+                                              if r.sheet == "Income Statement"}})
     plan = ironxl.plan(d / "b.ixl", [d / "tb_2026_full.csv", d / "monthly_2026.csv"], period="2026")
     assert plan.status == "ready"
     return plan
