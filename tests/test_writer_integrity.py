@@ -611,7 +611,8 @@ def _deletion_workbook():
 
 
 def test_a_run_of_deletions_equals_deleting_edit_by_edit(monkeypatch):
-    p = Patcher(_deletion_workbook())
+    raw = _deletion_workbook()                  # built once: openpyxl stamps the time of building into core.xml
+    p = Patcher(raw)
     p.delete_row_runs("S", _RUNS)
     p.refresh_caches()
     batched = zipfile.ZipFile(io.BytesIO(p.save_bytes()))
@@ -621,7 +622,7 @@ def test_a_run_of_deletions_equals_deleting_edit_by_edit(monkeypatch):
             text = self._translate_formula_text(text, home, e, where)
         return text
     monkeypatch.setattr(Patcher, "_deleted_in_formula", per_edit)
-    q = Patcher(_deletion_workbook())
+    q = Patcher(raw)
     for at, count in _RUNS:
         q.delete_rows("S", at, count)
     q.refresh_caches()
