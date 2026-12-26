@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections import Counter
 
 from .. import errors as E
 from ..inventory.capability import matrix_markdown
@@ -20,18 +21,11 @@ def _print(obj, as_json: bool, human: str | None = None) -> None:
 
 
 def _plan_human(p) -> str:
-    counts = {}
-    for e in p.ledger:
-        counts[e.status] = counts.get(e.status, 0) + 1
-    ops = {}
-    for o in p.operations:
-        ops[o["op"]] = ops.get(o["op"], 0) + 1
-    lines = [f"plan {p.plan_id}  status: {p.status.upper()}",
-             "  records: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())),
-             "  operations: " + ", ".join(f"{k} {v}" for k, v in sorted(ops.items()))]
-    for e in p.exceptions:
-        lines.append(f"  [{e.severity}] {e.kind}: {e.message}")
-    return "\n".join(lines)
+    counts, ops = Counter(e.status for e in p.ledger), Counter(o["op"] for o in p.operations)
+    return "\n".join([f"plan {p.plan_id}  status: {p.status.upper()}",
+                      "  records: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())),
+                      "  operations: " + ", ".join(f"{k} {v}" for k, v in sorted(ops.items()))] +
+                     [f"  [{e.severity}] {e.kind}: {e.message}" for e in p.exceptions])
 
 
 def _learn_human(b) -> str:

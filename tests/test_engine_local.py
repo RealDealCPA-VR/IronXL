@@ -7,6 +7,7 @@ certified.
 """
 from __future__ import annotations
 
+import datetime as dt
 import io
 import re
 import shutil
@@ -370,3 +371,69 @@ def test_a_this_row_reference_reads_its_own_table_beside_another(tmp_path):
     for res in (whole, local):
         assert not res.failed and _same(res.values.get(("S", 3, 9)), 66.0), (res.failed, res.values)
         assert not _same(res.values[("S", 3, 9)], model.get("S", 3, 9).cached)          # the wrong cache is caught
+
+
+def _dates(tmp_path, rows, caches, named=False):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "S"
+    wb.defined_names["Age"] = DefinedName("Age", attr_text='DATEDIF(S!$A$1,S!$B$1,"YD")')
+    for r, (a, b, unit) in enumerate(rows, start=1):
+        ws.append([(a - dt.date(1899, 12, 30)).days, (b - dt.date(1899, 12, 30)).days, f'=DATEDIF(A{r},B{r},"{unit}")',
+                   f"=IFERROR(C{r},7)", None, "=Age+0" if named else None])
+    p = tmp_path / "dates.xlsx"
+    wb.save(p)
+    p.write_bytes(_inject_caches(p.read_bytes(), {("S", r, c): v for r, v in enumerate(caches, start=1)
+                                                  for c in (3, 4)}))
+    return p, load_model(SafePackage(p.read_bytes(), name=p.name))
+
+
+def test_datedif_is_excels_in_both_modes_and_a_wrong_cache_is_caught(tmp_path, monkeypatch):
+    # Excel's results; the engine's own DATEDIF gives #NUM! for "d" and 1, 1, 28 for these MD
+    rows = [(dt.date(2026, 10, 2), dt.date(2026, 11, 30), "d"), (dt.date(2020, 1, 31), dt.date(2020, 3, 1), "MD"),
+            (dt.date(2015, 1, 31), dt.date(2015, 3, 1), "md"), (dt.date(2020, 2, 29), dt.date(2021, 2, 28), "MD"),
+            (dt.date(2020, 2, 29), dt.date(2021, 2, 28), "m")]
+    excel = [59.0, -1.0, -2.0, 30.0, 11.0]
+    p, model = _dates(tmp_path, rows, [58.0, *excel[1:]])          # a wrong cache for the days
+    monkeypatch.setattr(L, "CHUNK", 2)
+    monkeypatch.setenv("IRONXL_ENGINE_WORKERS", "2")
+    for res in (B.run_formulas(p, ["S"]), B.run_formulas_local(model, [(s, r, c) for s, r, c, _ in
+                                                                       model.formula_cells()])):
+        assert not res.failed and not res.uncovered, (res.failed, res.uncovered)
+        assert [res.values[("S", r, 3)] for r in range(1, 6)] == excel, res.values
+    assert model.get("S", 1, 3).cached == 58.0 and "2 worker processes" in res.mode
+
+
+def test_a_datedif_case_not_computed_exactly_is_not_covered(tmp_path):
+    # Excel's YD over the end of February follows no rule found: neither it nor what reads it (IFERROR, a
+    # defined name) is evidence
+    p, model = _dates(tmp_path, [(dt.date(2023, 1, 24), dt.date(2023, 6, 23), "YD")], [150.0], named=True)
+    whole = B.run_formulas(p, ["S"])
+    assert not whole.failed and {("S", 1, 3), ("S", 1, 4), ("S", 1, 6)} <= whole.uncovered.keys(), whole.values
+    local = B.run_formulas_local(model, [("S", 1, 3), ("S", 1, 6)])
+    assert {("S", 1, 3), ("S", 1, 6)} <= local.uncovered.keys() and not local.values, local.values
+
+
+def test_local_mode_reads_names_holding_formulas_as_whole_workbook_mode_does(tmp_path):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "S"
+    ws["A1"], ws["A2"] = 45000, 3
+    for n, t in {"Age": "S!$A$1+1", "Arr": "{1,2;3,4}", "Dbl": "S!$A$1:$A$2*2", "Rng": "S!$A$1:$A$2", "Txt": '"ab"',
+                 "Bad": "S!$A$1/0", "Y": "SUM(Rng)*2"}.items():
+        wb.defined_names[n] = DefinedName(n, attr_text=t)
+    # Excel's results; local mode used to fail every one of these but SUM over a name holding a range
+    want = {"Age*2+Age": 135003.0, "SUM(Arr)": 10.0, "SUM(Dbl)": 90006.0, 'Txt&"c"': "abc", "IFERROR(Bad,5)": 5.0,
+            "Bad+1": "#DIV/0!", "Y+1": 90007.0, "INDEX(Dbl,2)": 6.0}
+    for r, f in enumerate(want, start=1):
+        ws.cell(r, 6, "=" + f)
+    p = tmp_path / "names.xlsx"
+    wb.save(p)
+    p.write_bytes(_inject_caches(p.read_bytes(), {("S", r, 6): v for r, v in enumerate(want.values(), start=1)}
+                                 | {("S", 1, 6): 135000.0}))          # a wrong cache
+    model = load_model(SafePackage(p.read_bytes(), name=p.name))
+    whole = B.run_formulas(p, ["S"])
+    local = B.run_formulas_local(model, [(s, r, c) for s, r, c, _ in model.formula_cells()])
+    for res in (whole, local):
+        assert not res.uncovered and [res.values.get(("S", r, 6)) for r in range(1, 9)] == list(want.values()), res
+    assert model.get("S", 1, 6).cached == 135000.0

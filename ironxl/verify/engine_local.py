@@ -152,12 +152,19 @@ def build_jobs(model, keys, arrays: bool = False):
         refs = [(ref.resolved_sheet(s), ref) for ref in references_in(f)]
         problem = None
         cell_names = {}
+
+        def add_name(n, depth=0):           # the names it reads first: they are evaluated before it
+            text = model.names.get((n.lower(), None))
+            if text is not None and depth <= 5:
+                for m in names_in(text):
+                    add_name(m, depth + 1)
+                cell_names.setdefault(n.upper(), text)
         for n in names_in(f):
             targets = _name_targets(model, n)
             if targets is None:
                 problem = f"defined name {n} not suppliable"
                 break
-            cell_names[n.upper()] = model.names[(n.lower(), None)]
+            add_name(n)
             refs.extend(targets)
         supply = {}
         if problem is None:
@@ -213,9 +220,11 @@ def eval_job(job: dict) -> list[tuple]:
     from formulas.functions import replace_empty
     from formulas.ranges import Ranges, _shape
     from formulas.tokens.operand import Error, XlError
-    from .backends import _norm
+    from . import backends
 
-    values = job["values"]
+    values, _norm = job["values"], backends._norm
+    if any("DATEDIF" in t.upper() for t in [*job["names"].values(), *(c[3] for c in job["cells"])]):
+        backends.engine_functions()       # loads the engine's whole library: only where a formula needs it
 
     def engine_value(v):
         if isinstance(v, tuple) and len(v) == 2 and v[0] == "#ERR":
@@ -249,6 +258,8 @@ def eval_job(job: dict) -> list[tuple]:
     def arg(k, bounds):
         if isinstance(k, XlError):
             return Ranges().push("A1:", np.asarray([[k]], object))
+        if k in bad_names:
+            raise ValueError(bad_names[k])
         if k in name_values:
             v, b = name_values[k]
             bounds.extend(b)
@@ -258,16 +269,20 @@ def eval_job(job: dict) -> list[tuple]:
         return val
 
     # defined names: compiled by the engine (as its workbook loader does for global names) and evaluated
-    # once; formulas receive the name's Ranges, exactly as in whole-workbook mode
+    # once; as in whole-workbook mode, a name holding a range is a reference and any other is an input
     name_values: dict = {}
+    bad_names: dict = {}            # name -> why formulas reading it are not covered
     for nm, text in job["names"].items():
         ref = Ref(nm, "=" + text.lstrip("="), context=_CTX).compile(context=_CTX)
         nb: list = []
+        refused = backends.DATEDIF_REFUSED[0]
         try:
             name_values[ref.output] = (ref.func(*[arg(i, nb) for i in ref.inputs]), nb)
-        except Exception:
-            continue                  # formulas using it then fail to compile or evaluate: not covered
-    name_refs = {k: v for k, (v, _b) in name_values.items()}
+            if backends.DATEDIF_REFUSED[0] > refused:
+                bad_names[ref.output] = "a DATEDIF case IronXL does not compute exactly"
+        except Exception as exc:
+            bad_names[ref.output] = f"defined name {nm}: {type(exc).__name__}: {exc}"
+    name_refs = {k: v if isinstance(v, Ranges) else None for k, (v, _b) in name_values.items()} | dict.fromkeys(bad_names)
 
     out = []
     for s, r, c, f in job["cells"]:
@@ -276,12 +291,15 @@ def eval_job(job: dict) -> list[tuple]:
             text = text[1:]
         sheet_q = s.upper().replace("'", "''")
         bounds: list = []
+        refused = backends.DATEDIF_REFUSED[0]
         try:
             cell = Cell(f"'[{BOOK}]{sheet_q}'!{cell_name(r, c)}", text, context=_CTX)
             cell.compile(references=name_refs, context=_CTX)
             if cell.func is None:          # not a formula to the engine
                 raise ValueError("engine did not compile a formula")
             res = cell.func(*[arg(k, bounds) for k in cell.inputs])
+            if backends.DATEDIF_REFUSED[0] > refused:
+                raise ValueError("a DATEDIF case IronXL does not compute exactly")
             if job.get("array"):          # the whole result, at the size the engine gave it
                 a = np.asarray(replace_empty(res), object)
                 if a.ndim == 0:

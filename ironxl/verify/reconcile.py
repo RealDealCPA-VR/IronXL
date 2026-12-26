@@ -18,12 +18,17 @@ import re
 from collections import Counter, defaultdict
 from decimal import Decimal, InvalidOperation
 
+import functools
+
+from openpyxl.formula.tokenizer import Token, Tokenizer
+
+from ..formulas.engine_form import engine_formula
 from ..formulas.references import cell_name
-from ..formulas.translate import references_in
 from ..ir.schema import Check
+from .shadow import range_box
 from .sources import (_MONTHS, as_period, column_rules, date_order, same_when, to_date, file_sha256, is_date, key_text, month_axis_start,
                       other_period, period_columns, period_text, points, read_source, region_currency, said_percent, same_header, source_years,
-                      sub_periods, to_decimal, years_named)
+                      period_tokens, to_decimal, years_named)
 
 
 def _dec(v) -> Decimal | None:
@@ -75,9 +80,10 @@ def load_inputs(plan, in_memory: dict | None) -> tuple[dict, list[str], list[str
     return tables, problems, unresolved
 
 
-def reconcile(plan, bundle, out_model, final_rows, inputs) -> tuple[Check, dict]:
+def reconcile(plan, bundle, out_model, final_rows, inputs, ref_model=None) -> tuple[Check, dict]:
     """``final_rows(region) -> list[int]``: output rows of a region (mapped reference rows + inserted rows);
-    ``inputs``: what ``load_inputs`` returned."""
+    ``inputs``: what ``load_inputs`` returned; ``ref_model``: the reference workbook, for its formulas reading
+    names (rule R)."""
     bp = bundle.blueprint
     regs = {r.id: r for r in bp.regions}
     tables, problems, unresolved = inputs
@@ -97,10 +103,9 @@ def reconcile(plan, bundle, out_model, final_rows, inputs) -> tuple[Check, dict]
     stats["periods"] = {}
     for inp in (i for i in plan.inputs if i["name"] in tables):
         name = inp["name"]
-        ev = stats["periods"][name] = source_years([name, re.split(r"[\\/]", str(inp.get("source")))[-1]],
-                                                   tables[name])
         files = [name, re.split(r"[\\/]", str(inp.get("source")))[-1]]
-        subs = {p for n in files for p in sub_periods(re.sub(r"@FY\d+$", "", n))}
+        ev = stats["periods"][name] = source_years(files, tables[name])
+        subs = {t[2:] for n in files for t in period_tokens(n.split("@FY")[0]) if t[3] in "QM"}
         said = (f"FY{'/'.join(ev)}" if ev and period_of[name] not in ev else
                 ", ".join(map(period_text, sorted(subs))) if roles[name] == "current" and given and
                 other_period(given, subs) else None)
@@ -128,11 +133,11 @@ def reconcile(plan, bundle, out_model, final_rows, inputs) -> tuple[Check, dict]
             unresolved.append(f"{b.table}: no records, bound to {reg.id} without an approved region_policies empty: "
                               "allowed")
         _reconcile_region(bp, reg, b, tables[b.table], ledger, out_model, final_rows(reg), problems,
-                          unresolved, stats, used[b.table])
+                          unresolved, stats, used[b.table], ref_model)
     # a table named for one bound region's sheet ('tb_jan_2026' for 'Jan') feeds that one, not another
     fed = {b.table: regs[b.region_id] for b in plan.bindings if b.region_id in regs and b.table in tables
            and roles.get(b.table, "current") == "current"}
-    marks = {g.id: _name_tokens(f"{g.sheet} {g.title or ''}") for g in fed.values()}
+    marks = {g.id: _region_words(bp, g, out_model) for g in fed.values()}
     own = {rid: t - set().union(*(o for r, o in marks.items() if r != rid)) for rid, t in marks.items()}
     for table, reg in fed.items():
         named = _name_tokens(table)
@@ -209,7 +214,7 @@ def _vs_reference(bp, reg, b, recs, year, rules=None) -> list[tuple[Decimal, boo
     out = []
     for fid, col in b.field_map.items():
         rule = rules[fid] if rules else column_rules(region_currency(reg), [r.get(col) for _l, r in recs], getattr(
-            recs, "decimal_comma", False), fields[fid].unit == "percent", points(fields[fid]), col, True)
+            recs, "decimal_comma", False), fields[fid].unit == "percent", points(fields[fid]), col)
         for _l, rec in recs:
             at = (rowof.get(key_text(rec.get(b.key_column), year, start)), fields[fid].col)
             if (v := to_decimal(rec.get(col), *rule)[0]) is not None and at in cells:
@@ -309,7 +314,8 @@ def _out_identity(reg, ident, row, out_model, year, start, clash) -> str | None:
     return None if any(p is None for p in parts) else " | ".join(parts)
 
 
-def _reconcile_region(bp, reg, b, recs, ledger, out_model, rows, problems, unresolved, stats, used) -> None:
+def _reconcile_region(bp, reg, b, recs, ledger, out_model, rows, problems, unresolved, stats, used,
+                      ref_model=None) -> None:
     """``used``: filled with the source columns that play a real role here."""
     columns = {c for _l, r in recs for c in r}
     unreported = {}         # field -> its approved null policy's value: the data has no column for it (YTD)
@@ -334,21 +340,52 @@ def _reconcile_region(bp, reg, b, recs, ledger, out_model, rows, problems, unres
     named = years_named(b.table, file=True)
     if named and str(year) not in named:
         problems.append(f"{b.table} is named for {named}, not {year}, but its records were bound")
-    for col in b.field_map.values():
-        if (ys := years_named(col)) and str(year) not in ys:
+    hr = reg.header_row or reg.first_row - 1             # the output's header row: above the region's first row
+    ohr = rows[0] - (reg.first_row - hr) if rows else hr
+    shown = {}                         # rule B: a header rolled with the period is matched as the output shows it
+    for f in reg.fields:
+        head = out_model.get(reg.sheet, ohr, f.col) if ohr >= 1 else None
+        if head is not None and isinstance(head.value, str) and period_tokens(str(f.header or "")):
+            shown[f.id] = head.value
+    for fid, col in b.field_map.items():               # a header naming a month or quarter: checked at its grain
+        if (ys := years_named(col)) and str(year) not in ys and not any(
+                t[3] in "QM" for t in period_tokens(shown.get(fid, ""))):
             problems.append(f"{b.table}: column '{col}' is labelled {'/'.join(ys)}, not {year}, but was bound")
+    for fid, col in b.field_map.items():               # the month or quarter the output's header names
+        if fid in shown and _other_grain(col, shown[fid]):
+            problems.append(f"{b.table}: column '{col}' is for another period than its field's header "
+                            f"{shown[fid]!r} in the output, but was bound")
     hr = reg.header_row or reg.first_row - 1
     dated = [f"{c.sheet}!{c.ref}" for c in bp.cells if c.kind == "d" and (
         c.sheet == reg.sheet and c.row == hr or f"{c.sheet}!{c.ref}" in bp.period.cells)]
     if dated and str(year) != bp.period.reference:
         unresolved.append(f"{dated[0]}: a date, not rolled from {bp.period.reference} to {year}")
     rules = {fid: column_rules(cur, [r.get(col) for _l, r in recs], getattr(recs, "decimal_comma", False), fid in pct,
-                               any(points(f) for f in reg.fields if f.id == fid), col, True)
+                               any(points(f) for f in reg.fields if f.id == fid), col)
              for fid, col in b.field_map.items()}
     unresolved += [f"{b.table}: column '{col}' is headed in percent, but not every value is above 1: percentage "
                    "points or fractions?" for fid, col in b.field_map.items() if fid in pct and rules[fid][2] !=
                    "hundredths" and said_percent(col, vals := [r.get(col) for _l, r in recs]) and any(
                        v not in (None, "") for v in vals)]
+    for fid, col in b.field_map.items():      # rule P2: points or fractions, by the reference's own values
+        f = next((x for x in reg.fields if x.id == fid), None)
+        if f is None or f.role != "input" or "%" in f"{f.header}{f.number_format}" or rules[fid][0] is False:
+            continue
+        at = {c.row: c.value for c in bp.cells if c.sheet == reg.sheet and c.col == f.col}
+        ref = [abs(d) for rr in reg.rows if (d := _dec(at.get(rr.row)))]
+        raw = [str(r.get(col)).strip() for _l, r in recs if str(r.get(col) or "").strip()]
+        got = {x: v for x in raw if (v := to_decimal(x, *rules[fid])[0]) is not None}
+        new = [(abs(v), "%" in x) for x, v in got.items() if v]
+        ref = [d for d in ref if d]
+        say, part = None, lambda d: d < 1 and d != d.to_integral_value()      # a fraction: 0 < |v| < 1
+        if len(ref) >= 2 and new and all(d > 1 for d in ref) and all(part(v) or p for v, p in new):
+            say = "whole numbers", "fractions"
+        elif len(ref) >= 2 and new and all(map(part, ref)) and all(v > 1 and not p for v, p in new):
+            say = "fractions", "whole numbers"
+        if say:                       # unread, as the plan must leave it: a value written from it fails below
+            unresolved.append(f"{b.table}: column '{col}': the workbook holds {say[0]} "
+                              f"({', '.join(map(str, ref[:2]))}) where the data gives {say[1]} ({', '.join(raw[:2])})")
+            rules[fid] = (False, *rules[fid][1:])
     raws = defaultdict(set)
     for rr in reg.rows:
         raws[key_text(rr.key, bp.period.reference, start)].add(str(rr.key).strip().casefold())
@@ -379,17 +416,19 @@ def _reconcile_region(bp, reg, b, recs, ledger, out_model, rows, problems, unres
                  for c, n in Counter(b.field_map.values()).items() if n > 1]
     for fid, col in b.field_map.items():
         f = next((x for x in reg.fields if x.id == fid), None)
-        other = f and next((x for x in reg.fields if x is not f and x.role == "input" and same_header(x.header, col)
-                            and not same_header(f.header, col)), None)
-        exact = f and not same_header(f.header, col, kin=False) and next(
-            (c for c in columns if same_header(f.header, c, kin=False)), None)
+        fh = shown.get(fid, f and f.header)
+        other = f and next((x for x in reg.fields if x is not f and x.role == "input" and same_header(
+            shown.get(x.id, x.header), col) and not same_header(fh, col)), None)
+        exact = f and not same_header(fh, col, kin=False) and next(
+            (c for c in columns if same_header(fh, c, kin=False)), None)
         if f and exact and not other and approved.get(fid) != col:
-            problems.append(f"{b.table}: column '{col}' is bound to {f.header!r}, although '{exact}' is headed so")
-        elif f and (other or approved.get(fid) != col and not same_header(f.header, col) and
+            problems.append(f"{b.table}: column '{col}' is bound to {fh!r}, although '{exact}' is headed so")
+        elif f and (other or approved.get(fid) != col and not same_header(fh, col) and
                     not same_header(fid, col)):
             (unresolved if approved.get(fid) == col else problems).append(
-                f"{b.table}: column '{col}' is bound to {f.header or fid!r}" + (
-                    f" but is labelled like {other.header!r}" if other else ", whose header it does not match"))
+                f"{b.table}: column '{col}' is bound to {fh or fid!r}" + (
+                    f" but is labelled like {shown.get(other.id, other.header)!r}" if other else
+                    ", whose header it does not match"))
         if f and (hd := _iso_day(heads.get(f.col))) and (cd := _iso_day(col)) and hd != cd:      # week of 5 Jan
             unresolved.append(f"{b.table}: column '{col}' is dated {cd}, the field it feeds {hd}")
         want = (_scale_of(f.header) if f and _scale_of(f.header) != 1 else _scale_of(reg.title))
@@ -497,7 +536,7 @@ def _reconcile_region(bp, reg, b, recs, ledger, out_model, rows, problems, unres
                  if rr.row in renamed or not (reg.absence == "remove" and rr.row not in {
                      ref_rows[x] for x in present if x in ref_rows})} | {
             key_text(rec.get(col)) for line, rec in recs if status_of[line] == "new"}
-        if old not in after and _read_by_name(bp, reg, f.col):
+        if old not in after and _read_by_name(bp, reg, f.col, ref_model):
             unresolved.append(f"{item}: formulas look {old!r} up by name, and no other row keeps it")
         else:
             problems.append(item)
@@ -518,7 +557,7 @@ def _reconcile_region(bp, reg, b, recs, ledger, out_model, rows, problems, unres
                 parts[fmt[r0]].append((line, rec.get(col)))
         for c, part in parts.items():
             rule = column_rules(cur, [v for _l, v in part], getattr(recs, "decimal_comma", False), c,
-                                points(fields[fid]), col, True)
+                                points(fields[fid]), col)
             by_row.update({(fid, line): rule for line, _v in part})
     for row, items in consumed_rows.items():
         if len(items) > 1 and pol.get("duplicates") != "sum":
@@ -587,8 +626,7 @@ def _reconcile_region(bp, reg, b, recs, ledger, out_model, rows, problems, unres
     # an ignored column headed like a field the binding leaves unfed: the output keeps the reference's value there
     fed = {*b.field_map, *b.label_columns, *([reg.group_field] if b.group_column else [])}
     base = b.table.split("@FY")[0]
-    for c in set(bp.rules.ignore_columns.get("*", [])) | set(bp.rules.ignore_columns.get(base, [])) | set(
-            bp.rules.ignore_columns.get(b.table, [])):
+    for c in {c for t in ("*", base, b.table) for c in bp.rules.ignore_columns.get(t, [])}:
         for f in (f for f in reg.fields if f.role != "key" and f.id not in fed and same_header(f.header, c)):
             for row, items in consumed_rows.items():
                 v, ci = items[0][1].get(c), out_model.get(reg.sheet, row, f.col)
@@ -623,20 +661,132 @@ def _period_like(v) -> bool:
         k != ""
 
 
-_BY_NAME = re.compile(r"\b(?:(?:SUM|COUNT|AVERAGE)IFS?|MAXIFS|MINIFS|[VHX]?LOOKUP|MATCH)\s*\(", re.I)
+# rule R: the functions that compare a range with a name. (criterion argument, searched argument, the part of the
+# range compared: its first column, first row or all of it); criteria functions take (range, criterion) pairs
+_LOOKS = {"VLOOKUP": (0, 1, "col"), "HLOOKUP": (0, 1, "row"), "MATCH": (0, 1, "all"), "XMATCH": (0, 1, "all"),
+          "XLOOKUP": (0, 1, "all"), "LOOKUP": (0, 1, "all"), "SUMIF": (1, 0, "all"), "COUNTIF": (1, 0, "all"),
+          "AVERAGEIF": (1, 0, "all")}
+_PAIRS = {"SUMIFS": 1, "COUNTIFS": 0, "AVERAGEIFS": 1, "MAXIFS": 1, "MINIFS": 1}     # first criteria range
+_DATABASE = {"DSUM": 0, "DCOUNT": 0, "DCOUNTA": 0, "DGET": 0, "DAVERAGE": 0, "DMAX": 0, "DMIN": 0, "DPRODUCT": 0,
+             "DSTDEV": 0, "DSTDEVP": 0, "DVAR": 0, "DVARP": 0, "GETPIVOTDATA": 1}
+_COMPARE = ("=", "<>")
+_TIGHT = {":", "^", "*", "/", "+", "-", "&", "%"}          # operators binding tighter than a comparison
+_MAYBE = re.compile(r"[=<>]|\b(?:%s)\(" % "|".join(sorted({*_LOOKS, *_PAIRS, *_DATABASE})), re.I)   # else no read
 
 
-def _read_by_name(bp, reg, col) -> bool:
-    """A reference formula outside the region's rows that looks records up (criteria, lookups) over column ``col``
-    of those rows: it reads that column's names."""
-    for c in bp.cells:
-        if c.kind == "f" and _BY_NAME.search(c.formula or "") and not (
-                c.sheet == reg.sheet and reg.first_row <= c.row <= reg.last_row) and any(
-                ref.resolved_sheet(c.sheet) == reg.sheet and (ref.start.col or 1) <= col <= (
-                    (ref.end or ref.start).col or 16384) and (ref.start.row or 1) <= reg.last_row and (
-                    (ref.end or ref.start).row or 1 << 20) >= reg.first_row for ref in references_in(c.formula)):
-            return True
-    return False
+@functools.lru_cache(maxsize=1 << 14)
+def _name_reads(text: str) -> tuple:
+    """The by-name reads of a formula's text (A1 references): ((range operand, part, criterion), ...), a criterion
+    ('text', s), ('cell', operand) or None (anything else)."""
+    if not _MAYBE.search(text[1:] if text.startswith("=") else text):
+        return ()
+    try:
+        items = [t for t in Tokenizer(text if text.startswith("=") else "=" + text).items if t.type != Token.WSPACE]
+    except Exception:
+        return ()
+    rng = lambda t: t is not None and t.type == Token.OPERAND and t.subtype == Token.RANGE     # noqa: E731
+
+    def crit(arg):
+        t = arg[0] if len(arg) == 1 else None
+        return ("text", t.value[1:-1].replace('""', '"')) if t is not None and t.type == Token.OPERAND and \
+            t.subtype == Token.TEXT else ("cell", t.value) if rng(t) else None
+    out, stack = [], []           # [name, args, current arg tokens]
+    for i, t in enumerate(items):
+        if t.type == Token.OP_IN and t.value in _COMPARE:      # 3. a range compared with a name, anywhere
+            a, b = items[i - 1] if i else None, items[i + 1] if i + 1 < len(items) else None
+            before, after = items[i - 2] if i > 1 else None, items[i + 2] if i + 2 < len(items) else None
+            plain_a = a is not None and a.type == Token.OPERAND and not (
+                before is not None and (before.type in (Token.OP_IN, Token.OP_PRE) and before.value in _TIGHT))
+            plain_b = b is not None and b.type == Token.OPERAND and not (
+                after is not None and (after.type in (Token.OP_IN, Token.OP_POST) and after.value in _TIGHT))
+            for x, y, px, py in ((a, b, plain_a, plain_b), (b, a, plain_b, plain_a)):
+                if rng(x) and px and (":" in x.value or y is not None and y.subtype == Token.TEXT and py):
+                    out.append((x.value, "all", crit([y]) if py else None))
+        if t.type == Token.FUNC and t.subtype == Token.OPEN:
+            if stack:
+                stack[-1][2].append(None)          # a nested call: not a plain argument
+            stack.append([t.value[:-1].upper().removeprefix("_XLFN.").removeprefix("_XLWS."), [], []])
+        elif t.type == Token.SEP and t.subtype == Token.ARG and stack:
+            stack[-1][1].append(stack[-1][2])
+            stack[-1][2] = []
+        elif t.type == Token.FUNC and t.subtype == Token.CLOSE and stack:
+            name, args, cur = stack.pop()
+            args.append(cur)
+            specs = [_LOOKS[name]] if name in _LOOKS else \
+                [(k + 1, k, "all") for k in range(_PAIRS[name], len(args) - 1, 2)] if name in _PAIRS else []
+            for ci, ri, part in specs:            # 1. criteria ranges, 2. lookup arrays
+                if ri < len(args) and len(args[ri]) == 1 and rng(args[ri][0]):
+                    out.append((args[ri][0].value, part, crit(args[ci]) if ci < len(args) else None))
+            k = _DATABASE.get(name)               # 4. a database range: each column, by names not told
+            if k is not None and k < len(args) and len(args[k]) == 1 and rng(args[k][0]):
+                out.append((args[k][0].value, "cols", None))
+        elif stack:
+            stack[-1][2].append(t)
+    return tuple(out)
+
+
+def _name_of(c, sheet, cells) -> tuple:
+    """A criterion's names (rule R) and the cell it is: a text literal with no wildcard ('*', '?', '~') and no
+    leading '<', '>' or '='; or one cell holding text and no formula. Else names None."""
+    if c is None:
+        return None, None
+    if c[0] == "text":
+        return (None if re.search(r"[*?~]", c[1]) or c[1][:1] in "<>=" else frozenset([c[1]])), None
+    x = range_box(c[1], sheet)
+    if not x or x[1] != x[2] or x[3] != x[4]:
+        return None, None
+    v = cells(x[0], x[1], x[3]) if cells else None
+    return (frozenset([v]) if isinstance(v, str) else None), (x[0], x[1], x[3])
+
+
+def name_readers(formula, sheet, row, col, tables, cells=None):
+    """Rule R: each range ``formula`` (in cell ``row``, ``col`` of ``sheet``) reads by name, as (range_box, names):
+    range_box (sheet, r1, c1, r2, c2), Excel Table references read as A1, whole columns and rows to the sheet's
+    limits; names, the set of names it compares the range against, or None when any name cannot be told (read as
+    every name). The reads: the criteria ranges of SUMIF(S), COUNTIF(S), AVERAGEIF(S), MAXIFS, MINIFS (by their
+    criteria); the lookup array of VLOOKUP (its first column), HLOOKUP (its first row), MATCH, XMATCH, XLOOKUP and
+    LOOKUP (by the lookup value); a range compared '=' or '<>' with a literal or one cell anywhere (SUMPRODUCT,
+    SUM(IF()), FILTER...; one cell against a range of several, the cell is the name); the database of the
+    D-functions and GETPIVOTDATA (one box per column of the database, names None). ``tables``: the workbook's Excel
+    Tables {name: TableDef}; ``cells``: ``cells(sheet, row, col)``, a constant text cell's value (else None), so a
+    one-cell criterion is named."""
+    for box, names, _w in _name_reads_at(formula, sheet, row, col, tables, cells):
+        yield box, names
+
+
+def _name_reads_at(formula, sheet, row, col, tables, cells=None):
+    """``name_readers``, each with the criterion's cell (sheet, row, col) or None."""
+    f = str(formula or "")
+    f = (engine_formula(f, sheet, row, tables or {}, col) or f) if "[" in f else f
+    for operand, part, c in _name_reads(f):
+        x = range_box(operand, sheet)
+        if not x:
+            continue
+        s, r1, r2, c1, c2 = x
+        if part == "cols":
+            yield from (((s, r1, k, r2, k), None, None) for k in range(c1, c2 + 1))
+            continue
+        box = (s, r1, c1, r1 if part == "row" else r2, c1 if part == "col" else c2)
+        yield (box, *_name_of(c, sheet, cells))
+
+
+def text_cells(model):
+    """``name_readers``' ``cells`` for a workbook model: a constant text cell's value."""
+    def cells(sheet, row, col):
+        ci = model.get(sheet, row, col)
+        return ci.value if ci is not None and ci.kind == "s" else None
+    return cells
+
+
+def _read_by_name(bp, reg, col, model) -> bool:
+    """A reference formula outside the region's rows that reads column ``col`` of those rows by name (rule R)."""
+    if model is None:
+        return False
+    defs, cells = model.table_defs(), text_cells(model)
+    return any(not (sh.casefold() == reg.sheet.casefold() and reg.first_row <= r <= reg.last_row) and
+               any(x[0].casefold() == reg.sheet.casefold() and x[2] <= col <= x[4] and x[1] <= reg.last_row and x[3] >= reg.first_row
+                   for x, _n in name_readers(ci.formula, sh, r, c, defs, cells))
+               for sh, r, c, ci in model.formula_cells())
 
 
 def _iso_day(v) -> str | None:
@@ -650,12 +800,35 @@ def _iso_day(v) -> str | None:
 def _name_tokens(text) -> set[str]:
     """The words a name is made of, numbers set aside: months (as 'jan'), quarters ('q1') and words of 2+ letters."""
     t = str(text or "").casefold()
-    out = {f"q{q}" for q in re.findall(r"(?<![a-z])q([1-4])(?!\d)", t)}
-    for w in re.findall(r"[a-z]+", t):
-        mon = next((m[:3] for m in _MONTHS if len(w) >= 3 and m.startswith(w)), None)
-        if mon or len(w) >= 2:
-            out.add(mon or w)
-    return out
+    return {f"q{q}" for q in re.findall(r"(?<![a-z])q([1-4])(?!\d)", t)} | {
+        next((m[:3] for m in _MONTHS if len(w) >= 3 and m.startswith(w)), w) for w in re.findall(r"[a-z]+", t)
+        if len(w) >= 2}
+
+
+def _region_words(bp, reg, out_model) -> set[str]:
+    """Rule B: the words a region is named by, its sheet's and its title's, the title as the output writes it
+    (rolled): a title naming its month or quarter gives the region's month and quarter words, not the sheet name."""
+    cell = next((c for c in bp.cells if c.sheet == reg.sheet and c.kind == "s" and c.value == reg.title and
+                 c.row < reg.first_row), None) if reg.title else None
+    oc = out_model.get(reg.sheet, cell.row, cell.col) if cell else None
+    title = oc.value if oc is not None and isinstance(oc.value, str) else reg.title or ""
+    words, sheet = _name_tokens(title), _name_tokens(reg.sheet)
+    periods = {m[:3] for m in _MONTHS} | {f"q{q}" for q in range(1, 5)}
+    return words | (sheet - periods if words & periods or _name_tokens(reg.title) & periods else sheet)
+
+
+def _other_grain(src, head) -> bool:
+    """Rule B: a source column headed for another month or quarter than the output's header of its field, at the
+    header's grain (both name one: months compared as months, else as quarters)."""
+    a = {t[2:] for t in period_tokens(str(src or "")) if t[3] in "QM"}
+    h = {t[2:] for t in period_tokens(str(head or "")) if t[3] in "QM"}
+    if not a or not h:
+        return False
+    g = "M" if any(k == "M" for _y, k, _i in a) and any(k == "M" for _y, k, _i in h) else "Q"
+
+    def at(ps):
+        return {(y, i if k == g else (i - 1) // 3 + 1) for y, k, i in ps if k == g or k == "M"}
+    return at(a) != at(h)
 
 
 def _pct_format(fmt) -> bool:

@@ -12,9 +12,12 @@ import re
 from functools import lru_cache
 from decimal import Decimal
 
-MONTHS = _MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september",
-           "october", "november", "december"]
-_MONTH_RE = re.compile(r"^(?:(\d{4})[-/.](\d{1,2})(?:[-/.]\d{1,2})?|(\d{1,2})[-/.](\d{4}))$")
+from ..infer.periods import MONTHS as _MONTHS
+# K, K2: a year 1900-2099 and two month digits after it ('2025.01'; '2026.1' and '202601' are codes: keys fold years,
+# so 202503 and 202603 would be one key) or before it (one before '/': '1/2025'), or a year-first date, one separator
+# twice ('2026-01-15'); never a day- or month-first date, nor a split year ('2025-26', as G2)
+_MONTH_RE = re.compile(r"^(?:(?P<y>(?:19|20)\d\d)(?:(?P<ns>[-_./])(?P<m>\d\d)|(?P<s>[-/.])(?P<dm>\d\d)(?P=s)\d{1,2})|"
+                       r"(?P<rm>\d\d|\d(?=/))[-_./](?P<ry>(?:19|20)\d\d))$")
 CURRENCIES = {"us$": "USD", "$": "USD", "a$": "AUD", "c$": "CAD", "nz$": "NZD", "hk$": "HKD", "s$": "SGD",
               "r$": "BRL", "mx$": "MXN", "€": "EUR", "£": "GBP", "¥": "JPY", "usd": "USD", "eur": "EUR",
               "gbp": "GBP", "jpy": "JPY", "cad": "CAD", "aud": "AUD", "chf": "CHF", "inr": "INR", "mxn": "MXN"}
@@ -53,31 +56,6 @@ SYNONYMS = {
     "revenue": {"revenue", "sales", "income", "rev"},
     "expenses": {"expenses", "expense", "costs", "cost", "spend", "opex"},
 }
-
-
-def parse_period(text) -> tuple[str, str, int | None] | None:
-    """A period as (year, kind, index): a year '2026', 'FY2026', 'FY26' -> ('2026', 'year', None); a quarter 'Q1 2026',
-    '2026-Q1', '2026Q1', 'Q1-26' -> ('2026', 'quarter', 1); a month 'Dec 2026', 'December 2026', 'Dec2026', 'Dec-26',
-    '2026-12', '12/2026' -> ('2026', 'month', 12). None if it is none of these."""
-    t = re.sub(r"\s+", " ", str(text or "").strip().lower())
-    yy = r"'?((?:19|20)?\d\d)"
-
-    def year(y):
-        return y if len(y) == 4 else "20" + y
-    if m := re.fullmatch(r"(?:(?:fy|cy) ?'?)?((?:19|20)\d\d)|(?:fy|cy) ?'?(\d\d)", t):
-        return year(m[1] or m[2]), "year", None
-    if m := re.fullmatch(rf"q([1-4])[ ./_-]?{yy}", t):
-        return year(m[2]), "quarter", int(m[1])
-    if m := re.fullmatch(r"((?:19|20)\d\d)[ ./_-]?q([1-4])", t):
-        return m[1], "quarter", int(m[2])
-    if (m := re.fullmatch(rf"([a-z]+)\.?[ ./_-]?{yy}", t)) and len(m[1]) >= 3 and (
-            i := next((k + 1 for k, n in enumerate(_MONTHS) if n.startswith(m[1]) and (len(m[1]) == 3 or n == m[1]
-                                                                                    or m[1] == "sept")), None)):
-        return year(m[2]), "month", i
-    if (m := re.fullmatch(r"((?:19|20)\d\d)[./_-](\d{1,2})|(\d{1,2})[./_-]((?:19|20)\d\d)", t)) and 1 <= int(
-            m[2] or m[3]) <= 12:
-        return m[1] or m[4], "month", int(m[2] or m[3])
-    return None
 
 
 _ISO_DATE = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})(?:[t ](\d{1,2}):(\d\d)(?::(\d\d)(?:\.\d+)?)?)?")
@@ -170,9 +148,10 @@ def month_token(text) -> str | None:
                  None) if w else None
     if month is None:
         mm = _MONTH_RE.match(s)
-        if not mm or not 1 <= int(mm.group(2) or mm.group(3)) <= 12:
+        if not mm or not 1 <= int(mm["m"] or mm["dm"] or mm["rm"]) <= 12 or \
+                mm["m"] and mm["ns"] in "-/_" and int(mm["m"]) == (int(mm["y"]) + 1) % 100:
             return None
-        year, month = mm.group(1) or mm.group(4), int(mm.group(2) or mm.group(3))
+        year, month = mm["y"] or mm["ry"], int(mm["m"] or mm["dm"] or mm["rm"])
     return f"month:{year}-{month:02d}" if year else f"month:{month:02d}"
 
 
@@ -368,14 +347,14 @@ def eu_column(values) -> bool:
 
 
 def column_rules(region_cur: str | None, values, semicolon: bool = False, percent: bool = False,
-                 points: bool = False, headed: bool = False, by_value: bool = False) -> tuple:
+                 points: bool = False, headed: bool = False) -> tuple:
     """(currency, mark) to read one source column's values with: currency the region's, else the one marked on
-    the values (None if unmarked); False (no value is readable) for the reason ``unclear`` gives, or when it mixes
-    '12%' with bare numbers, unless read ``by_value`` (``mixed_percent``). Mark: 'eu' for a column of decimal
+    the values (None if unmarked); False (no value is readable) for the reason ``unclear`` gives (a column mixing
+    '12%' with bare numbers is read value by value: ``mixed_percent``). Mark: 'eu' for a column of decimal
     commas (``eu_column``), else ``decimal_mark``."""
     vals = [v for v in values if v not in (None, "")]
     marked = {c for v in vals if isinstance(v, str) for c in currencies(v)}
-    bad = unclear(values, percent, points, headed) or not by_value and mixed_percent(values)
+    bad = unclear(values, percent, points, headed)
     return (False if bad else region_cur or next(iter(marked), None)), (
         "eu" if eu_column(vals) else decimal_mark(vals, semicolon))
 

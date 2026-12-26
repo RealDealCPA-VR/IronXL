@@ -342,7 +342,7 @@ took 290.8 s and an identical rerun 255.9 s. Details in
 
 ## ✦ Status, honestly
 
-IronXL **v0.14.0** passes **905 tests** (unit, golden, end-to-end, adversarial, mutation, differential and Hypothesis
+IronXL **v0.15.0** passes **1149 tests** (unit, golden, end-to-end, adversarial, mutation, differential and Hypothesis
 property tests) on Windows, macOS and Linux × Python 3.10–3.13, plus a CI job that recomputes outputs in
 **LibreOffice**, and the whole suite also passes on a Windows desktop with **Microsoft Excel** joining every
 verification. The design goal is that IronXL never produces a confidently wrong workbook: what it cannot establish

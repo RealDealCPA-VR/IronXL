@@ -88,12 +88,8 @@ def structured_to_a1(text: str, tables: dict[str, TableDef], sheet: str, row: in
     if not spec.endswith("]") or "!" in name:
         return None
     spec = spec[:-1]
-    if not name:                                   # [@Col]: the one table holding the formula's own cell
-        own = [t for t in tables.values() if t.sheet == sheet and row and col and t.r1 <= row <= t.r2
-               and t.c1 <= col <= t.c2]
-        t = own[0] if len(own) == 1 else None
-    else:
-        t = tables.get(name.upper())
+    own = [t for t in tables.values() if t.sheet == sheet and row and col and t.r1 <= row <= t.r2 and t.c1 <= col <= t.c2]
+    t = tables.get(name.upper()) if name else own[0] if len(own) == 1 else None   # [@Col]: the table holding the cell
     items = _items(spec.strip()) if spec.strip() else []
     if t is None or items is None:
         return None

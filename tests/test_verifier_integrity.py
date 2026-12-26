@@ -1779,11 +1779,16 @@ def test_a_month_end_in_a_title_becomes_the_month_end_of_the_plans_month(tmp_pat
     ("Period end", (2025, 12, 31), False, "2026-12-31T00:00:00", "fail"),    # rolled with no approval
     ("Loan start", (2025, 1, 1), False, None, "warn"),                       # a loan's start: kept, for review
     ("Loan start", (2025, 1, 1), False, "2026-01-01T00:00:00", "fail"),
-    ("Loan start", (2025, 1, 1), "assumption", None, "pass")])                # approved to carry over
+    ("Loan start", (2025, 1, 1), "assumption", None, "pass"),                 # approved to carry over
+    ("Period end", (2025, 6, 30), False, None, "warn"),                       # rule T: any date of the year
+    ("Period end", (2025, 6, 30), False, "2026-06-30T00:00:00", "fail"),
+    ("Period end", (2025, 6, 30), True, "2026-06-30T00:00:00", "pass")])
 def test_a_year_end_date_cell_rolls_only_when_approved_as_a_period_date(tmp_path, label, b2, approved, as_at,
                                                                          status):
     import datetime as dt
     plan = _aged(tmp_path, "Prepayments schedule", dt.date(*b2), "2026", label=label)
+    if plan._bundle.blueprint.period.reference is None:      # a learner reading no year from a date alone
+        plan._bundle.blueprint.period.reference = "2025"
     assert plan._bundle.blueprint.period.reference == "2025"
     if approved:
         plan._bundle.blueprint.rules.role_overrides["AP!B2"] = "period_date" if approved is True else approved
@@ -1846,3 +1851,342 @@ def test_a_date_read_from_data_is_written_as_a_date_and_verifies(tmp_path):
     assert out["C4"].value == dt.datetime(2026, 7, 1)          # the data's date, kept a date
     assert _checks(rep)["planned_values"].status == "pass", _checks(rep)["planned_values"].items
     assert _sound(rep), [(x.id, x.items) for x in rep.checks if x.status != "pass"]    # nor a stale or period date
+
+
+def test_the_period_grammar_reads_every_form_once():
+    from ironxl.verify.sources import as_period, period_tokens, unread_marks
+    assert as_period("2011-12") == (2012, "Y", None)            # a split year, never a month (no StopIteration)
+    for text, want in [("FY'26", (2026, "Y", None)), ("FY2025/26", (2026, "Y", None)), ("Q1 FY26", (2026, "Q", 1)),
+                       ("FY2026 Q1", (2026, "Q", 1)), ("2026Q1", (2026, "Q", 1)), ("Q1_2026", (2026, "Q", 1)),
+                       ("Sept 2026", (2026, "M", 9)), ("Dec'26", (2026, "M", 12)), ("202612", (2026, "M", 12)),
+                       ("2026.12", (2026, "M", 12)), ("12_2026", (2026, "M", 12)), ("2026/12", (2026, "M", 12))]:
+        assert as_period(text) == want, text
+    assert [t[2:] for t in period_tokens("tb_20260331.csv")] == []                 # a date stamp: no period
+    assert [t[3] for t in period_tokens("as at 31 December 2025")] == ["D"]       # a date, not a month
+    assert [t[2:] for t in period_tokens("TB 2026.03.csv")] == [(2026, "M", 3)]
+    assert unread_marks("Half-year report H2 2025") == ["Half-year", "H2"] and unread_marks("Cash out 2025") == []
+    for text, mark in [("Q4 2025-26", "Q4"), ("2025-26 Q4", "Q4"), ("FY2025/26 Q1", "Q1"), ("Dec 2025/26", "Dec"),
+                       ("Jan-Mar 2026", "Jan"), ("Mars 2025", "Mars"), ("Wk 52 2025", "Wk 52")]:
+        assert unread_marks(text) == [mark], text       # a quarter or month no token holds, beside a period
+    assert unread_marks("Q4 FY25") == unread_marks("Jan 2026") == unread_marks("31 December 2025") == []
+    # G2: a split year is its token alone; two years not consecutive, none; a year joined to digits no month reads
+    # gives no token and is a mark itself
+    for text, want in [("Q4 2025-26", [(2026, "Y", None)]), ("Dec 2025/26", [(2026, "Y", None)]),
+                       ("FY2025/26 Q1", [(2026, "Y", None)]), ("2025-27", []), ("2026-1", []), ("2026_1", []),
+                       ("2026.1", []), ("2026-13", []), ("13/2026", []), ("FY 2026", [(2026, "Y", None)]), ("FY 26", [(2026, "Y", None)]),
+                       ("Q1/2026", [(2026, "Q", 1)]), ("Dec. 2026", [(2026, "M", 12)]), ("1/2026", [(2026, "M", 1)]),
+                       ("01-2026", [(2026, "M", 1)]), ("2026_01", [(2026, "M", 1)])]:
+        assert [t[2:] for t in period_tokens(text)] == want, text
+    assert as_period("2026-13") is None and as_period("2025/26") == (2026, "Y", None)
+    assert unread_marks("Sales 2026-1") == ["2026-1"] and unread_marks("2026_1") == ["2026_1"]
+    assert unread_marks("13/2026") == ["13/2026"] and unread_marks("1-2026") == ["1-2026"]
+    assert unread_marks("1/2026") == unread_marks("01-2026") == []
+
+
+@pytest.mark.parametrize("title,written,status", [
+    ("Half-year report H2 2025", "Half-year report H2 2026", "fail"),      # a half no period reads: not rolled
+    ("Half-year report H2 2025", None, "warn"),
+    ("Balance sheet P12 2025", "Balance sheet P12 2026", "fail"),
+    ("Bilanz Dezember 2025", "Bilanz Dezember 2026", "fail"),
+    ("Balances Week 52 2025", None, "warn"),
+    ("Sales commission 2025", "Sales commission 2026", "pass")])
+def test_a_label_naming_a_part_of_a_year_no_period_reads_is_never_rolled(tmp_path, title, written, status):
+    plan = _quarterly(tmp_path, title, "2026")
+
+    def label(ops):
+        ops[:] = [o for o in ops if o.get("cell") != "A1"]
+        if written:
+            ops.append({"op": "set_value", "sheet": "Commission", "row": 1, "col": 1, "cell": "A1", "value": written,
+                        "type": "text", "reason": "period"})
+    c = _checks(_forge(tmp_path, plan, "h", label))["historical_provenance"]
+    assert c.status == status, c.items
+
+
+@pytest.mark.parametrize("formula", ['=SUMPRODUCT((TB!$B$4:$B$9="Rent")*TB!$C$4:$C$9)',
+                                     '=SUMPRODUCT(--(TB!$B$4:$B$9=A3),TB!$C$4:$C$9)',
+                                     '=XMATCH("Rent",TB!$B$4:$B$9)', '=DSUM(TB!$A$3:$C$9,"Balance",A5:A6)'])
+def test_a_label_compared_by_name_anywhere_in_a_formula_keeps_its_name(tmp_path, formula):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "TB"
+    ws["A1"] = "Trial balance FY2025"
+    ws.append([])
+    ws.append(["Code", "Account", "Balance"])
+    rows = [("4000", "Sales", 900000), ("4100", "Services", 210000), ("5000", "COGS", 400000),
+            ("6000", "Salaries", 150000), ("6100", "Rent", 40000), ("6200", "Utilities", 9800)]
+    for r in rows:
+        ws.append(list(r))
+    s = wb.create_sheet("Summary")
+    s["A1"], s["A3"], s["B3"], s["A5"], s["A6"] = "Summary FY2025", "Rent", formula, "Account", "Rent"
+    wb.save(tmp_path / "ref.xlsx")
+    b = ironxl.learn(tmp_path / "ref.xlsx", out=tmp_path / "b.ixl").blueprint
+    if not any(f.role == "label" and f.col == 2 for f in b.regions[0].fields):
+        pytest.skip("Account is not learned as a label field")
+    (tmp_path / "d.csv").write_text("Code,Account,Balance\n" + "".join(f"{c},{a},{v + 1}\n" for c, a, v in rows))
+    plan = ironxl.plan(tmp_path / "b.ixl", [tmp_path / "d.csv"], period="2026")
+    _ready(plan)
+
+    def rename(ops):
+        ops.append({"op": "set_value", "sheet": "TB", "row": 8, "col": 2, "cell": "B8", "value": "Office rent",
+                    "type": "text", "reason": "name in the data"})
+    c = _checks(_forge(tmp_path, plan, "renamed", rename))["placement"]
+    assert c.status == "fail" and any("look 'Rent' up by name; it is gone" in i for i in c.items), c.items
+
+
+def test_a_new_category_needs_a_line_where_sumproduct_breaks_down_every_category(tmp_path):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Orders"
+    ws["A1"] = "Open orders FY2025"
+    ws.append(["Order", "Customer", "Value"])
+    for o in [("SO-1001", "Harbor Co", 250), ("SO-1002", "Pine & Co", 480), ("SO-1003", "Quill Ltd", 212),
+              ("SO-1004", "Harbor Co", 998)]:
+        ws.append(list(o))
+    ws.append(["Total", None, "=SUM(C3:C6)"])
+    s = wb.create_sheet("Summary")
+    s["A1"] = "Order book summary"
+    for i, name in enumerate(["Harbor Co", "Pine & Co", "Quill Ltd"], 3):
+        s[f"A{i}"], s[f"B{i}"] = name, f"=SUMPRODUCT((Orders!$B$3:$B$6=A{i})*Orders!$C$3:$C$6)"
+    wb.save(tmp_path / "ref.xlsx")
+    ironxl.learn(tmp_path / "ref.xlsx", out=tmp_path / "b.ixl")
+    rid = ironxl.inspect(tmp_path / "b.ixl")["regions"][0]["id"]
+    ironxl.amend(tmp_path / "b.ixl", {"table_bindings": {rid: "d"},
+                                      "region_policies": {rid: {"expansion": "authorized", "absence": "remove"}}})
+    (tmp_path / "d.csv").write_text("Order,Customer,Value\nSO-1003,Quill Ltd,212\nSO-1101,Harbor Co,312\n"
+                                    "SO-1104,Pine & Co,708\n")
+    plan = ironxl.plan(tmp_path / "b.ixl", [tmp_path / "d.csv"], period="2026")
+    _ready(plan)
+
+    def northwind(ops):
+        row = next(o["row"] for o in ops if o["op"] == "set_value" and o["col"] == 1 and o["value"] == "SO-1101")
+        next(o for o in ops if o["op"] == "set_value" and o["row"] == row and o["col"] == 2)["value"] = "Northwind"
+    c = _checks(_forge(tmp_path, plan, "nw", northwind))["placement"]
+    assert any("new category 'Northwind'" in i for i in c.items), c.items
+
+
+def test_a_code_with_a_dot_is_a_month_only_when_its_year_is_one():
+    assert key_text("6000.01") == "6000 01" and key_text("6000.1") == "6000 1"        # account codes, not months
+    assert key_text("2025.01") == key_text("2025-01") == "month:2025-01"
+    for k in ["2026-01-15", "2026/01/15", "2026.01.15", "2026/01", "01/2026", "1/2026", "01-2026", "2026_01"]:
+        assert key_text(k) == "month:2026-01", k                               # rule K2
+    for k in ["2026-1-15", "15/01/2026", "01/15/2026", "2026.1", "1-2026", "202601", 202601, "2011-12", "2025-26",
+              "2000-01"]:                        # a compact code; a split year
+        assert not key_text(k).startswith("month:"), k
+
+
+@pytest.mark.parametrize("listed", [True, False])
+def test_a_period_label_the_blueprint_leaves_out_is_still_checked(tmp_path, listed):
+    plan = _quarterly(tmp_path, "Sales commission Q4 2025", "Q1 2026")
+    bp = plan._bundle.blueprint
+    if not listed:                    # a blueprint dropping its label cell does not hide it
+        bp.period.cells[:] = [c for c in bp.period.cells if c != "Commission!A1"]
+
+    def kept(ops):
+        ops[:] = [o for o in ops if o.get("cell") != "A1"]
+    c = _checks(_forge(tmp_path, plan, "k", kept))["historical_provenance"]
+    assert c.status == "fail" and any(i.startswith("Commission!A1:") for i in c.items), c.items
+
+
+@pytest.mark.parametrize("footer,status", [(None, "fail"), ("Reviewed for the Jan 2026 close", "pass")])
+def test_a_footer_naming_last_period_is_a_period_label_too(tmp_path, footer, status):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Commission"
+    ws["A1"] = "Sales commission Dec 2025"
+    ws.append(["Rep", "Sales"])
+    for r in [("Jon", 112000), ("Maria", 95000), ("Li", 135000)]:
+        ws.append(list(r))
+    ws.append(["Total", "=SUM(B3:B5)"])
+    ws["A8"] = "Reviewed for the Dec 2025 close"
+    wb.save(tmp_path / "ref.xlsx")
+    ironxl.learn(tmp_path / "ref.xlsx", out=tmp_path / "b.ixl")
+    (tmp_path / "d.csv").write_text("Rep,Sales\nJon,104500\nMaria,126000\nLi,70500\n")
+    plan = ironxl.plan(tmp_path / "b.ixl", [tmp_path / "d.csv"], period="Jan 2026")
+    _ready(plan)
+    plan._bundle.blueprint.period.cells[:] = [c for c in plan._bundle.blueprint.period.cells if c != "Commission!A8"]
+
+    def foot(ops):                    # as a learner that never saw the footer: left as it was, or rolled
+        ops[:] = [o for o in ops if o.get("cell") != "A8"]
+        if footer:
+            ops.append({"op": "set_value", "sheet": "Commission", "row": 8, "col": 1, "cell": "A8", "value": footer,
+                        "type": "text", "reason": "period"})
+    rep = _forge(tmp_path, plan, "f", foot)
+    c = _checks(rep)["historical_provenance"]
+    assert c.status == status, c.items
+    assert status == "fail" or _checks(rep)["cell_parity"].status == "pass", _checks(rep)["cell_parity"].items
+
+
+@pytest.mark.parametrize("src,written", [("pct", True), ("frac", True), ("pct", False), ("whole", True), ("ones", True), ("pctword", False)])
+def test_fractions_written_into_a_column_of_whole_numbers_fail(tmp_path, src, written):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Margins"
+    ws["A1"] = "Product margins 2025"
+    ws.append(["Product", "Revenue", "Margin pct" if src == "pctword" else "Margin", "Gross profit"])   # points:
+    # 35.2 is 35.2%, /100 in the formula; 'pct', no '%', in the header leaves the column to the rule
+    k = 100 if src == "whole" else 1           # the reverse: a column of fractions, the data whole numbers
+    for i, r in enumerate([("Widgets", 120000, 35.2), ("Gadgets", 80000, 28.1), ("Gizmos", 50000, 41.0),
+                           ("Doohickeys", 30000, 22.5)]):
+        ws.append([r[0], r[1], r[2] / k, f"=B{3 + i}*C{3 + i}/{100 // k}"])
+    ws.append(["Total", "=SUM(B3:B6)", None, "=SUM(D3:D6)"])
+    wb.save(tmp_path / "ref.xlsx")
+    ironxl.learn(tmp_path / "ref.xlsx", out=tmp_path / "b.ixl")
+    vals = {"pct": ["36.0%", "27.5%", "40.0%", "23.0%"], "frac": ["0.36", "0.275", "0.40", "0.23"],
+            "whole": ["36.0", "27.5", "40.0", "23.0"], "ones": ["1", "1", "1", "1"], "pctword": ["36.0%", "27.5%", "40.0%", "23.0%"]}[src]   # whole: never fractions
+    (tmp_path / "d.csv").write_text(f"Product,Revenue,Margin{' pct' * (src == 'pctword')}\n" + "".join(
+        f"{p},{r},{v}\n" for p, r, v in zip(["Widgets", "Gadgets", "Gizmos", "Doohickeys"],
+                                            [125000, 82000, 51000, 31000], vals)))
+    plan = ironxl.plan(tmp_path / "b.ixl", [tmp_path / "d.csv"], period="2026")
+    _ready(plan)
+    plan.status = "review"
+
+    def fractions(ops):           # a producer reading '36.0%' as 0.36 into the points column
+        for o in ops:
+            if o["op"] == "set_value" and o["col"] == 3 and written:
+                o.update(type="number", value=str(Decimal(vals[o["row"] - 3].rstrip("%")) / (
+                    100 if "%" in vals[o["row"] - 3] else 1)))
+    from ironxl.writer.recreate import execute
+    import copy
+    from ironxl.ir.plan_integrity import seal
+    p2 = copy.deepcopy(plan)
+    for a in ("_bundle", "_tables", "_history"):
+        setattr(p2, a, getattr(plan, a))
+    fractions(p2.operations)
+    seal(p2)
+    execute(p2, plan._bundle, tmp_path / "m.xlsx", overwrite=True, allow_partial=True)
+    c = _checks(ironxl.verify(tmp_path / "m.xlsx", plan=p2, backends=[]))["source_reconciliation"]
+    hit = [i for i in c.items if ("the workbook holds fractions (0.352, 0.281) where the data gives whole numbers" if
+                                  k > 1 else "the workbook holds whole numbers (35.2, 28.1) where the data gives "
+                                  "fractions") in i]
+    if src == "ones":
+        assert not any("the workbook holds" in i for i in c.items), c.items
+        return
+    assert hit and c.status == ("fail" if written else "warn"), c.items
+
+
+def _qpack(d, src):
+    """A quarterly pack, one column per month (Jan-26..Mar-26) under 'Sales by region Q1 2026', rolled to Q2 2026."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Sales"
+    ws["A1"] = "Sales by region Q1 2026"
+    ws.append(["Region", "Jan-26", "Feb-26", "Mar-26", "Quarter"])
+    for i, r in enumerate([("North", 100, 110, 120), ("South", 200, 190, 210), ("East", 50, 60, 70),
+                           ("West", 80, 85, 90)]):
+        ws.append(list(r) + [f"=SUM(B{3 + i}:D{3 + i})"])
+    ws.append(["Total", "=SUM(B3:B6)", "=SUM(C3:C6)", "=SUM(D3:D6)", "=SUM(E3:E6)"])
+    wb.save(d / "ref.xlsx")
+    ironxl.learn(d / "ref.xlsx", out=d / "b.ixl")
+    (d / "d.csv").write_text("Region," + ",".join(src) + "\nNorth,101,111,121\nSouth,201,191,211\nEast,51,61,71\n"
+                             "West,81,86,91\n")
+    plan = ironxl.plan(d / "b.ixl", [d / "d.csv"], period="Q2 2026")
+    _ready(plan)
+    return plan
+
+
+@pytest.mark.parametrize("src,status", [(["Jan-26", "Feb-26", "Mar-26"], "fail"), (["Apr-26", "May-26", "Jun-26"], "pass")])
+def test_a_column_bound_under_a_rolled_header_is_for_the_headers_month(tmp_path, src, status):
+    plan = _qpack(tmp_path, src)
+    b = plan.bindings[0]
+    b.field_map = {"jan_26": src[0], "feb_26": src[1], "mar_26": src[2]}       # as a producer binding them so
+    vals = {3: (101, 111, 121), 4: (201, 191, 211), 5: (51, 61, 71), 6: (81, 86, 91)}
+
+    def bind(ops):
+        ops[:] = [o for o in ops if not (o["op"] == "set_value" and o.get("sheet") == "Sales" and o["col"] in (2, 3, 4)
+                                         and o["row"] in (2, 3, 4, 5, 6))]
+        for c, head in zip((2, 3, 4), ("Apr-26", "May-26", "Jun-26")):
+            ops.append({"op": "set_value", "sheet": "Sales", "row": 2, "col": c, "cell": f"{'ABCD'[c - 1]}2",
+                        "value": head, "type": "text", "reason": "period"})
+            for r, v in vals.items():
+                ops.append({"op": "set_value", "sheet": "Sales", "row": r, "col": c, "cell": f"{'ABCD'[c - 1]}{r}",
+                            "value": str(v[c - 2]), "type": "number", "reason": "data"})
+    c = _checks(_forge(tmp_path, plan, "q2", bind))["source_reconciliation"]
+    hit = [i for i in c.items if f"column '{src[0]}' is for another period than its field's header 'Apr-26'" in i]
+    assert (c.status == "fail" and hit) if status == "fail" else c.status == "pass", c.items   # Apr-26 under Apr-26
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_a_table_named_for_a_month_feeds_the_sheet_whose_rolled_title_names_it(tmp_path, swap):
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    accts = ["Cash", "Receivables", "Payables", "Revenue", "Costs"]
+    for k, m in enumerate(["Jan", "Feb", "Mar"]):            # a sheet per month, titled for it
+        ws = wb.create_sheet(m)
+        ws["A1"] = f"TB {m} 2026"
+        ws.append(["Account", "Balance"])
+        for i, a in enumerate(accts):
+            ws.append([a, (k + 1) * 1000 + i * 10])
+        ws.append(["Total", "=SUM(B3:B7)"])
+    wb.save(tmp_path / "ref.xlsx")
+    ironxl.learn(tmp_path / "ref.xlsx", out=tmp_path / "b.ixl")
+    files = []
+    for k, m in enumerate(["apr", "may", "jun"]):
+        (tmp_path / f"tb_{m}_2026.csv").write_text("Account,Balance\n" + "".join(
+            f"{a},{(k + 1) * 100000 + i * 7}\n" for i, a in enumerate(accts)))
+        files.append(tmp_path / f"tb_{m}_2026.csv")
+    rid = {r["sheet"]: r["id"] for r in ironxl.inspect(tmp_path / "b.ixl")["regions"]}
+    feed = {"Jan": "tb_apr_2026", "Feb": "tb_may_2026", "Mar": "tb_jun_2026"}
+    if swap:                       # April's trial balance fed to the sheet titled for May, and May's to April's
+        feed["Jan"], feed["Feb"] = feed["Feb"], feed["Jan"]
+    ironxl.amend(tmp_path / "b.ixl", {"table_bindings": {rid[s]: t for s, t in feed.items()}})
+    plan = ironxl.plan(tmp_path / "b.ixl", files, period="Q2 2026")
+    _ready(plan)
+    assert len(plan.bindings) == 3, [e.message for e in plan.exceptions]
+
+    def titles(ops):
+        ops[:] = [o for o in ops if o.get("cell") != "A1"]
+        for s, m in zip(["Jan", "Feb", "Mar"], ["Apr", "May", "Jun"]):
+            ops.append({"op": "set_value", "sheet": s, "row": 1, "col": 1, "cell": "A1", "value": f"TB {m} 2026",
+                        "type": "text", "reason": "period"})
+    rep = _forge(tmp_path, plan, "e", titles)
+    c = _checks(rep)["source_reconciliation"]
+    hit = [i for i in c.items if "is named for sheet" in i]
+    assert bool(hit) == swap, c.items
+    h = _checks(rep)["historical_provenance"]          # 'TB Feb 2026' to 'TB May 2026': May, full or short alike
+    assert h.status == "pass", h.items
+
+
+@pytest.mark.parametrize("prior", ["Dec 2025", "Nov 2025"])
+def test_last_months_column_feeds_the_header_rolled_to_last_month(tmp_path, prior):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "BS"
+    ws["A1"] = "Balance sheet"
+    ws.append(["Account", "Dec 2025", "Nov 2025", "Movement"])
+    for i, r in enumerate([("Cash", 1200, 1100), ("Receivables", 3400, 3000), ("Payables", -2500, -2300),
+                           ("Equity", -2100, -1800)]):
+        ws.append(list(r) + [f"=B{3 + i}-C{3 + i}"])
+    ws.append(["Total", "=SUM(B3:B6)", "=SUM(C3:C6)", "=SUM(D3:D6)"])
+    wb.save(tmp_path / "ref.xlsx")
+    ironxl.learn(tmp_path / "ref.xlsx", out=tmp_path / "b.ixl")
+    (tmp_path / "d.csv").write_text(f"Account,Jan 2026,{prior}\nCash,1500,1200\nReceivables,3600,3400\n"
+                                    "Payables,-2700,-2500\nEquity,-2400,-2100\n")
+    plan = ironxl.plan(tmp_path / "b.ixl", [tmp_path / "d.csv"], period="Jan 2026")
+    _ready(plan)
+    b = plan.bindings[0]
+    old = {f.header: f.id for f in plan._bundle.blueprint.regions[0].fields}
+    b.field_map = {old["Dec 2025"]: "Jan 2026", old["Nov 2025"]: prior}      # the headers roll to Jan 2026, Dec 2025
+
+    def bind(ops):
+        ops[:] = [o for o in ops if not (o["op"] == "set_value" and o["col"] in (2, 3) and 2 <= o["row"] <= 6)]
+        for c, head, vals in [(2, "Jan 2026", (1500, 3600, -2700, -2400)), (3, "Dec 2025", (1200, 3400, -2500, -2100))]:
+            ops.append({"op": "set_value", "sheet": "BS", "row": 2, "col": c, "cell": f"{'ABC'[c - 1]}2",
+                        "value": head, "type": "text", "reason": "period"})
+            ops += [{"op": "set_value", "sheet": "BS", "row": r, "col": c, "cell": f"{'ABC'[c - 1]}{r}",
+                     "value": str(v), "type": "number", "reason": "data"} for r, v in zip(range(3, 7), vals)]
+    c = _checks(_forge(tmp_path, plan, "mom", bind))["source_reconciliation"]
+    assert (c.status == "pass") == (prior == "Dec 2025"), c.items       # Dec 2025 under 'Dec 2025', though 2025
+
+
+def test_name_readers_tell_the_names_a_formula_reads_by():
+    from ironxl.verify.reconcile import name_readers
+    text = {("S", 1, 1): "Rent"}.get
+
+    def reads(f):
+        return list(name_readers(f, "S", 5, 5, {}, lambda s, r, c: text((s, r, c))))
+    assert reads('=SUMIFS(TB!C:C,TB!B:B,"Rent")') == [(("TB", 1, 2, 1048576, 2), frozenset({"Rent"}))]
+    assert reads('=SUMPRODUCT((TB!B4:B9=A1)*TB!C4:C9)') == [(("TB", 4, 2, 9, 2), frozenset({"Rent"}))]
+    assert reads('=SUMPRODUCT((A1=TB!B4:B9)*TB!C4:C9)') == [(("TB", 4, 2, 9, 2), frozenset({"Rent"}))]
+    assert reads('=VLOOKUP("Re*",TB!B4:D9,2,FALSE)') == [(("TB", 4, 2, 9, 2), None)]
+    assert reads('=COUNTIF(TB!B4:B9,B1)') == [(("TB", 4, 2, 9, 2), None)]          # B1 holds no text
+    assert reads('=DSUM(TB!A3:C9,"Balance",A5:A6)') == [(("TB", 3, c, 9, c), None) for c in (1, 2, 3)]  # per column

@@ -373,12 +373,9 @@ def predict(items: list[tuple], edits: list[Edit]) -> tuple[list[tuple], list[st
 
 def diff(expected: list[tuple], actual: list[tuple]) -> list[str]:
     e, a = Counter(expected), Counter(actual)
-    problems = []
-    for it in sorted((e - a).elements(), key=repr):
-        problems.append(f"expected {it[0]} {repr(it[1:])[:300]} is missing or different")
-    for it in sorted((a - e).elements(), key=repr):
-        problems.append(f"unexpected {it[0]} {repr(it[1:])[:300]}")
-    return problems
+    missing, extra = (sorted(c.elements(), key=repr) for c in (e - a, a - e))
+    return [f"expected {it[0]} {repr(it[1:])[:300]} is missing or different" for it in missing] + [
+        f"unexpected {it[0]} {repr(it[1:])[:300]}" for it in extra]
 
 
 __all__ = ["compare", "predict", "diff"]

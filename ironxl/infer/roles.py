@@ -58,14 +58,21 @@ def unit_from_format(fmt: str | None) -> str | None:
 def detect_period(model: WorkbookModel, regions: list[Region]) -> PeriodInfo:
     """The reporting period is the latest year named in titles (first rows of a sheet, outside regions) and
     region headers; years in other text (notes, descriptions) are not period labels. Period cells are those
-    titles, headers and region keys ('Jan 2025') that carry the reference or prior year."""
+    titles, headers and region keys ('Jan 2025') that carry the reference or prior year, and (rule L) every text cell
+    outside the regions' data rows with a period token or a full date naming the reference year or the one before
+    (a footer 'Reviewed for the Dec 2025 close')."""
+    from .periods import label_dates, period_tokens
     header_rows = {(r.sheet, r.header_row) for r in regions if r.header_row}
     region_rows = {(g.sheet, rr.row) for g in regions for rr in g.rows}
     key_cells = {(g.sheet, rr.row, g.key_col) for g in regions for rr in g.rows}
     years: Counter = Counter()
     found: dict[str, list[str]] = {}
+    named: dict[str, set[str]] = {}        # rule L: the years each text cell outside data rows names
     for sd in model.sheets:
         for (r, c), ci in sd.cells.items():
+            if ci.kind == "s" and (sd.name, r) not in region_rows:
+                named[f"{sd.name}!{cell_name(r, c)}"] = {str(t[2]) for t in period_tokens(ci.value)} | {
+                    str(d.year) for _m, ds in label_dates(ci.value) for d in ds}
             label = (sd.name, r) in header_rows or (r <= 4 and (sd.name, r) not in region_rows)
             text = None
             if ci.kind == "s" and (label or (sd.name, r, c) in key_cells and period_label(ci.value)):
@@ -88,7 +95,8 @@ def detect_period(model: WorkbookModel, regions: list[Region]) -> PeriodInfo:
     # beside 'FY2025'); all of them are period labels then
     clear = set(years) == {str(y) for y in range(int(min(years)), int(top) + 1)}
     run = [str(y) for y in range(min(int(min(years)), int(prior or top)), int(top) + 1)]    # key years count
-    cells = sorted(ref for ref, ys in found.items() if set(run if clear else [top, prior]) & set(ys))
+    cells = sorted({ref for ref, ys in found.items() if set(run if clear else [top, prior]) & set(ys)} |
+                   {ref for ref, ys in named.items() if {top, str(int(top) - 1)} & ys})
     return PeriodInfo(reference=top, prior=prior, cells=cells, confidence=0.9 if clear else 0.5,
                       years=run if clear else [])
 

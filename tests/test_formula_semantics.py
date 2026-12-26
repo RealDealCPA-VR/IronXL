@@ -104,6 +104,14 @@ SEM = {     # formula -> Excel's result (errors as their text)
     "SUMPRODUCT(--(A1:A4>1))": 3.0, "SUMPRODUCT(C1:D2-1)": 6.0, "SUMPRODUCT((C1:C2>1)*D1:D2)": 4.0,
     'SUMPRODUCT(--(C1:C2&""="1"))': 1.0, "SUMPRODUCT(1/(C1:C2-1))": "#DIV/0!", "SUMPRODUCT(--(Größe<C1:C2))": 1.0,
     "SUMPRODUCT(+C1:C2,-D1:D2)": -11.0,
+    # DATEDIF: whole months by day of month; MD's negative days after a short February; serials truncated
+    'DATEDIF(DATE(2020,1,31),DATE(2020,3,1),"MD")': -1.0, 'DATEDIF(DATE(2015,1,31),DATE(2015,3,1),"md")': -2.0,
+    'DATEDIF(DATE(2020,2,29),DATE(2021,2,28),"MD")': 30.0, 'DATEDIF(DATE(2020,2,29),DATE(2021,2,28),"m")': 11.0,
+    'DATEDIF(DATE(2020,2,29),DATE(2024,2,29),"Y")': 4.0, 'DATEDIF(DATE(2021,3,1),DATE(2024,2,29),"YM")': 11.0,
+    'DATEDIF(DATE(2026,10,2),DATE(2026,11,30),"d")': 59.0, 'DATEDIF(DATE(2023,3,15),DATE(2023,12,10),"YD")': 270.0,
+    'DATEDIF(DATE(2023,9,10),DATE(2025,2,1),"yd")': 144.0, 'DATEDIF(45000.9,45001.1,"d")': 1.0,
+    'DATEDIF(45000.2,45000.9,"D")': 0.0, 'DATEDIF(45001.9,45000.2,"d")': "#NUM!", 'DATEDIF(45000,45100,"X")': "#NUM!",
+    'DATEDIF(45000,45100,"")': "#NUM!", 'DATEDIF(45000,1/0,"d")': "#DIV/0!", 'DATEDIF(45000,45100,1/0)': "#DIV/0!",
 }
 COL = 26
 
@@ -186,6 +194,8 @@ REFUSED = [
     "MATCH(2,Y1:Y3,1)", "VLOOKUP(5,R1:S6,2)", "MATCH(5,A1:A13,1)", 'MATCH("b",R1:R5)', "MATCH(2,Y5:Y7,-1)",
     "IPMT(-1,2,10,1000,0,1)",     # Excel: #NUM!
     "SUMPRODUCT(C1:C2*C1:D1)", "SUMPRODUCT(ISNUMBER(C1:C2)*1)",     # broadcasting; a function in array context
+    'DATEDIF(DATE(2023,1,24),DATE(2023,6,23),"YD")',     # Excel's YD over the end of February follows no rule found
+    'DATEDIF(10,45000,"d")', 'DATEDIF("2020-01-01",45000,"d")', "DATEDIF(45000,45100,1)",
 ]
 
 

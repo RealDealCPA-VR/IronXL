@@ -404,7 +404,7 @@ def _pct_plan(tmp_path, margins):
 def test_percent_values_are_read_only_when_unambiguous(tmp_path, margins, want):
     p, vals = _pct_plan(tmp_path, margins)
     assert vals == want and (p.status == "ready") == (None not in want)
-    assert (column_rules(None, margins, percent=True)[0] is False) == (None in want)
+    assert (column_rules(None, margins, percent=True)[0] is False) == all(w is None for w in want)   # else by value
 
 
 def test_dot_thousands_need_a_decimal_point_elsewhere_in_the_column(tmp_path):
@@ -549,7 +549,7 @@ def test_ytd_is_not_an_amount_and_header_years_are_relative(tmp_path):
 
 def test_blank_in_an_unreadable_column_is_null_on_both_sides(tmp_path):
     rules = column_rules(None, ["12.5%", "", "9"])
-    assert rules[0] is False and rules[:2] == norm_rules(None, ["12.5%", "", "9"])
+    assert rules[:2] == norm_rules(None, ["12.5%", "", "9"])        # both sides read it value by value
     assert to_decimal("", *rules) == (None, True)
     p, _ = _pct_plan(tmp_path, ["12.5%", "", "9"])
     assert {e.kind for e in p.exceptions if "South" in e.message} == {"missing_input"}
@@ -838,7 +838,7 @@ def test_an_approved_binding_still_gets_the_period_check(tmp_path, monkeypatch):
     from ironxl.mapping import matcher
     monkeypatch.setattr(matcher, "years_in", lambda text: [])
     _refused(_dept(tmp_path, ["Jan-25", "Feb-25"], ["Jan-26", "Feb-26"], "2027", rules=fb)[0], tmp_path,
-             "is labelled 2026, not 2027")
+             "is for another period than its field's header 'Jan-27'")      # rule B: at the header's grain
 
 
 def test_date_headers_are_not_rolled_so_a_new_period_is_review(tmp_path, monkeypatch):
@@ -2080,8 +2080,8 @@ def test_a_quarter_or_month_workbook_rolls_to_the_quarter_or_month_given_and_nev
     from ironxl.infer.periods import parse_period
     assert [parse_period(t) for t in ("FY2026", "FY26", "2026Q1", "Q1-26", "December 2026", "Dec-26", "12/2026",
                                       "H1 2026", "31 December 2026")] \
-        == [(2026, "year", 0), (2026, "year", 0), (2026, "quarter", 1), (2026, "quarter", 1), (2026, "month", 12),
-            (2026, "month", 12), (2026, "month", 12), None, None]
+        == [(2026, "Y", None), (2026, "Y", None), (2026, "Q", 1), (2026, "Q", 1), (2026, "M", 12),
+            (2026, "M", 12), (2026, "M", 12), None, None]
     data = [["Account", "Amount"], ["Rent", 11], ["Travel", 21]]
 
     def run(title, period, more=()):
@@ -2243,17 +2243,20 @@ def test_one_review_for_an_unreadable_column_and_the_absence_proposal_names_its_
 
 
 def test_the_independent_reading_takes_cp1252_mixed_percents_by_value_and_periods_at_their_grain(tmp_path):
-    from ironxl.verify.sources import as_period, column_rules, other_period, read_source, sub_periods, to_decimal
+    from ironxl.verify.sources import as_period, column_rules, other_period, period_tokens, read_source, to_decimal
+
+    def sub_periods(name):
+        return {t[2:] for t in period_tokens(name) if t[3] in "QM"}
     (tmp_path / "cp.csv").write_bytes("account,amount\nCafé,100\n".encode("cp1252"))
     assert [r for _l, r in read_source(tmp_path / "cp.csv")["cp"]] == [{"account": "Café", "amount": "100"}]
     (tmp_path / "bad.csv").write_bytes(b"account,amount\nCaf\x81,100\n")       # undefined in cp1252: refused
     with pytest.raises(ValueError):
         read_source(tmp_path / "bad.csv")
     vals = ["12.5%", "0", "0.4", None]
-    rule = column_rules(None, vals, percent=True, by_value=True)
-    assert column_rules(None, vals, percent=True)[0] is False and [to_decimal(v, *rule) for v in vals] == [
+    rule = column_rules(None, vals, percent=True)            # value by value, always
+    assert rule[3] and [to_decimal(v, *rule) for v in vals] == [
         (Decimal("0.125"), True), (Decimal(0), True), (None, False), (None, True)]
-    assert as_period("FY26") == (2026, "year", 0)
+    assert as_period("FY26") == (2026, "Y", None)
     q1, jan, apr = as_period("Q1 2026"), as_period("Jan 2026"), as_period("Apr 2026")
     assert [other_period(g, sub_periods(n)) for g, n in ((q1, "tb_jan_2026"), (q1, "tb_apr_2026"),
                                                           (q1, "sales_q2_2026"), (jan, "sales_q1_2026"),
@@ -2384,3 +2387,70 @@ def test_the_independent_reading_of_dates(tmp_path):
                        ("45231", None), (45231, None)):
         assert to_date(bad, order) == (None, False), bad
     assert to_date("") == (None, True)
+
+
+def test_the_period_grammar_of_rule_g():
+    from ironxl.infer.periods import parse_period, period_tokens, unread
+    for texts, want in ((("2026", "FY2026", "FY26", "FY'26", "CY2026"), (2026, "Y", None)),
+                        (("Q1 2026", "2026-Q1", "2026Q1", "Q1-26", "Q1'26", "Q1_2026", "Q1 FY26", "Q1 FY2026", "FY26 Q1",
+                          "FY2026 Q1"), (2026, "Q", 1)),
+                        (("Dec 2026", "December 2026", "Dec2026", "Dec-26", "Dec'26", "Dec_2026", "DEC 2026", "2026-12", "2026_12", "2026.12", "202612", "12/2026", "12-2026", "12_2026",
+                          "2026/12"), (2026, "M", 12))):
+        assert [parse_period(t) for t in texts] == [want] * len(texts), texts
+    assert parse_period("Sept 2026") == (2026, "M", 9)
+    for t in ("31 Dec 2026", "2026-13", "13/2026", "H1 2026", "Dec 26", "2026-12-31"):
+        assert parse_period(t) is None, t
+    assert period_tokens("tb_20260331.csv") == [] and period_tokens("TB 2026.03.csv") == [(3, 10, 2026, "M", 3)]
+    assert period_tokens("Balance sheet as at 31 December 2025") == []         # a full date is a date token
+    for t in ("2025-26", "2025/26", "FY2025/26", "2025 - 2026"):                # a split year: its end year
+        assert parse_period(t) == (2026, "Y", None) and len(period_tokens(t)) == 1, t
+    assert parse_period("2011-12") == (2012, "Y", None) and parse_period("2025-27") is None
+    assert period_tokens("Budget 2025-26 Q4") == [(7, 14, 2026, "Y", None)] and unread("Budget 2025-26 Q4") == "Q4"
+    assert [parse_period(t) for t in ("FY 2026", "FY 26", "Q1/2026", "Dec. 2026", "1/2026", "01/2026", "01-2026",
+                                      "01.2026", "2026.01")] == [(2026, "Y", None)] * 2 + [(2026, "Q", 1)] + [
+        (2026, "M", 12)] + [(2026, "M", 1)] * 5
+    for t in ("2026-1", "2026_1", "2026.1", "1-2026", "13/2026", "2026-13"):   # a year joined to no token: unread
+        assert parse_period(t) is None and period_tokens(t) == [] and unread(f"Version {t}") == t, t
+    assert period_tokens("GL 2025-12 and FY2024") == [(3, 10, 2025, "M", 12), (15, 21, 2024, "Y", None)]
+
+
+@pytest.mark.parametrize("title,period", [("Balances Week 52 2025", "Jan 2026"), ("Balance sheet P12 2025", "Jan 2026"),
+                                          ("Bilanz Dezember 2025", "2026"), ("Half-year report H2 2025", "Q1 2026"),
+                                          ("Sales Q4 2025-26", "Q1 2027"), ("Sales Jan-Mar 2025", "Q1 2026")])
+def test_a_label_with_a_sub_year_marker_no_rule_reads_is_never_rolled(tmp_path, title, period):
+    p, vals = _book(tmp_path, _rows(title, ["Account", "Amount"], [["Rent", 1]]), [["account", "amount"], ["Rent", 5]],
+                    period=period)
+    assert "A1" not in vals and p.status == "review" and any(
+        e.id == "relabel-Sheet!A1" and "sub-year marker" in e.message for e in p.exceptions), (
+        vals, [e.message for e in p.exceptions])
+
+
+def test_a_footer_naming_the_period_is_a_period_label_cell(tmp_path):
+    rows = _rows("Sales FY2025", ["Account", "Amount"], [["Rent", 1], ["Travel", 2]]) + [
+        [], ["Reviewed for the Dec 2025 close"], ["Policy adopted 2019"]]
+    p, vals = _book(tmp_path, rows, [["account", "amount"], ["Rent", 5], ["Travel", 6]], period="Jan 2026")
+    from ironxl.ir.bundle import load_bundle
+    cells = load_bundle(tmp_path / "w.ixl").blueprint.period.cells
+    assert vals["A8"] == "Reviewed for the Jan 2026 close" and "A9" not in vals, vals
+    assert "Sheet!A8" in cells and "Sheet!A9" not in cells, cells
+
+
+def test_any_typed_date_of_the_reference_year_outside_regions_is_kept_for_review(tmp_path):
+    def run(day):           # a 'Period end' date no label names, on a sheet with no period label
+        wb = Workbook()
+        for r in [["Loan schedule FY2025"], [], ["Supplier", "Amount"], ["Aviva", 100], ["Sage", 50],
+                  ["Total", "=SUM(B4:B5)"]]:
+            wb.active.append(r)
+        notes = wb.create_sheet("Notes")
+        notes.append(["Period end", day])
+        notes["B1"].number_format = "dd/mm/yyyy"
+        wb.save(tmp_path / "w.xlsx")
+        ironxl.learn(tmp_path / "w.xlsx", out=tmp_path / "w.ixl")
+        return ironxl.plan(tmp_path / "w.ixl", [G.write_csv(tmp_path / "p.csv", ["Supplier", "Amount"],
+                                                              [["Aviva", 110], ["Sage", 55]])], period="2026")
+    p = run(dt.date(2025, 6, 30))
+    e = next((e for e in p.exceptions if e.id == "kept-Notes!B1"), None)
+    assert p.status == "review" and e is not None and e.proposal["options"] == {
+        "Notes!B1": ["assumption", "period_date"]} and not any(o.get("sheet") == "Notes" for o in p.operations), [
+        x.message for x in p.exceptions]
+    assert not any(e.id == "kept-Notes!B1" for e in run(dt.date(2024, 6, 30)).exceptions)   # another year's

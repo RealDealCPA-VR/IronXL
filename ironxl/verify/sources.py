@@ -152,13 +152,12 @@ def said_percent(header, values) -> bool:
 
 
 def column_rules(region_cur: str | None, values, semicolon: bool = False, percent: bool = False,
-                 pts: bool = False, header=None, by_value: bool = False) -> tuple:
+                 pts: bool = False, header=None) -> tuple:
     """(currency, mark, pts, each) for ``to_decimal`` over one source column. ``each``: a column mixing '12%' with
-    bare numbers, read ``by_value``: '12%' as usual, a bare 0 as 0, any other bare value invalid on
+    bare numbers, read value by value: '12%' as usual, a bare 0 as 0, any other bare value invalid on
     its own record (0.4: 40% or 0.4%?). Currency: the region's, else the one marked
-    on the column's values (None if unmarked); False (no value is readable) if the values mix currencies, mix '12%'
-    with bare numbers, are dates as often as not (fewer: the dates alone are invalid), give a ``percent`` field
-    bare numbers above 1 (unless the column ``header`` says '%': then all above 1 are percentage points, pts
+    on the column's values (None if unmarked); False (no value is readable) if the values mix currencies, are
+    dates as often as not (fewer: the dates alone are invalid), give a ``percent`` field bare numbers above 1 (unless the column ``header`` says '%': then all above 1 are percentage points, pts
     'hundredths'; any at most 1, unreadable), or give a field of percentage points (``pts``) only bare fractions
     (0.075: 7.5 points, or 0.075?). Mark: 'eu' for a column of decimal commas ('545.210,75'); ',' for a
     ';'-delimited file or a decimal comma ('1,5'); '.' if a value shows a decimal point ('950.5') or ','
@@ -173,7 +172,7 @@ def column_rules(region_cur: str | None, values, semicolon: bool = False, percen
         pts = "hundredths"
     dated = sum(map(is_date, vals))
     each = any(pct) and not all(pct)
-    unclear = len(marked) > 1 or (each and not by_value) or (dated and 2 * dated >= len(vals)) or \
+    unclear = len(marked) > 1 or (dated and 2 * dated >= len(vals)) or \
         (percent and not any(pct) and (not all(big) if said else any(big))) or \
         (pts is True and vals and not any(pct) and not any(big))
     bodies = [_body(v) for v in strs if v.lower() not in _BLANKS]
@@ -272,68 +271,178 @@ def month_axis_start(reg) -> int:
     return s if s > 1 and len(ms) > 13 - s and ms == [(s - 1 + i) % 12 + 1 for i in range(len(ms))] else 1
 
 
-_YEARS = re.compile(r"(?<!\d)((?:19|20)\d\d)(?:\s*[-/_–—]\s*((?:19|20)?\d\d))?(?!\d)")
-_SHORT = re.compile(r"(?<![a-z])(?:(?:fy|cy)[\s_]?'?|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*[-'_])"
-                    r"(\d\d)(?![\d,/:])", re.I)
-_STAMP = re.compile(r"(?<!\d)(?:19|20)\d\d([-_.]?)(?:0[1-9]|1[0-2])\1(?:[0-2]\d|3[01])(?!\d)")
-
-
-def years_named(text, file: bool = False) -> list[str]:
-    """The years a file name (``file``) or a column label is for, read here and not with the planner's rules: a
-    split year ('2025-26', 'FY2025/26', '2025_26') is its END year; a two-digit year counts only after FY/CY or a
-    month and -, ' or _ ('FY25', 'Jan-25'); in a file name a date stamp ('2027-01-05') is not a year."""
-    t, out = str(text or ""), set()
-    if file:
-        t = _STAMP.sub(" ", t.split("@FY")[0])
-    for m in _YEARS.finditer(t):
-        split = m[2] and int(m[2]) % 100 == (int(m[1]) + 1) % 100
-        out |= {str(int(m[1]) + 1)} if split else {m[1]} | ({m[2]} if m[2] and len(m[2]) == 4 else set())
-    return sorted(out | {"20" + m[1] for m in _SHORT.finditer(t)})
-
-
 _MON3 = "|".join(f"{m[:3]}(?:{m[3:]})?" for m in _MONTHS).replace("sep(?:tember)?", "sep(?:t(?:ember)?)?")
-# a quarter or a month with its year, read here and not with the planner's rules: 'Q1 2026', '2026-Q1', 'q1_26',
-# 'Dec 2026', 'December-26', 'dec2026', '2026-12', '12/2026'; not a month with a day ('31 Dec 2025', '2025-12-31')
-_SUB = re.compile(r"(?<![a-z0-9])(?:q([1-4])[\s_\-/]*((?:19|20)\d\d|\d\d)|((?:19|20)\d\d)[\s_\-/]*q([1-4])|"
-                  rf"(?<!\d[\s_\-/.])({_MON3})[\s_\-'/.,]*((?:19|20)\d\d|\d\d)(?![,\s]*\d)|"
-                  r"(?<!\d[\s_\-/.])((?:19|20)\d\d)[-_](0?[1-9]|1[0-2])(?![-/._]?\d)|"
-                  r"(?<!\d[\s_\-/.])(0?[1-9]|1[0-2])/((?:19|20)\d\d))(?![a-z0-9])", re.I)
+MONTH_NAME = r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|" \
+    r"oct(?:ober)?|nov(?:ember)?|dec(?:ember)?"
+# rule G, read here and not with the planner's rules. One pattern, its alternatives tried in this order at each
+# place: a full date (rule E: day, month and year), a quarter, a month by name, a numeric month, a split year, a year
+_Y4 = r"(?:19|20)\d\d"
+_TOKENS = re.compile(
+    rf"(?P<d1>(?<![a-z\d/.-])(?P<d1d>\d{{1,2}})(?:st|nd|rd|th)?[\s./-]*(?P<d1m>{MONTH_NAME})\.?[\s./,-]*"
+    rf"(?P<d1y>{_Y4})(?!\d))"
+    rf"|(?P<d2>(?<![a-z])(?P<d2m>{MONTH_NAME})\.?\s+(?P<d2d>\d{{1,2}})(?:st|nd|rd|th)?,?\s+(?P<d2y>{_Y4})(?!\d))"
+    rf"|(?P<d3>(?<!\d)(?P<d3y>{_Y4})-(?P<d3m>\d{{1,2}})-(?P<d3d>\d{{1,2}})(?!\d))"
+    rf"|(?P<d4>(?<![\d/.-])(?P<d4a>\d{{1,2}})(?P<d4s>[/.-])(?P<d4b>\d{{1,2}})(?P=d4s)(?P<d4y>{_Y4})(?!\d))"
+    rf"|(?P<q1>(?<![a-z0-9])q(?P<q1q>[1-4])(?:[\s_\-/']*(?:fy|cy)[\s_]?'?(?P<q1f>{_Y4}|\d\d)|[\s_\-/]*(?P<q1y>{_Y4})"
+    rf"|[-'_](?P<q1s>\d\d))(?!\d))"
+    rf"|(?P<q2>(?<![a-z0-9])(?:(?:fy|cy)[\s_]?'?(?P<q2f>{_Y4}|\d\d)|(?P<q2y>{_Y4}))[\s_\-/]*q(?P<q2q>[1-4])"
+    rf"(?![a-z0-9]))"
+    rf"|(?P<m1>(?<![a-z])(?P<m1m>{MONTH_NAME})\.?(?:[\s_\-/.']*(?P<m1y>{_Y4})|[-'_](?P<m1s>\d\d))(?!\d))"
+    rf"|(?P<m2>(?<![\d.])(?P<m2y>{_Y4})(?P<m2s>[-_./]?)(?P<m2m>0[1-9]|1[0-2])(?!\d))"
+    rf"|(?P<m3>(?<![\d./-])(?:(?P<m3m>0[1-9]|1[0-2])[-_./]|(?P<m3n>[1-9])/)(?P<m3y>{_Y4})(?!\d))"
+    rf"|(?P<nx>(?<![\d.])(?:19|20)\d\d[-_./]\d+(?!\d)|(?<![\d./-])\d+[-_./](?:19|20)\d\d(?!\d))"
+    rf"|(?P<y1>(?<![a-z0-9])(?:fy|cy)[\s_]?'?(?P<y1y>{_Y4}|\d\d)(?!\d))"
+    rf"|(?P<y2>(?<!\d)(?P<y2y>{_Y4})(?!\d))", re.I)
+_STAMP = re.compile(r"(?<!\d)(?:19|20)\d\d(?:0[1-9]|1[0-2])(?:[0-2]\d|3[01])(?!\d)")
+# a split year ('2025-26', 'FY2025/26', '2011-12'): one token of its end year, and no other token across it; two
+# years not consecutive ('2025-27'), none; a year joined to a month of two digits is a month ('2026-12')
+_SPLIT = re.compile(r"(?:(?<![a-z0-9])(?:fy|cy)[\s_]?'?)?(?<!\d)((?:19|20)\d\d)\s*[-/_\u2013\u2014]\s*((?:19|20)?\d\d)"
+                    r"(?![-/_\u2013\u2014]?\d)", re.I)
 
 
-def sub_periods(text) -> set[tuple[int, str, int]]:
-    """The quarters and months a name or label names: {(year, 'quarter' | 'month', index)}."""
-    out = set()
-    for m in _SUB.finditer(str(text or "")):
-        y = lambda g: int(g) if len(g) == 4 else 2000 + int(g)       # noqa: E731
-        if m[1] or m[4]:
-            out.add((y(m[2] or m[3]), "quarter", int(m[1] or m[4])))
-        elif m[5]:
-            out.add((y(m[6]), "month", [x[:3] for x in _MONTHS].index(m[5][:3].lower()) + 1))
-        elif m[7] and int(m[8]) % 100 != (int(m[7]) + 1) % 100 or m[9]:      # '2025-26' is a split year
-            out.add((int(m[7] or m[10]), "month", int(m[8] or m[9])))
+def _splits(t: str) -> list[tuple[int, int, int | None]]:
+    """The split years of ``t``: (start, end, end year), the year None for two years not consecutive."""
+    out = []
+    for m in _SPLIT.finditer(t):
+        y, z = int(m[1]), int(m[2])
+        if z % 100 == (y + 1) % 100:
+            out.append((m.start(), m.end(), y + 1))
+        elif len(m[2]) == 4 or z > 12:
+            out.append((m.start(), m.end(), None))
     return out
 
 
-def as_period(text) -> tuple[int, str, int] | None:
-    """A whole period ('2026', 'FY2026', 'FY26', 'Q1 2026', 'Dec 2026', '2026-12'): (year, kind, index), else
-    None."""
+def _yy(g: str) -> int:
+    return int(g) if len(g) == 4 else 2000 + int(g)
+
+
+def _mon(name: str) -> int:
+    return [m[:3] for m in _MONTHS].index(name[:3].lower()) + 1
+
+
+def _date(y, m, d) -> dt.date | None:
+    try:
+        return dt.date(int(y), int(m), int(d))
+    except ValueError:
+        return None
+
+
+def period_tokens(text) -> list[tuple]:
+    """Rule G: every period token of a label or a file name, in order: (start, end, year, kind, index), kind 'Y'
+    (index None), 'Q' (1-4) or 'M' (1-12); and 'D' for a full date (rule E: '30 November 2025', '30th Nov 2025',
+    'November 30, 2025', '2025-11-30', '30/11/2025', day first unless the numbers say otherwise), index the date.
+    A split year ('2025-26', '2025/26', 'FY2025/26', '2011-12') is one 'Y' token of its END year; a two-digit year
+    counts only after FY/CY, a month or a quarter ('FY26', "Dec'26", 'Q1-26'); an 8-digit stamp is no token."""
+    t = str(text or "")
+    splits = _splits(t)
+    out = [(a, b, y, "Y", None) for a, b, y in splits if y]
+    for a, b, _y in splits:
+        t = t[:a] + " " * (b - a) + t[b:]
+    pos = 0
+    while m := _TOKENS.search(t, pos):
+        g, kind = m.group, m.lastgroup
+        a, b = m.span()
+        if _STAMP.match(t, a) and kind in ("m2", "y2"):        # 20260331: no period
+            pos = _STAMP.match(t, a).end()
+            continue
+        if kind in ("d1", "d2", "d3"):
+            k = kind
+            tok = (int(g(k + "y")), "D", _date(g(k + "y"), g(k + "m") if k == "d3" else _mon(g(k + "m")), g(k + "d")))
+        elif kind == "d4":
+            x, y = int(g("d4a")), int(g("d4b"))
+            tok = (int(g("d4y")), "D", _date(g("d4y"), x, y) if x <= 12 < y else _date(g("d4y"), y, x))
+        elif kind == "q1":
+            tok = (_yy(g("q1f") or g("q1y") or g("q1s")), "Q", int(g("q1q")))
+        elif kind == "q2":
+            tok = (_yy(g("q2f") or g("q2y")), "Q", int(g("q2q")))
+        elif kind == "m1":
+            tok = (_yy(g("m1y") or g("m1s")), "M", _mon(g("m1m")))
+        elif kind == "m2":
+            tok = (int(g("m2y")), "M", int(g("m2m")))
+        elif kind == "m3":
+            tok = (int(g("m3y")), "M", int(g("m3m") or g("m3n")))
+        elif kind == "nx":                      # '2026-1', '13/2026': a year joined to digits no period reads
+            pos = b
+            continue
+        elif kind == "y1":
+            tok = (_yy(g("y1y")), "Y", None)
+        else:
+            tok = (int(g("y2y")), "Y", None)
+        if tok[1] == "D" and tok[2] is None:     # no such day: not a date; its year still is
+            a = b - 4
+            tok = (int(t[a:b]), "Y", None)
+        out.append((a, b) + tok)
+        pos = b
+    return sorted(out)
+
+
+def as_period(text) -> tuple[int, str, int | None] | None:
+    """Rule G: a whole period ('2026', 'FY2026', 'FY26', 'Q1 2026', 'Dec 2026', '2026-12', '2011-12'):
+    (year, 'Y' | 'Q' | 'M', index or None), else None."""
     t = str(text or "").strip()
-    if m := re.fullmatch(r"(?:fy\s?)?((?:19|20)\d\d)|fy\s?(\d\d)", t, re.I):
-        return int(m[1] or "20" + m[2]), "year", 0
-    found = [m for m in _SUB.finditer(t)]
-    return next(iter(sub_periods(t))) if len(found) == 1 and found[0].group(0) == t else None
+    toks = period_tokens(t)
+    return toks[0][2:] if len(toks) == 1 and toks[0][:2] == (0, len(t)) and toks[0][3] != "D" else None
+
+
+# rule G: sub-year marks no token reads (halves, accounting periods, weeks, months named in another language): a
+# label holding one is never rolled
+# rule G: sub-year marks no period reads; a label holding one is never rolled. The same words as the planner's
+# (infer/periods.py), kept here and not imported
+_FOREIGN = ("januar", "j\u00e4nner", "jaenner", "j\u00e4n", "februar", "m\u00e4rz", "maerz", "m\u00e4r", "mai", "juni",
+            "juli", "oktober", "okt", "dezember", "dez", "janvier", "janv", "f\u00e9vrier", "fevrier", "f\u00e9vr",
+            "fevr", "mars", "avril", "juin", "juillet", "juil", "ao\u00fbt", "aout", "septembre", "octobre",
+            "novembre", "d\u00e9cembre", "decembre", "d\u00e9c", "enero", "febrero", "marzo", "abril", "abr", "mayo",
+            "junio", "julio", "agosto", "septiembre", "setiembre", "octubre", "noviembre", "diciembre", "dic",
+            "gennaio", "febbraio", "aprile", "maggio", "giugno", "giu", "luglio", "lug", "settembre", "ottobre", "ott",
+            "dicembre", "januari", "februari", "maart", "mrt", "mei", "augustus", "janeiro", "fevereiro", "fev",
+            "mar\u00e7o", "maio", "junho", "julho", "setembro", "outubro", "novembro", "dezembro")
+_W = "A-Za-z0-9\u00c0-\u024f"
+_UNREAD = re.compile(rf"(?<![{_W}])(?:H[12]|HY[12]|half[- ]year|P(?:1[0-3]|[1-9])|period\s*(?:1[0-3]|[1-9])|"
+                     r"W(?:5[0-3]|[1-4]\d|[1-9])|wk\.?\s*(?:5[0-3]|[1-4]\d|[1-9])|week\s*(?:5[0-3]|[1-4]\d|[1-9])|"
+                     + "|".join(_FOREIGN) + rf")(?![{_W}])", re.I)
+_JOINED = re.compile(r"(?<![\d.])(?:19|20)\d\d[-_./]\d+(?!\d)|(?<![\d./-])\d+[-_./](?:19|20)\d\d(?!\d)")  # '2026-1
+_BARE = re.compile(rf"(?<![A-Za-z0-9])(?:Q[1-4]|{MONTH_NAME})(?![A-Za-z])", re.I)
+
+
+def unread_marks(text) -> list[str]:
+    """Rule G: the sub-year marks of a label that no period reads ('H2', 'P12', 'Week 52', 'Dezember'); a year
+    joined to digits that form no token ('2026-1', '2025-27', '13/2026'); and, in a label with a period or a split year, a
+    quarter or capitalised month no token holds ('Q4 2025-26', 'Jan-Mar 2026': nothing but the split year is read
+    across one)."""
+    t = str(text or "")
+    toks = period_tokens(t)
+    splits = [(a, b) for a, b, _y in _splits(t)]
+    held = [(a, b) for a, b, *_r in toks if (a, b) not in splits]
+    bare = [m.group(0) for m in _BARE.finditer(t) if (toks or splits) and not any(
+        a <= m.start() < b for a, b in held + splits) and (m[0][0] in "Qq" or m[0][:1].isupper())]
+    joined = [m.group(0) for m in _JOINED.finditer(t) if not any(a < m.end() and m.start() < b for a, b, *_r in toks)]
+    return [m.group(0) for m in _UNREAD.finditer(t)] + joined + bare
+
+
+def years_named(text, file: bool = False) -> list[str]:
+    """The years a file name (``file``) or a column label is for (rule G tokens; a split year by its END year); in a
+    file name a date ('2027-01-05') or a date stamp (20270105) names no year."""
+    t = str(text or "")
+    t = t.split("@FY")[0] if file else t
+    return sorted({str(y) for _a, _b, y, k, _i in period_tokens(t) if not (file and k == "D")})
+
+
+def period_text(p) -> str:
+    """A rule G period (year, kind, index) as text: '2026', 'Q1 2026', 'Jan 2026'."""
+    return str(p[0]) if p[1] == "Y" else f"Q{p[2]} {p[0]}" if p[1] == "Q" else \
+        f"{_MONTHS[p[2] - 1][:3].title()} {p[0]}"
 
 
 def other_period(given, subs) -> bool:
-    """Whether the quarters and months a name gives (``subs``) say another period than ``given``, at its
-    granularity: for a quarter, another quarter, or months none of which fall in it; for a month, another month,
-    or quarters none of which hold it."""
-    qs = {(y, i) for y, k, i in subs if k == "quarter"}
-    ms = {(y, i) for y, k, i in subs if k == "month"}
+    """Whether the quarters and months a name gives (``subs``: rule G (year, kind, index)) say another period than
+    ``given``, at its granularity: for a quarter, another quarter, or months none of which fall in it; for a month,
+    another month, or quarters none of which hold it."""
+    qs = {(y, i) for y, k, i in subs if k == "Q"}
+    ms = {(y, i) for y, k, i in subs if k == "M"}
     y, kind, i = given
-    if kind == "quarter":
+    if kind == "Q":
         return bool(qs and (y, i) not in qs or ms and not any(my == y and (mi - 1) // 3 + 1 == i for my, mi in ms))
-    if kind == "month":
+    if kind == "M":
         return bool(ms and (y, i) not in ms or qs and (y, (i - 1) // 3 + 1) not in qs)
     return False
 
@@ -388,11 +497,6 @@ def same_when(a, b) -> bool:
     return wa is not None and wa == wb
 
 
-def period_text(p) -> str:
-    return str(p[0]) if p[1] == "year" else f"Q{p[2]} {p[0]}" if p[1] == "quarter" else \
-        f"{_MONTHS[p[2] - 1][:3].title()} {p[0]}"
-
-
 _KIN = ({"amount", "amt", "balance", "value", "total", "sum", "net"}, {"type", "category", "class", "group", "kind"},
         {"account", "acct", "name", "description", "item", "line", "line item", "gl account", "account name"},
         {"revenue", "sale", "income", "rev"}, {"expense", "cost", "spend", "opex"}, {"month", "period", "date", "mo"})
@@ -400,16 +504,14 @@ _NOISE = re.compile(r"(?:fy|cy|q[1-4]|h[12])?(?:19|20)?\d\d|fy|cy|" + "|".join(_
                     r"|thousands?|millions?|billions?|000s?|k|m|mn|bn|in|of|the")
 
 
-_YEAR_VALUE = re.compile(r"(?:fy|cy)? ?'?(?:19|20)\d\d(?:[-/_](?:19|20)?\d\d)?", re.I)
-
-
 def period_columns(recs) -> dict[str, list[str]]:
-    """Columns whose every value is a year ('2026', 'FY2026', '2025-26'): column -> the years they name."""
+    """Columns whose every value is a period (rule G: '2026', 'FY2026', '2025-26', 'Q1 2026', '2026-01'): column ->
+    the years they name."""
     out = {}
     for c in {c for _l, r in recs for c in r}:
         vals = [str(r.get(c)).strip() for _l, r in recs if str(r.get(c) or "").strip()]
-        if vals and all(_YEAR_VALUE.fullmatch(v) for v in vals):
-            out[c] = sorted({y for v in vals for y in years_named(v)})
+        if vals and all(as_period(v) for v in vals):
+            out[c] = sorted({str(as_period(v)[0]) for v in vals})
     return out
 
 
@@ -450,17 +552,20 @@ def _key_text(v, year: str | None = None, start: int = 1) -> str | None:
     if isinstance(v, float) and v == int(v):
         v = int(v)
     raw = str(v).strip().casefold()
-    m = re.fullmatch(r"(\d{4})[-/.](\d{1,2})(?:[-/.]\d{1,2})?|(\d{1,2})[-/.](\d{4})", raw)
-    n = re.fullmatch(r"([a-z]+)\.?(?:[\s,.-]+(\d{4})|[-'](\d{2}))?", raw)     # 'jan-25', "jan'25": 20YY
+    toks = period_tokens(raw)        # rule G: a month ('jan-25', '2025-01'), or a date's (rule K: '6000.01' is neither)
+    ymd = re.fullmatch(r"((?:19|20)\d\d)([-/.])(0[1-9]|1[0-2])\2\d{1,2}", raw)     # rule K2: a date, year first only
+    whole = (0, len(raw), int(ymd[1]), "M", int(ymd[3])) if ymd else \
+        toks[0] if len(toks) == 1 and toks[0][:2] == (0, len(raw)) and toks[0][3] == "M" and not raw.isdigit() \
+        else None                       # K2: a compact '202601' is a code here (years fold: 202503 is 202603)
+    n = re.fullmatch(r"([a-z]+)\.?", raw)                                     # a month named with no year: 'Jan'
     mo = next((i + 1 for i, name in enumerate(_MONTHS) if len(n.group(1)) >= 3 and name.startswith(n.group(1))),
               None) if n else None
     if isinstance(v, (dt.date, dt.datetime)):
         k = f"month:{v.year}-{v.month:02d}"
-    elif m and 1 <= int(m.group(2) or m.group(3)) <= 12:
-        k = f"month:{m.group(1) or m.group(4)}-{int(m.group(2) or m.group(3)):02d}"
+    elif whole:
+        k = f"month:{whole[2]}-{(whole[4] if whole[3] == 'M' else whole[4].month):02d}"
     elif mo:
-        y = n.group(2) or n.group(3) and "20" + n.group(3)
-        k = f"month:{y}-{mo:02d}" if y else f"month:{mo:02d}"
+        k = f"month:{mo:02d}"
     else:
         k = re.sub(r"\s+", " ", re.sub(r"[^\w]+", " ", raw.replace("&", " and "))).strip() or None
     if k and str(year).isdigit():

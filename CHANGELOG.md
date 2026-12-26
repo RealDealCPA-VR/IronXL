@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.15.0 — 2026-12-26
+
+Round fifteen. An adversarial reviewer built 13 new attacks on quarter and month periods, names, codes and dates; a
+second reviewer looked for code to remove. Every wrong output that verified is now caught. Each fix has a test that
+fails without it.
+
+**One reading of periods, on both sides.** Labels, file names and `--period` are read by one grammar on each side:
+years, FY/CY years, split years ("2025-26", one year, the second), quarters ("Q1 FY26", "2026Q1", "Q1/2026"), month
+names ("Dec. 2026") and numeric months with two month digits ("2026-03", "03/2026", "202603", "tb_03_2026").
+- A label with a period form the grammar does not read ("H2 2025", "P12", "Week 52", "Dezember", "Q4 2025-26",
+  "Version 2026-1") is never rolled: it is review. Before, "Bilanz Dezember 2025" became "Bilanz Dezember 2026".
+- A file named "tb_202603" is March's, not this period's when the plan is for January.
+- `tests/test_rule_agreement.py` feeds 150 period strings, labels, keys and formulas through the planner's and the
+  verifier's own implementations and requires the same answer. Two rules that had drifted apart caused several of
+  this round's findings.
+
+**Names read anywhere in a formula.** A column compared with a name is read by name wherever the comparison sits:
+`SUMPRODUCT((A2:A9="Sales")*B2:B9)`, `FILTER`, `XMATCH`, `LOOKUP`, DSUM and GETPIVOTDATA as well as SUMIFS and
+VLOOKUP. Renaming, respelling or dropping such a record is review, and a new category needs a line wherever SUMPRODUCT
+breaks every category down. Before, a renamed record read through SUMPRODUCT verified with a total that had silently
+lost it.
+
+**Comparatives under a month or quarter roll.** A month-on-month sheet's "Dec 2025" column, rolled for January 2026,
+binds to December's data, and the verifier checks the column against its header's month, not the plan's year. A sheet
+per month (Jan/Feb/Mar) rolled to Q2 binds Jan to April's file, by the rolled title.
+
+**Codes and fractions.**
+- "6000.1" and "202603" are account codes, never months. Excel shows the code 6000.10 as "6000.1", and folding
+  202503 and 202603 together as March would land one account's value on another's row.
+- A column of whole numbers (35.2) fed fractions (0.352), or the reverse, is review; nothing from it is written.
+
+**Dates** (also in df464b0).
+- Dates in the data are read when unambiguous: native dates, ISO, month names, or a numeric order the table itself
+  settles (a day above 12). Otherwise approve `region_policies.<region>.date_order` (`dmy` or `mdy`).
+- A full date in a period label rolls ("as at 31 December 2025" becomes "31 January 2026" for a January plan); a
+  month-end stays a month-end.
+- Any other typed date of the reference year outside every region is review, unless approved as `period_date` (it
+  rolls) or `assumption` (it is kept). Before, only 1 January and 31 December were looked at.
+
+**Formulas.**
+- DATEDIF is computed in both engines, matched to Excel on 3,990 cases. The 305 "YD" cases that cross February are
+  refused and left for review.
+- Without Excel, defined names that hold formulas are evaluated as in whole-workbook mode. A name whose formula fails
+  leaves its readers unchecked, where it used to give `#REF!`.
+
+**Less duplication.** The reader lists, period parsers and lookup regexes that each side kept in several places are now
+one per side, and the second reviewer's removals are applied. The new rules still add about 360 lines net.
+
 ## 0.14.0 — 2026-12-26
 
 Round fourteen. One reviewer forged plans; another built 13 new month-end workbooks (fixed assets, payroll,

@@ -131,10 +131,8 @@ def _csv(p: Path, raw: bytes, digest: str, delim: str | None) -> Table:
         text = raw.decode("utf-16" if utf16 else "utf-8-sig")
     except UnicodeDecodeError as exc:
         try:        # not UTF-8: Excel's 'CSV' on Windows writes Windows-1252 ('£', 'é' as one byte each)
-            text, encoding = (None, "") if utf16 else (raw.decode("cp1252"), "cp1252")
+            text, encoding = raw.decode("utf-16" if utf16 else "cp1252"), "cp1252"     # UTF-16 fails again
         except UnicodeDecodeError:
-            text = None
-        if text is None:
             raise InvalidInputError(f"{p.name}: not UTF-8, UTF-16 or Windows-1252 text ({exc}); re-save it as "
                                     "UTF-8") from exc
     if delim is None:

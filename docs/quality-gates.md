@@ -1,4 +1,4 @@
-# Quality gates: honest status (v0.14.0)
+# Quality gates: honest status (v0.15.0)
 
 The PRD's thresholds are *release acceptance targets*. This page reports what is measured today, on which fixtures,
 and what is not yet measured. Nothing here is a claim beyond the evidence listed. Per-capability evidence is in
@@ -43,7 +43,18 @@ it 40–75% busy. Both versions slowed equally:
 | v0.14.0 | 21.3–24.3 s | 35.4–37.6 s |
 | v0.13.0 | 21.5–22.0 s | 34.7–37.0 s |
 
-The tables above are the quiet-machine figures.
+v0.15.0 was timed against v0.14.0 the same way, alternating runs while other applications kept the machine busy
+(v0.14.0's 1M total ran 349–414 s here, against 260 s for v0.13.0 on a quiet machine):
+
+| Version | 100k recreate+verify | 1M recreate+verify | 1M re-verify | 1M total |
+|---|---:|---:|---:|---:|
+| v0.15.0 | 20.3–20.8 s | 182.9–211.3 s | 137.9–147.5 s | 294.3–324.2 s |
+| v0.14.0 | 21.1–21.5 s | 183.9–245.5 s | 118.0–139.4 s | 348.8–413.6 s |
+
+The new by-name, period and points-or-fractions checks make a standalone verification about 10% slower at 1M; faster
+learning and planning more than make up for it end to end. Peak memory is unchanged (3,282 + 675 MiB at 1M).
+
+The v0.13.0 table at the top holds the quiet-machine figures.
 
 Releasing the Excel worker's sheet objects before ending its COM session, tried in v0.13.0, cost about 2 s per
 verification with Excel (recreate+verify 19.5–19.6 s at 100k in three runs, against 16.9–19.0 s for v0.12.0 the

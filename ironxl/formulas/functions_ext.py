@@ -353,7 +353,7 @@ def _f_date(ev, args):
     y, m, d = (int(_arg_num(args, i)) for i in range(3))
     if 0 <= y < 1900:
         y += 1900
-    return _date_to_serial(lambda: dt.date(y + (m - 1) // 12, (m - 1) % 12 + 1, 1) + dt.timedelta(days=d - 1))
+    return _date_to_serial(lambda: _excel_date(y, m, d))
 
 
 def _f_edate(ev, args):
@@ -369,6 +369,38 @@ def _month_end(y, m) -> dt.date:
 def _f_eomonth(ev, args):
     y, m = _add_months(_serial_to_date(ev, args, 0), int(_arg_num(args, 1)))
     return _date_to_serial(lambda: _month_end(y, m))
+
+
+def _excel_date(y, m, d) -> dt.date:
+    """DATE(y, m, d) with Excel's month and day overflow (DATE(2015,2,31) is 3 March)."""
+    return dt.date(y + (m - 1) // 12, (m - 1) % 12 + 1, 1) + dt.timedelta(days=d - 1)
+
+
+def _f_datedif(ev, args):
+    unit = _scalar(args[2])
+    if isinstance(unit, ExcelError):
+        return unit
+    return datedif(_serial_to_date(ev, args, 0), _serial_to_date(ev, args, 1), unit)
+
+
+def datedif(a: dt.date, b: dt.date, unit):
+    """DATEDIF, checked against Excel on 665 date pairs, month ends and leap days included (MD's negative
+    results too). Shared with the ``formulas`` engine, whose own DATEDIF differs from Excel's."""
+    if not isinstance(unit, str):
+        raise Unverifiable("DATEDIF unit is not text")
+    if a > b:
+        return NUM
+    u = unit.upper()
+    months = (b.year - a.year) * 12 + b.month - a.month - (b.day < a.day)
+    if u == "YD":         # days after the last whole year: Excel's count over a leap day follows no rule found
+        s_, e_, feb = (a.month, a.day), (b.month, b.day), ((2, 28), (3, 1))
+        if s_ <= feb[0] and e_ >= feb[1] or e_ < s_ and (s_ <= feb[0] or e_ >= feb[1]) or (2, 29) in (s_, e_):
+            raise Unverifiable("DATEDIF YD across the end of February")
+        return float((dt.date(2001 + (e_ < s_), *e_) - dt.date(2001, *s_)).days)
+    if u == "MD":
+        return float(b.day - a.day if b.day >= a.day else (b - _excel_date(b.year, b.month - 1, a.day)).days)
+    r = {"D": (b - a).days, "M": months, "Y": months // 12, "YM": months % 12}.get(u)
+    return NUM if r is None else float(r)
 
 
 # --- financial (closed-form only) ----------------------------------------------------------------------
@@ -518,7 +550,7 @@ EXT = {
     "ISBLANK": _is(lambda v: v is None), "ISNUMBER": _is(_is_num), "ISTEXT": _is(lambda v: isinstance(v, str)),
     "ISERROR": _is(lambda v: isinstance(v, ExcelError)), "ISNA": _is(lambda v: v == NA),
     "ISLOGICAL": _is(lambda v: isinstance(v, bool)),
-    "DATE": _f_date, "YEAR": _date_part("year"), "MONTH": _date_part("month"), "DAY": _date_part("day"),
+    "DATE": _f_date, "DATEDIF": _f_datedif, "YEAR": _date_part("year"), "MONTH": _date_part("month"), "DAY": _date_part("day"),
     "EDATE": _f_edate, "EOMONTH": _f_eomonth,
     "PMT": _f_pmt, "FV": _f_fv, "PV": _f_pv, "IPMT": _f_ipmt, "PPMT": _f_ppmt, "NPV": _f_npv,
     "PRODUCT": _f_product, "MEDIAN": _f_median,

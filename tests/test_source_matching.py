@@ -654,13 +654,13 @@ def test_tokens_of_file_names_pin_tied_tables_and_reviews_rank_candidates_by_the
 
 
 def test_a_quarter_or_month_period_compares_table_names_at_its_own_grain(tmp_path):
-    from ironxl.mapping.normalize import parse_period
-    for text, want in (("2026", ("2026", "year", None)), ("FY2026", ("2026", "year", None)),
-                       ("Q1 2026", ("2026", "quarter", 1)), ("2026-Q1", ("2026", "quarter", 1)),
-                       ("2026Q1", ("2026", "quarter", 1)), ("Q1-26", ("2026", "quarter", 1)),
-                       ("Dec 2026", ("2026", "month", 12)), ("December 2026", ("2026", "month", 12)),
-                       ("Dec2026", ("2026", "month", 12)), ("Dec-26", ("2026", "month", 12)),
-                       ("2026-12", ("2026", "month", 12)), ("12/2026", ("2026", "month", 12)), ("Rent", None)):
+    from ironxl.infer.periods import parse_period
+    for text, want in (("2026", (2026, "Y", None)), ("FY2026", (2026, "Y", None)),
+                       ("Q1 2026", (2026, "Q", 1)), ("2026-Q1", (2026, "Q", 1)),
+                       ("2026Q1", (2026, "Q", 1)), ("Q1-26", (2026, "Q", 1)),
+                       ("Dec 2026", (2026, "M", 12)), ("December 2026", (2026, "M", 12)),
+                       ("Dec2026", (2026, "M", 12)), ("Dec-26", (2026, "M", 12)),
+                       ("2026-12", (2026, "M", 12)), ("12/2026", (2026, "M", 12)), ("Rent", None)):
         assert parse_period(text) == want, text
     ixl = _entities(tmp_path)
     tables = load_tables([_csv(tmp_path / f"{n}.csv", "Account,Balance\nRevenue,8\nCosts,-4\n")
@@ -976,3 +976,123 @@ def test_a_two_digit_year_and_a_day_the_calendar_lacks_are_no_dates(tmp_path):
     assert _serials(p, ["D4", "D5", "D6", "E4"]) == [None, None, _day(2026, 12, 1), _day(2027, 6, 30)]
     bad = sorted(c for e in p.exceptions if e.kind == "invalid_value" for c in e.refs)
     assert bad == ["Prepayments!D4", "Prepayments!D5"], [e.message for e in p.exceptions]
+
+
+def test_any_formula_comparing_a_column_with_a_name_reads_it_by_name(tmp_path):
+    from ironxl.mapping.readers import name_readers
+    cells = {("S", 5, 1): "Harbor Co"}.get
+    got = {f: list(name_readers(f, "S", 5, 2, {}, lambda s, r, c: cells((s, r, c)))) for f in (
+        '=SUMPRODUCT((T!$B$3:$B$8="Retail")*T!$C$3:$C$8)', "=SUM(IF(T!B:B<>A5,1))", '=SUMIF(T!B:B,"Harb*",T!C:C)',
+        '=DSUM(T!A1:B9,"Rev",E1:E2)', '=VLOOKUP("x",T!A4:C9,2,0)', "=IF(A5=B1,1,0)")}
+    assert list(got.values()) == [
+        [(("T", 3, 2, 8, 2), {"Retail"})], [(("T", 1, 2, 1048576, 2), {"Harbor Co"})], [(("T", 1, 2, 1048576, 2), None)],
+        [(("T", 1, 1, 9, 1), None), (("T", 1, 2, 9, 2), None)], [(("T", 4, 1, 9, 1), {"x"})],
+        [(("S", 5, 1, 5, 1), None), (("S", 1, 2, 1, 2), {"Harbor Co"})]], got
+    # a SUMPRODUCT picking 'Sales' out by name: renaming it in the data is review, not a silent zero
+    ixl = _learn(tmp_path, {"TB": [["Trial balance FY2025"], [], ["Code", "Account", "Balance"], ["4000", "Sales", 900],
+                                   ["6000", "Salaries", 150], ["6100", "Rent", 40], ["Total", None, "=SUM(C4:C6)"]],
+                            "PL": [["P&L FY2025"], [], ["Sales", '=SUMPRODUCT((TB!$B$4:$B$6="Sales")*TB!$C$4:$C$6)']]})
+    src = _csv(tmp_path / "tb.csv", "Code,Account,Balance\n4000,Revenue,905\n6000,Salaries,160\n6100,Rent,41\n")
+    p = ironxl.plan(ixl, [src], period="2026")
+    assert [e.kind for e in p.exceptions if "'Sales'" in e.message] == ["renamed"] and p.status != "ready"
+    # a breakdown listing every category through SUMPRODUCT: a new category has no line (rule C)
+    rows = [["Sales FY2025"], ["Customer", "Channel", "Revenue"], ["Acme", "Retail", 1000], ["Bolt", "Online", 700],
+            ["Crane", "Retail", 300], ["Total", None, "=SUM(C3:C5)"]]
+    ixl = _learn(tmp_path, {"Sales": rows, "Summary": [["By channel FY2025"]] + [
+        [ch, f'=SUMPRODUCT((Sales!$B$3:$B$5="{ch}")*Sales!$C$3:$C$5)'] for ch in ("Retail", "Online")]}, "ch")
+    rid = _rid(ixl, "Sales")
+    ironxl.amend(ixl, {"region_policies": {rid: {"expansion": "authorized"}}})
+    src = _csv(tmp_path / "s.csv", "Customer,Channel,Revenue\nAcme,Retail,1100\nBolt,Online,800\nCrane,Retail,350\n"
+                                   "Gamma,Export,5000\n")
+    p = ironxl.plan(ixl, [src], period="2026")
+    assert any("lists every category of Sales by name" in e.message for e in p.exceptions if "Gamma" in e.message), \
+        [e.message for e in p.exceptions]
+
+
+def test_account_codes_with_decimals_are_codes_not_months(tmp_path):
+    from ironxl.mapping.normalize import month_token, norm_key
+    assert month_token("6000.1") is None and norm_key("6000.1") != norm_key("6000.01")
+    assert month_token("2026.1") is None and norm_key("2026.1") != norm_key("2026.01")       # Excel's 2026.10
+    assert [month_token(k) for k in ("2025.01", "2025-01", "01/2025", "1/2025", "2025_01", "2025/01/15")] \
+        == ["month:2025-01"] * 6
+    assert [month_token(k) for k in ("1-2025", "15/01/2025", "2025-1-15", "2025-01/15", "202501", 202501, "2011-12",
+                                     "2025-26", "2000-01")] == [None] * 9
+    ixl = _learn(tmp_path, {"TB": [["Overheads FY2025"], [], ["Account", "Description", "Amount"],
+                                   ["6000.01", "Rent", 12000], ["6000.10", "Insurance", 1500],
+                                   ["6000.11", "Cleaning", 2200], ["Total", None, "=SUM(C4:C6)"]]})
+    src = _csv(tmp_path / "o.csv", "Account,Description,Amount\n6000.01,Rent,12500\n6000.1,Insurance,1600\n"
+                                   "6000.11,Cleaning,2300\n")
+    p = ironxl.plan(ixl, [src], period="2026")
+    assert _values(p, "TB").get("C4") in (None, "12500"), _values(p, "TB")       # never Insurance's 1600
+
+
+def test_points_against_fractions_by_the_reference_values_is_review(tmp_path):
+    for i, (fmt, ref, vals, shown) in enumerate((
+            ("General", (35.2, 28.1, 41), ("36.0%", "27.5%", "40.0%"), "whole numbers (35.2, 28.1)"),
+            ("General", (35.2, 28.1, 41), ("0.36", "0.275", "0.4"), "only fractions"),        # (points: rule P)
+            ("0.000", (0.352, 0.281, 0.41), ("36", "27.5", "40"), "fractions (0.352, 0.281)"))):
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "M"
+        for r in (["Product margins FY2025"], [], ["Product", "Revenue", "Margin pct"]):
+            ws.append(r)
+        for j, (prod, m) in enumerate(zip(("Widgets", "Gadgets", "Gizmos"), ref)):
+            ws.append([prod, 1000 * (j + 1), m])
+            ws.cell(4 + j, 3).number_format = fmt
+        wb.save(tmp_path / f"m{i}.xlsx")
+        ixl = ironxl.learn(tmp_path / f"m{i}.xlsx", out=tmp_path / f"m{i}.ixl") and tmp_path / f"m{i}.ixl"
+        fid = _fid(ixl, "M", "Margin pct")
+        ironxl.amend(ixl, {"field_bindings": {_rid(ixl, "M"): {fid: "Margin"}}})
+        src = _csv(tmp_path / "m.csv", "Product,Revenue,Margin\n" + "".join(
+            f"{p},{900 * (j + 1)},{v}\n" for j, (p, v) in enumerate(zip(("Widgets", "Gadgets", "Gizmos"), vals))))
+        p = ironxl.plan(ixl, [src], period="2026")
+        es = [e for e in p.exceptions if e.kind == "invalid_value"]
+        assert len(es) == 1 and shown in es[0].message and p.status != "ready", [e.message for e in p.exceptions]
+        assert not any(c.startswith("C") and v is not None for c, v in _values(p, "M").items()), _values(p, "M")
+
+
+def test_numeric_months_in_file_names_name_their_month(tmp_path):
+    ixl = _entities(tmp_path)
+    names = ("tb_202603", "tb_03_2026", "TB 2026.03", "tb_202601", "tb_20260331")
+    tables = load_tables([_csv(tmp_path / f"{n}.csv", "Account,Balance\nRevenue,8\nCosts,-4\n") for n in names])
+    _b, excs = bind(load_bundle(ixl).blueprint, tables, "Jan 2026")
+    stale = {e.refs[0]: e.message for e in excs if e.id.startswith("period-table-")}
+    assert sorted(stale) == ["TB 2026.03", "tb_03_2026", "tb_202603"], stale
+    assert "named for Mar 2026, not the target period Jan 2026" in stale["tb_202603"]
+
+
+def test_under_a_roll_fields_and_regions_bind_by_their_rolled_period_labels(tmp_path):
+    rows = [["Sales by region Q1 2026"], ["Region", "Jan-26", "Feb-26", "Mar-26", "Quarter"]] + [
+        [r, 100 + i, 110 + i, 120 + i, f"=SUM(B{3 + i}:D{3 + i})"] for i, r in enumerate(("North", "South"))]
+    ixl = _learn(tmp_path, {"Sales": rows + [["Total", "=SUM(B3:B4)", "=SUM(C3:C4)", "=SUM(D3:D4)", "=SUM(E3:E4)"]]})
+    for months, ready in ((("Apr", "May", "Jun"), True), (("Jan", "Feb", "Mar"), False)):
+        src = _csv(tmp_path / "s.csv", "Region," + ",".join(f"{m}-26" for m in months) + "\nNorth,1,2,3\nSouth,4,5,6\n")
+        p = ironxl.plan(ixl, [src], period="Q2 2026")
+        assert (p.status == "ready") == ready and (_values(p, "Sales").get("B3") == "1") == ready, \
+            (months, p.status, _values(p, "Sales"))
+    # a month-on-month sheet: the prior month's column is the one headed for it after the roll
+    ixl = _learn(tmp_path, {"BS": [["Balance sheet"], ["Account", "Dec 2025", "Nov 2025", "Movement"],
+                                   ["Cash", 1200, 1100, "=B3-C3"], ["Equity", -2100, -1800, "=B4-C4"],
+                                   ["Total", "=SUM(B3:B4)", "=SUM(C3:C4)", "=SUM(D3:D4)"]]}, "bs")
+    src = _csv(tmp_path / "bs.csv", "Account,Jan 2026,Dec 2025\nCash,1500,1200\nEquity,-2400,-2100\n")
+    fm = ironxl.plan(ixl, [src], period="Jan 2026").bindings[0].field_map
+    assert sorted(fm.values()) == ["Dec 2025", "Jan 2026"] and fm[_fid(ixl, "BS", "Nov 2025")] == "Dec 2025", fm
+    # a sheet per month: regions are named by their rolled titles
+    ixl = _learn(tmp_path, {s: [[f"TB {s} 2026"], ["Account", "Balance"], ["Cash", 1 + k], ["Costs", 2 + k],
+                                ["Total", "=SUM(B3:B4)"]] for k, s in enumerate(("Jan", "Feb", "Mar"))}, "tb")
+    tables = [_csv(tmp_path / f"tb_{m}_2026.csv", f"Account,Balance\nCash,{k}\nCosts,{k}\n")
+              for k, m in enumerate(("apr", "may", "jun"))]
+    p = ironxl.plan(ixl, tables, period="Q2 2026")
+    assert {b.region_id.split("-")[0]: b.table for b in p.bindings} == {
+        "jan": "tb_apr_2026", "feb": "tb_may_2026", "mar": "tb_jun_2026"}, [e.message for e in p.exceptions]
+
+
+def test_compact_year_month_codes_are_accounts_not_months_folded_across_years(tmp_path):
+    ixl = _learn(tmp_path, {"TB": [["Trial balance FY2025"], [], ["Account", "Balance"], ["202503", 100],
+                                   ["202504", 200], ["Total", "=SUM(B4:B5)"]]})
+    rid = _rid(ixl, "TB")
+    ironxl.amend(ixl, {"table_bindings": {rid: "tb"}})
+    p = ironxl.plan(ixl, [_csv(tmp_path / "tb.csv", "Account,Balance\n202603,300\n202604,400\n")], period="2026")
+    assert {e.status for e in p.ledger} <= {"new", "quarantined"} and len(p.ledger) == 2, p.ledger      # not mapped
+    assert not any(v in ("300", "400") for c, v in _values(p, "TB").items() if c in ("B4", "B5")), _values(p, "TB")
+    assert sorted(e.id.rsplit("-", 1)[1] for e in p.exceptions if e.kind == "missing_input") == ["4", "5"]

@@ -348,8 +348,10 @@ def run_formulas(path: str | Path, sheet_names: list[str], model=None) -> Backen
     with _FORMULAS_LOCK, tempfile.TemporaryDirectory(prefix="ironxl-fx-") as tmp:
         try:
             book = _engine_copy(_unhide_names(path, Path(tmp)), Path(tmp))
+            refused = engine_functions()
             engine = formulas.ExcelModel().loads(str(book)).finish()
             sol = engine.calculate()
+            refused = DATEDIF_REFUSED[0] > refused
         except Exception as exc:     # the engine refused the workbook: nothing is verified by it
             res.failed = f"{type(exc).__name__}: {exc}"
             res.seconds = time.time() - t0
@@ -369,7 +371,7 @@ def run_formulas(path: str | Path, sheet_names: list[str], model=None) -> Backen
         except Exception:
             continue
         res.values[(sheet, *_a1_to_rc(cell))] = _norm(v)
-    for k, why in _misread(model if model is not None else _load(path)).items():
+    for k, why in _misread(model if model is not None else _load(path), refused).items():
         res.values.pop(k, None)
         res.uncovered[k] = why
     res.seconds = time.time() - t0
@@ -382,27 +384,38 @@ def _load(path):
     return load_model(SafePackage(Path(path).read_bytes(), name=Path(path).name))
 
 
-def _misread(model) -> dict:
+def _misread(model, datedif=False) -> dict:
     """Formula cells whose whole-workbook result from the ``formulas`` engine is not evidence: those reading a
-    range it misreads (``engine_local.edge_ref``), directly or through defined names, and everything computed
-    from them."""
+    range it misreads (``engine_local.edge_ref``), directly or through defined names, every DATEDIF when one was
+    refused (``datedif``), and everything computed from them."""
     from ..formulas.graph import DependencyGraph, analyse_formula
     from ..formulas.translate import names_in, references_in
     from .engine_local import EDGE, edge_ref
 
-    def reads_edge(text, sheet, seen):
-        if any(edge_ref(ref) for ref in references_in(text)):
+    def reads(text, sheet, seen, hit):
+        if hit(text):
             return True
         for n in names_in(text):
             target = model.defined_name(n, sheet)
             if target and n.lower() not in seen:
                 seen.add(n.lower())
-                if reads_edge(target.lstrip("="), sheet, seen):
+                if reads(target.lstrip("="), sheet, seen, hit):
                     return True
         return False
 
+    def edge(text):
+        return any(edge_ref(ref) for ref in references_in(text))
+
+    def refused(text):
+        return datedif and "DATEDIF(" in text.upper()
+
     cells = list(model.formula_cells())
-    seeds = {(s, r, c) for s, r, c, ci in cells if reads_edge(ci.formula or "", s, set())}
+    seeds = {}
+    for s, r, c, ci in cells:
+        if reads(ci.formula or "", s, set(), edge):
+            seeds[(s, r, c)] = EDGE
+        elif reads(ci.formula or "", s, set(), refused):
+            seeds[(s, r, c)] = "a DATEDIF case IronXL does not compute exactly"
     if not seeds:
         return {}
     g = DependencyGraph()
@@ -417,7 +430,34 @@ def _misread(model) -> dict:
         frontier |= g.downstream(frontier)
         frontier -= bad
         bad |= frontier
-    return dict.fromkeys(bad - seeds, "computed from a range the formulas engine misreads") | dict.fromkeys(seeds, EDGE)
+    return dict.fromkeys(bad - seeds.keys(), "computed from a cell the formulas engine misreads") | seeds
+
+
+DATEDIF_REFUSED = [0]      # DATEDIF cases the engine met that IronXL cannot compute exactly (a running count)
+
+
+def engine_functions() -> int:
+    """Give the ``formulas`` engine Excel's DATEDIF (its own is wrong in MD, YD and for a lowercase "d").
+    A case IronXL cannot compute exactly gives #VALUE! and is counted; returns the count before evaluating."""
+    import math
+    import formulas
+    import numpy as np
+    from formulas.functions import Error, wrap_ufunc
+    from ..formulas.evaluator import NUM, Unverifiable
+    from ..formulas.functions_ext import _EPOCH, datedif
+
+    def excel_datedif(start, end, unit):
+        try:
+            if not all(isinstance(x, (int, float, np.integer, np.floating)) and not isinstance(x, (bool, np.bool_))
+                       and 61 <= x < 2958466 for x in (start, end)):
+                raise Unverifiable("DATEDIF date outside the serials checked")
+            v = datedif(*(_EPOCH + dt.timedelta(days=math.floor(x)) for x in (start, end)), unit)
+        except Unverifiable:
+            DATEDIF_REFUSED[0] += 1
+            return Error.errors["#VALUE!"]
+        return Error.errors["#NUM!"] if v is NUM else v
+    formulas.get_functions()["DATEDIF"] = wrap_ufunc(excel_datedif, input_parser=lambda *a: a)
+    return DATEDIF_REFUSED[0]
 
 
 def _unhide_names(path: str | Path, tmp: Path) -> Path:
