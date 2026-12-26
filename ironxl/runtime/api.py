@@ -24,6 +24,7 @@ from ..ir.plan_integrity import PlanIntegrityError, check_seal, load_plan_json
 from ..ir.schema import (Blueprint, Invariant, Plan, Report, Rules, VersionEntry, from_dict, pretty_json,
                          to_jsonable)
 from ..limits import Limits
+from ..mapping.normalize import norm_key
 from ..planner.plan import build_plan
 from ..verify.diff import diff_workbooks
 from ..verify.verifier import verify as _verify
@@ -367,9 +368,14 @@ def validate_rules(bp: Blueprint, rules: Rules) -> None:
         if not (isinstance(v, str) and v in ALLOWED[kind]):
             problems.append(f"{where}: {v!r} not in {sorted(ALLOWED[kind])}")
 
-    for scope in rules.aliases:
+    ignored_keys = {norm_key(k) for k in rules.ignore_keys if isinstance(k, str)} - {None}
+    for scope, m in rules.aliases.items():
         if scope != "*" and scope not in ids:
             problems.append(f"aliases: unknown region {scope}")
+        both = sorted(k for pair in (m.items() if isinstance(m, dict) else ()) for k in pair
+                      if isinstance(k, str) and norm_key(k) in ignored_keys)
+        if both:
+            problems.append(f"aliases.{scope}: {both} also in ignore_keys (a key is either matched or ignored)")
     for rid, pol in rules.region_policies.items():
         if rid not in ids or not isinstance(pol, dict):
             problems.append(f"region_policies: unknown region {rid}" if rid not in ids else
@@ -393,12 +399,53 @@ def validate_rules(bp: Blueprint, rules: Rules) -> None:
                         bad(f"region_policies.{rid}.fields.{fid}.null_policy", "null_policy", fp["null_policy"])
             else:
                 problems.append(f"region_policies.{rid}: unknown policy {k!r}")
-    for rid in rules.field_bindings:
-        if rid not in ids:
-            problems.append(f"field_bindings: unknown region {rid}")
+    def fields_of(rid):
+        reg = ids[rid]
+        return {f.id for f in reg.fields} | {"key"} | ({reg.group_field} if reg.group_field else set())
+
+    for rid, t in rules.table_bindings.items():
+        if rid not in ids or not isinstance(t, str):
+            problems.append(f"table_bindings: unknown region {rid}" if rid not in ids else
+                            f"table_bindings.{rid}: expected a table name")
+    for rid, fl in rules.key_fields.items():
+        if rid not in ids or not isinstance(fl, list) or not all(isinstance(f, str) for f in fl) \
+                or set(fl) - fields_of(rid):
+            problems.append(f"key_fields: unknown region {rid}" if rid not in ids else
+                            f"key_fields.{rid}: expected a list of the region's field ids")
+    cells = {f"{c.sheet}!{c.ref}" for c in bp.cells} if rules.role_overrides else set()
+    for cell in rules.role_overrides:
+        if cell not in cells:
+            problems.append(f"role_overrides: {cell} is not a cell of this blueprint (write it as Sheet!A1)")
+    for rid, fb in rules.field_bindings.items():
+        if rid not in ids or not isinstance(fb, dict):
+            problems.append(f"field_bindings: unknown region {rid}" if rid not in ids else
+                            f"field_bindings.{rid}: expected {{field id: source column}}")
+            continue
+        for fid in set(fb) - fields_of(rid):
+            problems.append(f"field_bindings.{rid}: unknown field {fid}")
+        ign = rules.ignore_columns            # the region's own table when it is bound to one, else any table
+        tables = ["*", rules.table_bindings[rid]] if rid in rules.table_bindings else list(ign)
+        ignored = {c for t in tables if isinstance(t, str) and isinstance(ign.get(t), list) for c in ign[t]}
+        seen: dict = {}
+        for fid, col in fb.items():
+            if not isinstance(col, str):
+                problems.append(f"field_bindings.{rid}.{fid}: expected a source column name")
+            elif col in seen:
+                problems.append(f"field_bindings.{rid}: column {col!r} bound to both {seen[col]} and {fid} "
+                                "(a source column feeds one field)")
+            elif col in ignored:
+                problems.append(f"field_bindings.{rid}.{fid}: column {col!r} is also in ignore_columns (if that "
+                                "is another table's column, name the region's table in table_bindings)")
+            else:
+                seen[col] = fid
+    for t, cols in rules.ignore_columns.items():
+        if not (isinstance(cols, list) and all(isinstance(c, str) for c in cols)):
+            problems.append(f"ignore_columns.{t}: expected a list of column names")
     for key, pol in rules.historical.items():
-        if key.split(":", 1)[0] not in ids:
-            problems.append(f"historical: unknown region in {key}")
+        rid, _, fid = key.partition(":")
+        if rid not in ids or fid not in {f.id for f in ids[rid].fields if f.role == "historical"}:
+            problems.append(f"historical: {key} is not <region id>:<historical field id>" if rid in ids else
+                            f"historical: unknown region in {key}")
         bad(f"historical.{key}.policy", "historical", pol.get("policy") if isinstance(pol, dict) else None)
     if problems:
         raise InvalidInputError("invalid rules: " + "; ".join(problems), details={"problems": problems})
@@ -448,6 +495,8 @@ def amend(blueprint, rules, *, out: str | Path | None = None, note: str = "rules
     bp = b.blueprint
     new_rules = _rules(rules)
     validate_rules(bp, new_rules)
+    merged = _merge_rules(bp.rules, new_rules)
+    validate_rules(bp, merged)          # as merged: a contradiction with a rule approved earlier is refused too
     history = dict(b.history)
     # snapshot of the version being replaced: a bundle this call loaded is unmodified, so its stored document
     # is exactly that version; a caller's Bundle object may have been changed in memory, so it is serialised
@@ -456,7 +505,7 @@ def amend(blueprint, rules, *, out: str | Path | None = None, note: str = "rules
     # a blueprint this call loaded itself is not shared with anyone: amend it in place instead of holding two
     # full copies (a million-cell blueprint is gigabytes); a caller's Bundle object is never modified
     nb = bp if owned else copy.deepcopy(bp)
-    nb.rules = _merge_rules(bp.rules, new_rules)
+    nb.rules = merged
     apply_rules(nb)
     nb.parent_version, nb.version = bp.version, bp.version + 1
     nb.created = now_iso()

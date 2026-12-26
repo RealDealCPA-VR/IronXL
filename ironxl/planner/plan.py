@@ -29,7 +29,7 @@ from ..inventory.package import inventory_package
 from ..ir.bundle import Bundle
 from ..ir.plan_integrity import seal
 from ..ir.schema import Plan, PlanException, Region
-from ..mapping.matcher import RegionMapping, bind, keyers, match_records
+from ..mapping.matcher import RegionMapping, _period_column, bind, keyers, match_records
 from .occupancy import cells_by_row, check_delete, check_insert
 from ..version import __version__
 
@@ -140,7 +140,7 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
     excs += hist_excs
     plan.bindings, plan.ledger = bindings + hist_bindings, ledger + hist_ledger
     all_tables = list(tables) + [t for y in sorted(history) for t in history[y]]
-    columns, col_excs = _column_dispositions(bp, all_tables, plan.bindings)
+    columns, col_excs = _column_dispositions(bp, all_tables, plan.bindings, excs, plan.ledger)
     excs += col_excs
 
     inv = inventory_package(pkg)
@@ -449,7 +449,8 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
                 excs.append(PlanException(f"missing-{reg.id}-{rr.row}", "review", "missing_input",
                                           f"'{rr.key}' ({reg.sheet}) is absent from the new data: marked unknown, "
                                           f"old value not reused", cells, region_id=reg.id,
-                                          proposal={"supply": rr.key, "or_rule": "region_policies.absence"}))
+                                          proposal={"supply": rr.key} if rm.binding is None else
+                                          {"supply": rr.key, "or_rule": "region_policies.absence"}))
         expected["regions"][reg.id] = {"sheet": reg.sheet, "sums": {k: str(v) for k, v in sums.items()}}
 
     insert_cursor = defaultdict(int)
@@ -477,6 +478,8 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
                 elif f.role == "input" and rm_has(f.id, mappings, reg):
                     v = m.values.get(f.id)
                     cell = f"{reg.sheet}!{cell_name(frow, f.col)}"
+                    if v is None and (f.null_policy == "zero" or f.null_policy == "default" and f.default is not None):
+                        v = Decimal(0) if f.null_policy == "zero" else Decimal(str(f.default))     # approved
                     if v is None:
                         ops.append(_setv(reg.sheet, frow, f.col, None, "blank", "new record without value"))
                         missing_final.append(cell)
@@ -486,7 +489,8 @@ def _derive(bundle: Bundle, tables: list[Table], *, bundle_path: str = "", perio
                     else:
                         ops.append(_setv(reg.sheet, frow, f.col, str(v), "number", "new record",
                                          lineage=[{"table": m.table, "line": m.line, "field": f.id,
-                                                   "raw": str(m.raw_values.get(f.id))}]))
+                                                   "raw": None if m.raw_values.get(f.id) is None else
+                                                   str(m.raw_values.get(f.id))}]))
                         expected["regions"][reg.id]["sums"][f.id] = str(
                             Decimal(expected["regions"][reg.id]["sums"][f.id]) + v)
                         expected["written"][cell] = str(v)
@@ -900,12 +904,29 @@ def _history_values(bp, history: dict, policy: str, model=None):
     return out, ledger_all, excs_all, binds_all
 
 
-def _column_dispositions(bp, tables: list[Table], bindings) -> tuple[dict, list[PlanException]]:
-    """Every source column is consumed by a binding, excluded by an approved rule, empty, or unresolved."""
+def _column_dispositions(bp, tables: list[Table], bindings, raised=(), ledger=()) -> tuple[dict, list[PlanException]]:
+    """Every source column is consumed by a binding, excluded by an approved rule, empty, or unresolved. Ignoring
+    is not proposed for a column another exception names (a field binding's candidate, the periods that tell a
+    long-format conflict's records apart): the proposals would contradict each other."""
     out, excs = {}, []
     by_table = {}
     for b in bindings:
         by_table.setdefault(b.table, []).append(b)
+    named = defaultdict(set)
+    for e in raised:
+        if (e.proposal or {}).get("field"):
+            for b in bindings:
+                if b.region_id == e.region_id:
+                    named[b.table].update(e.proposal.get("candidates") or [])
+    clashes = defaultdict(list)
+    for le in ledger:
+        if le.status == "conflict" and le.target_key is not None:
+            clashes[(le.table, le.region_id, le.target_key)].append(le)
+    tabs = {t.name: t for t in tables}
+    for (tn, rid, _k), ms in clashes.items():
+        b = next((x for x in by_table.get(tn, []) if x.region_id == rid), None)
+        if b is not None and tn in tabs and len(ms) > 1 and (per := _period_column(tabs[tn], b, ms)):
+            named[tn].add(per)
     for t in tables:
         base = t.name.split("@FY")[0]
         excluded = set(bp.rules.ignore_columns.get("*", [])) | set(bp.rules.ignore_columns.get(base, [])) | \
@@ -937,7 +958,8 @@ def _column_dispositions(bp, tables: list[Table], bindings) -> tuple[dict, list[
                                               f"source column '{c}' of {t.name} ({nonnull} values) is not used by any "
                                               "binding; bind it or approve ignore_columns so no data is dropped "
                                               "silently", [f"{t.name}:{c}"],
-                                              proposal=None if _targets(bp, by_table[t.name], c) else
+                                              proposal=None if c in named[t.name] or _targets(
+                                                  bp, by_table[t.name], c) else
                                               {"rule": "ignore_columns", "table": base, "column": c}))
         out[t.name] = disp
     return out, excs

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ironxl"
-version = "0.11.0"
+version = "0.12.0"
 description = "Semantic Workbook Compiler: learn an Excel workbook once, recreate it with new data, verify every result."
 readme = "README.md"
 requires-python = ">=3.10"

@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.12.0 — 2026-12-26
+
+A twelfth review round. One reviewer forged plans in new ways, one built new accounting workbooks (cash flow,
+fixed assets, receivables ageing, consolidation, monthly columns, messy CSVs). The 12 wrong outputs they got through,
+one of them reachable by approving IronXL's own proposals, are now caught, and each fix has a test that fails without
+it.
+
+**No longer verified:**
+- **Long-format sources:** a long-format source (one row per account and month) bound to Jan..Dec columns put the
+  annual total in every month. Such sources are now not bound (review). One column may feed only one field: amend
+  refuses it, the planner never proposes it, and the verifier fails it.
+- **Values the plan asserted, now checked by the verifier itself:**
+  - the period the data is for (from file names, year columns and headers);
+  - that duplicates were summed only under an approved `sum`;
+  - currencies, from number formats and the region as well as headers;
+  - that a history file is not the current file and is for its declared year;
+  - that every source column plays the role it is listed under.
+- **Signs:** a new statement line linked with a sign its group does not use fails, or goes to review where the
+  group mixes signs. A comparative's sign comes from the workbook, never from the plan.
+- **Retained comparatives** must equal the reference, and period labels may change only in their years.
+- **New rows** take planned values only in their data columns.
+- **Absent records:** an absent record left blank, or a row the approved `remove` policy should have deleted, is never
+  verified.
+
+**Dead ends removed:**
+- **Invoice-level keys:** composite keys (customer + invoice) bind, remove paid invoices, and never propose an alias
+  of a key to itself.
+- **Next period's file:** found by its name with the years set aside, so an approved `NL01_tb_2026` carries to
+  `NL01_tb_2027`.
+- **Messy CSVs:** decimal-comma columns, title lines above the header, and trailing total rows (with an `ignore_keys`
+  proposal) are read.
+- **Ambiguous bindings:** entity files named after their sheets, and side-by-side blocks whose headers match exactly,
+  bind without approval.
+- **Year-to-date data:** months the data does not report follow an approved `null_policy`, which the plan now
+  proposes.
+- **Rules:** contradictory rules, and rules naming an unknown region or field, are refused instead of being ignored.
+  Proposals no longer contradict each other.
+
 ## 0.11.0 — 2026-12-26
 
 An eleventh review round: one reviewer used IronXL end to end as an accountant would, one forged plans and

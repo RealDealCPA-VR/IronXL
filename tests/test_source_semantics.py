@@ -1483,3 +1483,215 @@ def test_every_section_sharing_a_header_row_is_asked_about_its_comparative_at_on
     p = ironxl.plan(tmp_path / "r.ixl", [tmp_path / "tb.csv"], period="2026")
     asked = {e.region_id for e in p.exceptions if e.kind == "historical_policy"}
     assert len(want) > 1 and asked == want, (want, asked)
+
+
+def _tb_plan(tmp_path, data, policy=None, name="tb_2026.csv", fmt=None, period="2026", history=None):
+    """``_TB`` learned (``fmt``: number format of its balances), ``policy`` approved, ``data`` planned from ``name``."""
+    wb = Workbook()
+    for r in _TB:
+        wb.active.append(r)
+    for c in wb.active["C"][3:7]:
+        c.number_format = fmt or c.number_format
+    wb.save(tmp_path / "w.xlsx")
+    rid = ironxl.learn(tmp_path / "w.xlsx", out=tmp_path / "w.ixl").blueprint.regions[0].id
+    if policy:
+        ironxl.amend(tmp_path / "w.ixl", {"region_policies": {rid: policy}})
+    return ironxl.plan(tmp_path / "w.ixl", [G.write_csv(tmp_path / name, data[0], data[1:])], period=period,
+                       history=history)
+
+
+_TB_FULL = [["account", "type", "balance"], ["Sales", "Revenue", 905], ["Rent", "Expense", 41],
+            ["Utilities", "Expense", 10], ["Marketing", "Expense", 26]]
+
+
+def test_the_period_a_source_names_must_be_the_period_it_is_used_for(tmp_path):
+    p = _tb_plan(tmp_path, _TB_FULL)
+    assert p.status == "ready"
+    rec = _forged(tmp_path, p, lambda ops, pl: setattr(pl, "params", dict(pl.params, period="2027")))
+    assert rec.status == "fail" and any("is for FY2026 but is used as FY2027" in i for i in rec.items), rec.items
+    p = _tb_plan(tmp_path, _TB_FULL, name="tb.csv", period="2027")            # nothing named: accepted
+    out = ironxl.recreate(p, tmp_path / "o.xlsx")
+    assert ironxl.verify(out).summary["reconciliation"]["periods"] == {"tb": []}
+
+
+def test_duplicates_summed_without_an_approved_sum_fail(tmp_path):
+    p = _tb_plan(tmp_path, _TB_FULL + [["Rent", "Expense", 3]])
+    assert p.status != "ready"
+
+    def summed(ops, pl):
+        _ready(pl)
+        for e in pl.ledger:
+            e.status = "aggregated" if e.key == "Rent" else e.status
+        ops.append(_set("Sheet", "C5", "44"))
+    rec = _forged(tmp_path, p, summed)
+    assert rec.status == "fail" and any("without an approved duplicates: sum" in i for i in rec.items), rec.items
+
+
+def test_a_currency_column_is_checked_against_the_fields_number_format(tmp_path):
+    p = _tb_plan(tmp_path, [["account", "type", "balance EUR"]] + _TB_FULL[1:], fmt='"$"#,##0')
+
+    def eur(ops, pl):
+        _ready(pl)
+        pl.bindings[0].field_map = {"balance": "balance EUR"}
+        ops += [_set("Sheet", f"C{r}", str(v)) for r, (_a, _t, v) in enumerate(_TB_FULL[1:], 4)]
+    rec = _forged(tmp_path, p, eur)
+    assert rec.status == "fail" and any("in ['eur'], the field in ['usd']" in i for i in rec.items), rec.items
+
+
+def test_a_column_counts_as_used_only_in_a_role_it_plays_and_a_look_alike_needs_approval(tmp_path):
+    p = _tb_plan(tmp_path, [r + ["Net" if i == 0 else r[2] - 1] for i, r in enumerate(_TB_FULL)])
+
+    def net(ops, pl):
+        _ready(pl)
+        pl.bindings[0].field_map, pl.bindings[0].key_columns = {"balance": "Net"}, {"key": "account", "zz": "balance"}
+        ops += [_set("Sheet", f"C{r}", str(v - 1)) for r, (_a, _t, v) in enumerate(_TB_FULL[1:], 4)]
+    rec = _forged(tmp_path, p, net)
+    assert rec.status == "fail" and all(any(w in i for i in rec.items) for w in (
+        "although 'balance' is headed so", "column 'balance' (4 values) was not consumed")), rec.items
+
+    def right_hidden(ops, pl):
+        _ready(pl)
+        pl.bindings[0].field_map, pl.bindings[0].key_columns = {"balance": "balance"}, {"key": "account", "zz": "Net"}
+        ops += [_set("Sheet", f"C{r}", str(v)) for r, (_a, _t, v) in enumerate(_TB_FULL[1:], 4)]
+    rec = _forged(tmp_path, p, right_hidden)
+    assert rec.status == "fail" and any("column 'Net' (4 values) was not consumed" in i for i in rec.items)
+
+
+def test_a_history_input_must_be_its_own_period_and_not_the_current_file(tmp_path):
+    import copy
+    p = _tb_plan(tmp_path, _TB_FULL)
+
+    def redeclared(ops, pl):
+        cur = pl.inputs[0]
+        pl.inputs.append(dict(cur, name="tb_2026@FY2025", role="history:2025"))
+        pl.bindings.append(copy.deepcopy(pl.bindings[0]))
+        pl.bindings[-1].table, pl.bindings[-1].period = "tb_2026@FY2025", "2024"
+        pl.ledger += [copy.deepcopy(e) for e in pl.ledger]
+        for e in pl.ledger[len(pl.ledger) // 2:]:
+            e.table = "tb_2026@FY2025"
+    rec = _forged(tmp_path, p, redeclared)
+    assert rec.status == "fail" and all(any(w in i for i in rec.items) for w in (
+        "is for FY2026 but is used as FY2025", "input is the current period's own file",
+        "FY2025 values differ from the reference")), rec.items
+
+
+def test_a_record_left_blank_is_review_and_a_removed_record_kept_fails(tmp_path):
+    data = [r for r in _TB_FULL if r[0] != "Rent"]
+    p = _tb_plan(tmp_path, data)
+    assert p.status != "ready"
+    rec = _forged(tmp_path, p, lambda ops, pl: (_ready(pl), setattr(pl, "expected", dict(pl.expected,
+                                                                                          missing_cells=[]))))
+    assert rec.status == "fail" and any("Sheet!C5: no source value" in i for i in rec.items), rec.items
+    p = _tb_plan(tmp_path, data, {"absence": "remove"})
+    assert p.status == "ready"
+
+    def kept(ops, pl):
+        ops[:] = [o for o in ops if o["op"] != "delete_rows"]
+        for o in ops:
+            if o["op"] == "set_value" and o["row"] >= 5 and o["col"] == 3:
+                o["row"], o["cell"] = o["row"] + 1, f"C{o['row'] + 1}"
+        ops.append(_set("Sheet", "C5", None, "blank"))
+    rec = _forged(tmp_path, p, kept)
+    assert rec.status == "fail" and any("the approved remove policy deletes it" in i for i in rec.items), rec.items
+
+
+def test_one_column_feeds_one_field_and_records_of_different_months_are_not_summed(tmp_path):
+    p, _ = _book(tmp_path, _BVA, _BVA_DATA)
+
+    def twice(ops, pl):
+        pl.bindings[0].field_map = {"budget": "Budget", "actual": "Budget"}
+        for r in range(4, 7):
+            next(o for o in ops if o["op"] == "set_value" and o["cell"] == f"C{r}")["value"] = next(
+                o for o in ops if o["op"] == "set_value" and o["cell"] == f"B{r}")["value"]
+    rec = _forged(tmp_path, p, twice)
+    assert rec.status == "fail" and any("column 'Budget' feeds 2 fields" in i for i in rec.items), rec.items
+    p = _tb_plan(tmp_path, [r + (["month"] if i == 0 else ["Jan"]) for i, r in enumerate(_TB_FULL)] + [
+        ["Rent", "Expense", 3, "Feb"]], {"duplicates": "sum"}, name="tb_2026.csv")
+
+    def summed(ops, pl):
+        _ready(pl)
+        for e in pl.ledger:
+            e.status = "aggregated" if e.key == "Rent" else e.status
+        ops.append(_set("Sheet", "C5", "44"))
+    rec = _forged(tmp_path, p, summed)
+    assert rec.status == "fail" and any("'month' dates each to its own period" in i for i in rec.items), rec.items
+
+
+def test_a_decimal_comma_column_and_csv_title_lines_are_re_read_as_written(tmp_path):
+    vals = ["545.210,75", "-230.400,50", "(125.000)", "0", "-712,25"]
+    rule = column_rules(None, vals, True)
+    assert [to_decimal(v, *rule)[0] for v in vals] == [Decimal("545210.75"), Decimal("-230400.50"),
+                                                        Decimal("-125000"), 0, Decimal("-712.25")]
+    assert not to_decimal("1,234.5", *rule)[1] and column_rules(None, ["1.234", "1,5"], True)[1] == ","
+    for i, text in enumerate(["account;balance\nRent;1.100,50\nSalaries;-2.200\nTravel;330,25\n",
+                              "ACME LTD\nTrial balance as at 31/12/2026\n\nAccount,Balance\nRent,110\n"
+                              "Salaries,220\nTravel,33\n"]):
+        p, got = _tb_source(tmp_path, text)
+        assert p.status == "ready" and got[0] in ("1100.50", "110"), [e.message for e in p.exceptions]
+        assert ironxl.verify(ironxl.recreate(p, tmp_path / f"o{i}.xlsx")).status == "verified"
+    assert next(iter(read_source(tmp_path / "s.csv").values()))[0] == (5, {"Account": "Rent", "Balance": "110"})
+    (tmp_path / "n.csv").write_text("Note\n100,200\nRent,110\n", encoding="utf-8")       # numbers: not a header
+    assert next(iter(read_source(tmp_path / "n.csv").values()))[0][0] == 2
+
+
+def test_a_new_category_is_accepted_only_where_expansion_is_authorized_and_categories_are_not_blocks(tmp_path):
+    p, vals = _amended(tmp_path, _MIXED, _DATA + [["Audit", "Admin", 5]], _MOVE)
+    assert p.status == "ready" and "Admin" in vals.values(), [e.message for e in p.exceptions]
+    assert ironxl.verify(ironxl.recreate(p, tmp_path / "o.xlsx")).status == "verified"
+
+    def unapproved(ops, pl):
+        pl._bundle.blueprint.rules.region_policies[pl.bindings[0].region_id]["expansion"] = "proposed"
+    rec = _forged(tmp_path, p, unapproved)
+    assert rec.status == "fail" and any("'Admin' is not one of" in i for i in rec.items), rec.items
+
+
+def test_months_a_year_to_date_source_does_not_report_follow_the_approved_null_policy(tmp_path):
+    ref = [["P&L FY2025"], [], ["Account"] + _MON + ["Total"]] + [
+        [a] + [v + i for i in range(12)] + [f"=SUM(B{r}:M{r})"] for r, (a, v) in enumerate(
+            [("Sales", 100), ("Costs", 40)], 4)]
+    data = [["account", "Jan", "Feb", "Mar"], ["Sales", 110, 111, 112], ["Costs", 41, 42, 43], ["Fees", 5, 6, 7]]
+    p, _ = _book(tmp_path, ref, data)
+    props = [e.proposal for e in p.exceptions if e.kind == "missing_field"]
+    assert len(props) == 9 and all(x["rule"] == "region_policies.fields" for x in props), props
+    pol = {props[0]["region"]: {"expansion": "authorized", "fields": {
+        k: v for x in props for k, v in x["fields"].items()}}}
+    ironxl.amend(tmp_path / "w.ixl", {"region_policies": pol})
+    p = ironxl.plan(tmp_path / "w.ixl", [tmp_path / "w.csv"], period="2026")
+    vals = {o["cell"]: o.get("value") for o in p.operations if o["op"] == "set_value"}
+    assert p.status == "ready" and vals["E6"] == vals["M6"] == "0", [e.message for e in p.exceptions]
+    out = ironxl.recreate(p, tmp_path / "o.xlsx")
+    assert ironxl.verify(out).status == "verified"
+    rec = next(c for c in ironxl.verify(out).checks if c.id == "source_reconciliation")
+    assert "27 cells explained by approved policies" in rec.detail, rec.detail
+
+    G.write_csv(tmp_path / "w.csv", data[0] + ["Apr"], [r + [9] for r in data[1:]])
+    p = ironxl.plan(tmp_path / "w.ixl", [tmp_path / "w.csv"], period="2026")
+    assert p.bindings[0].field_map["apr"] == "Apr"
+
+    def hidden(ops, pl):                 # a column the data has, passed off as not reported and filled with zeros
+        pl.bindings[0].field_map["apr"] = None
+        for o in ops:
+            if o["op"] == "set_value" and o["cell"][0] == "E":
+                o["value"] = "0"
+    rec = _forged(tmp_path, p, hidden)
+    assert rec.status == "fail" and any("although column 'Apr' is headed like it" in i for i in rec.items), rec.items
+
+
+def test_proposals_do_not_contradict_each_other(tmp_path):
+    def ignored(p):
+        return {e.proposal["column"] for e in p.exceptions if e.kind == "unconsumed_column" and e.proposal}
+    p, _ = _book(tmp_path, _rows("Balance sheet", ["Account", "FY2025"], [["Cash", 10], ["Stock", 20]]),
+                 [["account", "Balance"], ["Cash", 11], ["Stock", 21]])
+    named = {c for e in p.exceptions if e.kind == "missing_field" for c in e.proposal.get("candidates", [])}
+    assert named == {"Balance"} and not ignored(p), [(e.kind, e.proposal) for e in p.exceptions]
+    p, _ = _book(tmp_path, _rows("Costs FY2025", ["Account", "Amount"], [["Rent", 10], ["Travel", 20]]),
+                 [["account", "quarter", "amount"], ["Rent", "Q1", 5], ["Rent", "Q2", 6], ["Travel", "Q1", 7],
+                  ["Travel", "Q2", 8]])
+    assert any("told apart by the periods of column 'quarter'" in e.message for e in p.exceptions)
+    assert not ignored(p), [(e.kind, e.proposal) for e in p.exceptions]
+    p, _ = _book(tmp_path, _rows("Costs FY2025", ["Account", "Amount"], [["Rent", 10], ["Travel", 20],
+                                                                         ["Audit", 30]]),
+                 [["account", "amount"], ["Fees", 5], ["Bank", 6], ["Legal", 7]])
+    absent = [e.proposal for e in p.exceptions if e.kind == "missing_input" and e.proposal]
+    assert any(e.kind == "unbound_region" for e in p.exceptions) and absent and all(
+        "or_rule" not in x for x in absent), [(e.kind, e.proposal) for e in p.exceptions]

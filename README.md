@@ -319,30 +319,30 @@ Details: [docs/security.md](docs/security.md)
 
 Synthetic ledger + linked statement (`python benchmarks/bench.py --cells 100000 1000000`). Ryzen 9 7900 (24 logical
 CPUs), Windows 11, Python 3.13.5. `recreate+verify` includes independent recomputation of every formula. Every run
-ended `verified` (structural, semantic and numerical). v0.11.0, without Excel:
+ended `verified` (structural, semantic and numerical). v0.12.0, without Excel:
 
 | Workbook cells | learn | plan | recreate+verify | total | peak memory (main + engine workers) |
 |---:|---:|---:|---:|---:|---:|
-| 100,006 | 3.9–4.1 s | 4.5–4.6 s | 15.0–15.3 s | 23.4–24.0 s | 388 + 561 MiB |
-| 1,000,006 | 49.6 s | 54.1 s | 148.4 s | 252.2 s | 3,274 + 651 MiB (3.83 GiB) |
+| 100,006 | 4.0–4.1 s | 4.6–4.7 s | 14.9–15.3 s | 23.7–23.9 s | 388 + 564 MiB |
+| 1,000,006 | 49.7 s | 54.8 s | 151.3 s | 255.9 s | 3,264 + 653 MiB (3.83 GiB) |
 
 With Microsoft Excel joining every verification (the default where it is installed): 100k recreate+verify
-16.8–19.3 s, total about 25–28 s; 1M recreate+verify 152.9 s, total 256.6 s, 3,035 + 653 MiB (3.60 GiB). Planning
+17.0–17.4 s, total about 26 s; 1M recreate+verify 157.3 s, total 261.7 s, 3,265 + 653 MiB (3.83 GiB). Planning
 ends with a dry run of the writer, so a plan the writer would refuse is blocked at plan time; that costs about 2 s
 at 100k and 25 s at 1M.
 
 The PRD time targets are met on this machine, with and without Excel: 100k-cell compile ≤30 s, 100k recreate+verify
 ≤20 s, a million cells in under 5 minutes. Peak memory at a million cells, engine workers included, is under 4 GiB
-in every run; the main process's peak varies between runs (3,007–3,274 MiB across v0.10.0 and v0.11.0), so in
-decimal units it is 3.83–4.12 GB, up to 3% over a 4 GB target. Identical runs here have differed by up to about 30%.
-Details in
+in every run; the main process's peak varies between runs (3,007–3,274 MiB since v0.10.0), so in decimal units it is
+3.83–4.12 GB, up to 3% over a 4 GB target. Identical runs here have differed by up to about 30%: one 1M run of v0.12.0
+took 290.8 s and an identical rerun 255.9 s. Details in
 [docs/quality-gates.md](docs/quality-gates.md#benchmarks).
 
 <img src="docs/assets/divider.svg" width="100%" alt="">
 
 ## ✦ Status, honestly
 
-IronXL **v0.11.0** passes **731 tests** (unit, golden, end-to-end, adversarial, mutation, differential and Hypothesis
+IronXL **v0.12.0** passes **779 tests** (unit, golden, end-to-end, adversarial, mutation, differential and Hypothesis
 property tests) on Windows, macOS and Linux × Python 3.10–3.13, plus a CI job that recomputes outputs in
 **LibreOffice**, and the whole suite also passes on a Windows desktop with **Microsoft Excel** joining every
 verification. The design goal is that IronXL never produces a confidently wrong workbook: what it cannot establish

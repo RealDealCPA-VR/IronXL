@@ -33,6 +33,8 @@ _DOT_GROUPS = re.compile(r"\d{1,3}(?:\.\d{3})+")          # '1.100': thousands o
 _PLAIN = re.compile(r"-?\d+(?:\.\d+)?", re.A)
 _WORD = re.compile(r"[^\W\d_]{4,}")                    # longer than any currency code
 _COMMA_GROUPS = re.compile(r"\d{1,3}(?:,\d{3})+")
+_EU = re.compile(r"\d{1,3}(?:\.\d{3})+(?:,\d+)?|\d+(?:,\d+)?")      # '545.210,75', '-125.000', '712,25', '0'
+_EU_BOTH = re.compile(r"\d{1,3}(?:\.\d{3})+,\d+")                    # dot groups and a decimal comma: decisive
 EXCEL_MAX = Decimal("9.99999999999999E+307")
 
 SYNONYMS = {
@@ -180,7 +182,8 @@ def parse_number(raw, mark: str | None = ".") -> tuple[Decimal | None, str, str 
     cur = None
     if isinstance(raw, (int, float, Decimal)):
         v = Decimal(repr(raw)) if isinstance(raw, float) else Decimal(raw)
-    elif _PLAIN.fullmatch(raw if isinstance(raw, str) else "") and not (mark != "." and _DOT_GROUPS.fullmatch(raw)):
+    elif _PLAIN.fullmatch(raw if isinstance(raw, str) else "") and not (mark != "." and _DOT_GROUPS.fullmatch(raw)) \
+            and not (mark == "eu" and "." in raw):
         v = Decimal(raw)                                  # the common case: '-1234.5', nothing else to decide
     else:
         s = str(raw).strip()
@@ -203,7 +206,11 @@ def parse_number(raw, mark: str | None = ".") -> tuple[Decimal | None, str, str 
         if pct:
             s = s[:-1].strip()
         body = s.lstrip("+-")
-        if (mark != "." and _DOT_GROUPS.fullmatch(body)) or (mark == "," and _COMMA_GROUPS.fullmatch(body)):
+        if mark == "eu":                                 # a column decided for decimal commas (``eu_column``)
+            if not _EU.fullmatch(body):
+                return None, "invalid", cur
+            s = s.replace(".", "").replace(",", ".")
+        elif (mark != "." and _DOT_GROUPS.fullmatch(body)) or (mark == "," and _COMMA_GROUPS.fullmatch(body)):
             return None, "invalid", cur
         if "," in s:
             if not _GROUPED.fullmatch(s.lstrip("+-")):
@@ -221,6 +228,33 @@ def parse_number(raw, mark: str | None = ".") -> tuple[Decimal | None, str, str 
     return v, "ok", cur
 
 
+def _number_body(v) -> str | None:
+    """The digits of a text value as ``parse_number`` reads them: no currency, sign, brackets or trailing minus."""
+    s = _CURRENCY.sub("", str(v).strip()).strip()
+    s = s[1:-1].strip() if s.startswith("(") and s.endswith(")") else s
+    s = s[:-1] if s.endswith("-") else s
+    return s.lstrip("+-").strip()
+
+
+def eu_column(values) -> bool:
+    """A column written with decimal commas: every text value reads one way only as '1.234.567,89' (dot thousands,
+    comma decimals, or plain digits), and at least one shows both marks ('545.210,75'). Then '125.000' is 125000 and
+    '712,25' 712.25; without such a value '1.100' and '1,5' stay unreadable (``parse_number``)."""
+    seen = both = False
+    for v in values:                                     # stops at the first value written another way
+        if not isinstance(v, str) or not v.strip():
+            continue
+        b = _number_body(v)
+        if not _EU.fullmatch(b):
+            if parse_number(v)[1] == "null":             # a blank token ('n/a', '-')
+                continue
+            return False
+        if _WORD.search(v) or len(currencies(v)) > 1:
+            return False
+        seen, both = True, both or bool(_EU_BOTH.fullmatch(b))
+    return seen and both
+
+
 def column_rules(region_cur: str | None, values, semicolon: bool = False, percent: bool = False,
                  points: bool = False) -> tuple:
     """(currency, mark) to read one source column's values with: currency the region's, else the one marked on
@@ -233,7 +267,8 @@ def column_rules(region_cur: str | None, values, semicolon: bool = False, percen
     unclear = len(marked) > 1 or (any(pct) and not all(pct)) or (
         percent and not any(pct) and any(abs(parse_number(v)[0] or 0) > 1 for v in vals)) or (
         points and vals and not any(pct) and all(abs(parse_number(v)[0] or 0) <= 1 for v in vals))
-    return (False if unclear else region_cur or next(iter(marked), None)), decimal_mark(vals, semicolon)
+    return (False if unclear else region_cur or next(iter(marked), None)), (
+        "eu" if eu_column(vals) else decimal_mark(vals, semicolon))
 
 
 def is_numeric_column(values: list) -> bool:
@@ -244,5 +279,5 @@ def is_numeric_column(values: list) -> bool:
         seen += 1
         st = parse_number(v)[1]
         ok += st == "ok"
-    return seen > 0 and ok / seen >= 0.8
+    return seen > 0 and (ok / seen >= 0.8 or eu_column(values))
 

@@ -545,7 +545,7 @@ def test_a_running_total_in_a_grouped_list_is_not_a_group_total(tmp_path):
 
 # --- round 10: a wrong plan, resealed and written by the real writer, must still fail --------------------------
 
-def _forge(tmp_path, plan, name, mutate):
+def _forge(tmp_path, plan, name, mutate, backends=()):
     """What a buggy planner would hand the writer: the plan's operations changed, resealed, written for real."""
     import copy
     from ironxl.ir.plan_integrity import seal
@@ -556,7 +556,7 @@ def _forge(tmp_path, plan, name, mutate):
     mutate(p2.operations)
     seal(p2)
     execute(p2, plan._bundle, tmp_path / f"{name}.xlsx", overwrite=True)
-    return ironxl.verify(tmp_path / f"{name}.xlsx", plan=p2, backends=[])
+    return ironxl.verify(tmp_path / f"{name}.xlsx", plan=p2, backends=list(backends))
 
 
 def _op(ops, **kw):
@@ -857,21 +857,7 @@ def test_a_comparative_cited_from_another_records_row_fails(annual, tmp_path):
 
 
 def test_a_comparative_from_history_must_be_the_lines_own_record(tmp_path):
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = "Actuals"
-    ws["A1"], ws["A2"] = "Actuals FY2025", "Amounts in USD"
-    ws.append(["Line", "Actual", "FY2024"])
-    for line, a, h in [("Revenue", 1050, 900), ("Grants", 280, 310), ("Staff", 620, 560)]:
-        ws.append([line, a, h])
-    ws.append(["Total", "=SUM(B4:B6)", "=SUM(C4:C6)"])
-    wb.save(tmp_path / "ref.xlsx")
-    b = ironxl.learn(tmp_path / "ref.xlsx", out=tmp_path / "b.ixl")
-    ironxl.amend(tmp_path / "b.ixl", {"historical": {f"{b.blueprint.regions[0].id}:fy2024": {"policy": "rollforward"}}})
-    (tmp_path / "a26.csv").write_text("Line,Actual\nRevenue,1180\nGrants,300\nStaff,640\n")
-    (tmp_path / "a25.csv").write_text("Line,Actual\nRevenue,1050\nGrants,280\nStaff,620\n")
-    plan = ironxl.plan(tmp_path / "b.ixl", [tmp_path / "a26.csv"], period="2026",
-                       history={"2025": [tmp_path / "a25.csv"]})
+    plan = _actuals(tmp_path)
     assert plan.status == "ready" and _sound(_forge(tmp_path, plan, "right", lambda ops: None))
 
     def swap(ops):
@@ -972,3 +958,166 @@ def test_a_statement_read_by_key_must_read_every_record(tmp_path, line, policy, 
     c = _checks(_forge(tmp_path, plan, "lines", lambda ops: None))["placement"]
     assert c.status == "warn" and any(("'software' has no line" if "expansion" in policy else "'rent', no longer")
                                       in i for i in c.items), c.items
+
+
+# --- round 12 -----------------------------------------------------------------------------------------------
+
+def _actuals(tmp_path, policy="rollforward", data="Revenue,1180\nGrants,300\nStaff,640\n", period="2026",
+             expansion=False):
+    """Actuals by line with an FY2024 comparative (its policy given); FY2025 history supplied when rolling."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Actuals"
+    ws["A1"], ws["A2"] = "Actuals FY2025", "Amounts in USD"
+    ws.append(["Line", "Actual", "FY2024"])
+    for line, a, h in [("Revenue", 1050, 900), ("Grants", 280, 310), ("Staff", 620, 560)]:
+        ws.append([line, a, h])
+    ws.append(["Total", "=SUM(B4:B6)", "=SUM(C4:C6)"])
+    wb.save(tmp_path / "ref.xlsx")
+    rid = ironxl.learn(tmp_path / "ref.xlsx", out=tmp_path / "b.ixl").blueprint.regions[0].id
+    ironxl.amend(tmp_path / "b.ixl", {"historical": {f"{rid}:fy2024": {"policy": policy}},
+                                      "region_policies": {rid: {"expansion": "authorized"}} if expansion else {}})
+    (tmp_path / "a26.csv").write_text("Line,Actual\n" + data)
+    (tmp_path / "a25.csv").write_text("Line,Actual\nRevenue,1050\nGrants,280\nStaff,620\n")
+    return ironxl.plan(tmp_path / "b.ixl", [tmp_path / "a26.csv"], period=period,
+                       history={"2025": [tmp_path / "a25.csv"]} if period != "2025" else None)
+
+
+def _ready(plan):                    # a planner that saw nothing to review
+    plan.status, plan.exceptions = "ready", []
+    plan.expected = dict(plan.expected or {}, missing_cells=[])
+
+
+@pytest.fixture(scope="module")
+def contra(tmp_path_factory):
+    """Revenue lines linked positively but for a contra line (Returns =-TB!C5); a new Revenue account arrives."""
+    d = tmp_path_factory.mktemp("contra")
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "TB"
+    ws["A1"], ws["A2"] = "Trial balance FY2025", "Amounts in USD"
+    ws.append(["Account", "Category", "Balance"])
+    for a in [("Sales", "Revenue", 900), ("Returns", "Revenue", 30), ("Services", "Revenue", 210),
+              ("COGS", "Expense", 400), ("Rent", "Expense", 40)]:
+        ws.append(list(a))
+    st = wb.create_sheet("IS")
+    for r in [["Income statement FY2025"], ["Revenue"], ["Sales", "=TB!C4"], ["Returns", "=-TB!C5"],
+              ["Services", "=TB!C6"], ["Net revenue", "=SUM(B3:B5)"], [], ["COGS", "=TB!C7"], ["Rent", "=TB!C8"],
+              ["Net income", "=B6-SUM(B8:B9)"]]:
+        st.append(r)
+    wb.save(d / "ref.xlsx")
+    rid = ironxl.learn(d / "ref.xlsx", out=d / "b.ixl").blueprint.regions[0].id
+    ironxl.amend(d / "b.ixl", {"region_policies": {rid: {"expansion": "authorized"}}})
+    (d / "tb.csv").write_text("Account,Category,Balance\nSales,Revenue,905\nReturns,Revenue,31\n"
+                              "Services,Revenue,230\nCOGS,Expense,450\nRent,Expense,41\nLicensing,Revenue,50\n"
+                              "Travel,Expense,12\n")
+    return ironxl.plan(d / "b.ixl", [d / "tb.csv"], period="2026")
+
+
+@pytest.mark.parametrize("name,after,want", [("Licensing", 5, "pass"),   # after Services (+)
+                                             ("Licensing", 4, "warn"),   # after Returns (-): Revenue has both signs
+                                             ("Travel", 4, "fail")])     # an expense negated: expenses are all +
+def test_a_new_statement_line_takes_the_sign_its_group_links_with(contra, tmp_path, name, after, want):
+    def licensing(ops):
+        rid = next(r.id for r in contra._bundle.blueprint.regions if r.kind == "mirror" and
+                   any(rr.row == after for rr in r.rows))
+        ops.insert(0, {"op": "insert_rows", "sheet": "IS", "at": after + 1, "count": 1, "exemplar_row": after,
+                       "region_id": rid, "reason": "x",
+                       "extensions": [{"sheet": "IS", "first": 3, "last": 5, "col_lo": 1, "col_hi": 2, "count": 1}]})
+        ops.append({"op": "set_value", "sheet": "IS", "row": after + 1, "col": 1, "cell": f"A{after + 1}",
+                    "value": name, "type": "text", "reason": "x"})
+        ops.append({"op": "link_formula", "sheet": "IS", "row": after + 1, "col": 2, "cell": f"B{after + 1}",
+                    "from_row": after, "target_row": tb_at, "reason": "x"})
+    tb_at = next(o["row"] for o in contra.operations if o["op"] == "set_value" and o["sheet"] == "TB" and
+                 o.get("value") == name)
+    import copy
+    contra_plan = copy.copy(contra)
+    _ready(contra_plan)
+    c = _checks(_forge(tmp_path, contra_plan, "licensing", licensing))["link_semantics"]
+    assert c.status == want and (want == "pass" or "sign -1" in c.items[0]), c.items
+
+
+def test_a_comparatives_sign_comes_from_the_blueprint_not_the_plan(tmp_path):
+    plan = _actuals(tmp_path)
+
+    def flip(sign, value):
+        def mutate(ops):
+            o = _op(ops, op="set_value", cell="C4")
+            o["value"], o["provenance"] = value, dict(o["provenance"], sign=sign)
+        return mutate
+    for sign, value in [(-1, "-1050"), (1000, "1050000"), (0, "0")]:
+        c = _checks(_forge(tmp_path, plan, "flip", flip(sign, value)))["historical_provenance"]
+        assert c.status == "fail" and c.items[0].startswith("Actuals!C4"), (sign, c.items)
+
+
+@pytest.mark.parametrize("policy,period", [("retain", "2026"), ("rollforward", "2025")])
+def test_a_retained_comparative_keeps_the_reference_value(tmp_path, policy, period):
+    plan = _actuals(tmp_path, policy, "Revenue,1180\nGrants,300\nStaff,640\nTravel,58\n", period, expansion=True)
+    assert _sound(_forge(tmp_path, plan, "right", lambda ops: None))
+    new = next(o["at"] for o in plan.operations if o["op"] == "insert_rows")
+
+    def write(row, value):
+        def mutate(ops):
+            ops.append({"op": "set_value", "sheet": "Actuals", "row": row, "col": 3, "cell": f"C{row}",
+                        "value": value, "type": "number", "reason": "x"})
+        return mutate
+    for row, value in [(4, "901"), (new, "555")]:       # an existing comparative changed; a new record's invented
+        c = _checks(_forge(tmp_path, plan, "kept", write(row, value)))["historical_provenance"]
+        assert c.status == "fail" and c.items[0].startswith(f"Actuals!C{row}: retained comparative"), c.items
+
+
+@pytest.mark.parametrize("cell,value,typ", [("Income Statement!A2", "For the six months ended June 30, 2026", "text"),
+                                            ("TB!A1", "Budget FY2026", "text"), ("TB!A1", "2026", "number")])
+def test_a_period_label_changes_only_in_its_periods(statement, tmp_path, cell, value, typ):
+    sheet, a1 = cell.rsplit("!", 1)
+
+    def relabel(ops):
+        o = _op(ops, op="set_value", sheet=sheet, cell=a1)
+        o["value"], o["type"] = value, typ
+    c = _checks(_forge(tmp_path, statement, "relabel", relabel))["historical_provenance"]
+    assert c.status == "fail" and c.items[0].startswith(cell) and "only in its periods" in c.items[0], c.items
+
+
+@pytest.mark.parametrize("cell", ["TB!D9", "TB!Z9", "Income Statement!C13"])
+def test_a_new_row_takes_planned_values_only_in_its_data_fields(statement, tmp_path, cell):
+    sheet, a1 = cell.rsplit("!", 1)
+    r, c = split_cell(a1)
+
+    def stray(ops):
+        ops.append({"op": "set_value", "sheet": sheet, "row": r, "col": c, "cell": a1, "value": "-905000",
+                    "type": "number", "reason": "x"})
+    rows = [o["at"] for o in statement.operations if o["op"] == "insert_rows" and o["sheet"] == sheet]
+    p = _checks(_forge(tmp_path, statement, "stray", stray))["cell_parity"]
+    assert r in rows and p.status == "fail" and p.items[0].startswith(cell), (rows, p.items)
+
+
+@pytest.mark.skipif(not HAS_FORMULAS, reason="independent engine not installed")
+def test_an_unknown_value_left_blank_is_never_verified(tmp_path):
+    plan = _actuals(tmp_path, data="Revenue,1180\nGrants,\nStaff,640\n")      # Grants: an explicit null
+    assert plan.status != "ready"
+    _ready(plan)                     # a planner that forgot it (missing_cells empty)
+    assert _forge(tmp_path, plan, "blank", lambda ops: None, backends=["formulas"]).status == "review_required"
+
+
+def test_a_record_deleted_under_a_composite_key_is_judged_by_its_whole_identity(tmp_path):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "AR"
+    for r in [["Receivables FY2025"], [], ["Customer", "Invoice", "Amount"], ["Acme", "INV-1", 100],
+              ["Acme", "INV-2", 200], ["Acme", "INV-3", 300], ["Birch", "INV-4", 400], ["Total", None, "=SUM(C4:C7)"]]:
+        ws.append(r)
+    wb.save(tmp_path / "ref.xlsx")
+    rid = ironxl.learn(tmp_path / "ref.xlsx", out=tmp_path / "b.ixl").blueprint.regions[0].id
+    ironxl.amend(tmp_path / "b.ixl", {"key_fields": {rid: ["key", "invoice"]},
+                                      "region_policies": {rid: {"absence": "remove"}}})
+    (tmp_path / "ar.csv").write_text("Customer,Invoice,Amount\nAcme,INV-1,110\nAcme,INV-3,300\nBirch,INV-4,400\n")
+    plan = ironxl.plan(tmp_path / "b.ixl", [tmp_path / "ar.csv"], period="2026")
+    assert plan.status == "ready" and [(o["at"], o["count"]) for o in plan.operations if o["op"] == "delete_rows"] \
+        == [(5, 1)], [e.message for e in plan.exceptions]
+    assert _sound(_forge(tmp_path, plan, "paid", lambda ops: None))      # (Acme, INV-2) paid: Acme is still there
+
+    def wrong(ops):                  # (Acme, INV-3) deleted instead, though INV-3 is still in the source
+        o = _op(ops, op="delete_rows")
+        o["at"], o["authorized_cells"] = 6, [{"cell": f"AR!{c}6"} for c in "ABC"]
+    c = _checks(_forge(tmp_path, plan, "unpaid", wrong))["deletions"]
+    assert c.status == "fail" and any("AR row 6 ('Acme')" in i and "still contains" in i for i in c.items), c.items

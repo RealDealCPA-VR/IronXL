@@ -29,6 +29,10 @@ _PERIOD = re.compile(r"(?:(?:fy|cy|q[1-4]|h[12]|w(?:ee)?k? ?\d{1,2}) ?)+(?:19|20
 _GROUPS = re.compile(r"[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?")              # the only accepted use of ','
 _DOTS = re.compile(r"[+-]?\d{1,3}(?:\.\d{3})+")      # '1.100': ambiguous unless the column shows '.' is decimal
 _COMMAS = re.compile(r"[+-]?\d{1,3}(?:,\d{3})+")     # '1,100': ambiguous where ',' is the decimal mark
+_EU = re.compile(r"\d{1,3}(?:\.\d{3})+(?:,\d+)?|\d+(?:,\d+)?")     # a column of decimal commas: every value so,
+_EU_SURE = re.compile(r"\d{1,3}(?:\.\d{3})+,\d+")                     # one at least written '545.210,75'
+_BLANKS = ("", "null", "none", "n/a", "na", "-", "\u2014")
+_YEAR = re.compile(r"(?:19|20)\d\d")
 EXCEL_MAX = Decimal("9.99999999999999E+307")
 _MONTHS = ("january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
            "november", "december")
@@ -52,10 +56,11 @@ def read_source(path: str | Path) -> dict[str, list[tuple[int, dict]]]:
         except csv.Error:
             delim = ","
         rows = list(csv.reader(io.StringIO(text), delimiter=delim))
-        header = _names(rows[0]) if rows else []
+        h = _csv_header(rows)
+        header = _names(rows[h]) if rows else []
         out = Records()
         out.decimal_comma = delim == ";"
-        for i, r in enumerate(rows[1:], start=2):
+        for i, r in enumerate(rows[h + 1:], start=h + 2):
             if not any(c.strip() for c in r):
                 continue
             out.append((i, {h: (r[j] if j < len(r) and r[j].strip() != "" else None) for j, h in enumerate(header)}))
@@ -86,6 +91,16 @@ def read_source(path: str | Path) -> dict[str, list[tuple[int, dict]]]:
         wb.close()
         return out
     raise ValueError(f"unsupported source {p.name}")
+
+
+def _csv_header(rows) -> int:
+    """Title lines ('ACME LTD', 'Trial balance as at 31/12/2026': one filled cell at most) above the header are
+    skipped: the header is the first row of two or more names, none a number (a year may be), no row below wider."""
+    def filled(r):
+        return [v.strip() for v in r if v.strip()]
+    h = next((i for i, r in enumerate(rows) if len(filled(r)) > 1), 0)
+    ok = h and any(filled(r) for r in rows[:h]) and all(len(r) <= len(rows[h]) for r in rows[h + 1:] if filled(r))
+    return h if ok and all(_YEAR.fullmatch(v) or to_decimal(v)[0] is None for v in filled(rows[h])) else 0
 
 
 def _header_at(rows, start: int) -> int:
@@ -126,7 +141,10 @@ def column_rules(region_cur: str | None, values, semicolon: bool = False, percen
     unclear = len(marked) > 1 or (any(pct) and not all(pct)) or \
         (percent and not any(pct) and any(abs(to_decimal(v)[0] or 0) > 1 for v in vals)) or \
         (pts and vals and not any(pct) and all(abs(to_decimal(v)[0] or 0) <= 1 for v in vals))
-    if semicolon or any(re.search(r"\d,\d", v) and not to_decimal(v)[1] for v in strs):
+    bodies = [_body(v) for v in strs if v.lower() not in _BLANKS]
+    if bodies and all(_EU.fullmatch(b) for b in bodies) and any(_EU_SURE.fullmatch(b) for b in bodies):
+        mark = "eu"
+    elif semicolon or any(re.search(r"\d,\d", v) and not to_decimal(v)[1] for v in strs):
         mark = ","
     else:
         mark = "." if any(to_decimal(v)[1] and (_COMMAS.search(v) or re.search(r"\d\.(\d{1,2}|\d{4,})(?!\d)", v))
@@ -134,21 +152,28 @@ def column_rules(region_cur: str | None, values, semicolon: bool = False, percen
     return (False if unclear else region_cur or next(iter(marked), None)), mark, pts
 
 
+def _body(s: str) -> str:
+    """The digits of a text value: no currency, brackets, trailing minus or sign."""
+    s = _MARK.sub("", s).strip()
+    s = s[1:-1].strip() if s.startswith("(") and s.endswith(")") else s
+    return (s[:-1] if s.endswith("-") else s).strip().lstrip("+-").strip()
+
+
 def to_decimal(raw, currency=None, mark: str | None = ".", pts: bool = False) -> tuple[Decimal | None, bool]:
     """(value, ok). None/blank -> (None, True). Invalid -> (None, False): unparseable; ',' other than in
     thousands groups of three ('1,5', '1.234,56', '1 234'); '1.100' unless ``mark`` is '.'; '1,100' if it is ',';
     beyond Excel's range or (unless a float) its 15 significant digits; or marked with a currency other than
-    ``currency`` (see ``column_rules``; False: no value of the column is valid)."""
+    ``currency`` (see ``column_rules``; False: no value of the column is valid). ``mark`` 'eu': a column of
+    decimal commas ('545.210,75'), where any other writing is invalid."""
     if raw is None or isinstance(raw, float) and raw != raw:
         return None, True
-    if isinstance(raw, bool) or currency is False and str(raw).strip().lower() not in (
-            "", "null", "none", "n/a", "na", "-", "\u2014"):
+    if isinstance(raw, bool) or currency is False and str(raw).strip().lower() not in _BLANKS:
         return None, False
     if isinstance(raw, (int, float)):
         v = Decimal(repr(raw)) if isinstance(raw, float) else Decimal(raw)
     else:
         s = str(raw).strip()
-        if s == "" or s.lower() in ("null", "none", "n/a", "na", "-", "\u2014"):
+        if s.lower() in _BLANKS:
             return None, True
         marks = _marks(s)
         if len(marks) > 1 or (marks and currency and marks != {currency}):
@@ -163,7 +188,11 @@ def to_decimal(raw, currency=None, mark: str | None = ".", pts: bool = False) ->
         pct = s.endswith("%")
         if pct:
             s = s[:-1].strip()
-        if (mark != "." and _DOTS.fullmatch(s)) or (mark == "," and _COMMAS.fullmatch(s)) or \
+        if mark == "eu":
+            if not _EU.fullmatch(s.lstrip("+-")):
+                return None, False
+            s = s.replace(".", "").replace(",", ".")
+        elif (mark != "." and _DOTS.fullmatch(s)) or (mark == "," and _COMMAS.fullmatch(s)) or \
                 ("," in s and not _GROUPS.fullmatch(s)):
             return None, False
         if not re.fullmatch(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?", s.replace(",", ""), re.A | re.I):  # ASCII only
@@ -220,16 +249,37 @@ _NOISE = re.compile(r"(?:fy|cy|q[1-4]|h[12])?(?:19|20)?\d\d|fy|cy|" + "|".join(_
                     r"|thousands?|millions?|billions?|000s?|k|m|mn|bn|in|of|the")
 
 
-def same_header(a, b) -> bool:
+_YEAR_VALUE = re.compile(r"(?:fy|cy)? ?'?(?:19|20)\d\d(?:[-/_](?:19|20)?\d\d)?", re.I)
+
+
+def period_columns(recs) -> dict[str, list[str]]:
+    """Columns whose every value is a year ('2026', 'FY2026', '2025-26'): column -> the years they name."""
+    out = {}
+    for c in {c for _l, r in recs for c in r}:
+        vals = [str(r.get(c)).strip() for _l, r in recs if str(r.get(c) or "").strip()]
+        if vals and all(_YEAR_VALUE.fullmatch(v) for v in vals):
+            out[c] = sorted({y for v in vals for y in years_named(v)})
+    return out
+
+
+def source_years(names, recs) -> list[str]:
+    """The periods a re-read source says it is for: years in its file or table name, in its year columns and in
+    its headers ('Actual 2026'); none if it says nothing."""
+    return sorted({y for n in names for y in years_named(n, file=True)} | {
+        y for ys in period_columns(recs).values() for y in ys} | {
+        y for c in {c for _l, r in recs for c in r} for y in years_named(c)})
+
+
+def same_header(a, b, kin: bool = True) -> bool:
     """Whether two headers name the same thing, read here and not with the matcher's rules: equal words once case,
-    accents, punctuation, plurals, years, period marks, currency and scale are left out, or words of one kind
-    ('Amount' / 'Balance'). Headers with no words left (a bare 'FY2025') say nothing against each other."""
+    accents, punctuation, plurals, years, period marks, currency and scale are left out, or (``kin``) words of one
+    kind ('Amount' / 'Balance'). Headers with no words left (a bare 'FY2025') say nothing against each other."""
     def words(t):
         t = unicodedata.normalize("NFKD", str(t or "")).encode("ascii", "ignore").decode().casefold()
         return " ".join(re.sub(r"ies$", "y", w) if w.endswith("ies") else w[:-1] if len(w) > 3 and w.endswith("s")
                         and not w.endswith("ss") else w for w in re.findall(r"[a-z0-9]+", t) if not _NOISE.fullmatch(w))
     wa, wb = words(a), words(b)
-    return wa == wb or any(wa in k and wb in k for k in _KIN)
+    return wa == wb or kin and any(wa in k and wb in k for k in _KIN)
 
 
 def key_text(v, year: str | None = None, start: int = 1) -> str | None:

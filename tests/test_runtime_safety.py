@@ -695,3 +695,54 @@ def test_diff_shows_every_formula_with_its_equals_sign(tmp_path):
     got = {c["cell"]: (c["change"], c.get("old"), c.get("new")) for c in api.diff(a, b)["cells"]}
     assert got == {"S!B1": ("modified", "=A1*2", "=A1*3"), "S!C1": ("removed", "=A1+1", None),
                    "S!D1": ("added", None, "=A1-1")}
+
+
+def _two_input_fields(d: Path):
+    (d / "ref.xlsx").write_bytes(_book({"A1": "Account", "B1": "Jan", "C1": "Feb", "A2": "Cash", "B2": 5, "C2": 6,
+                                        "A3": "Bank", "B3": 7, "C3": 8, "A4": "Total", "B4": "=SUM(B2:B3)",
+                                        "C4": "=SUM(C2:C3)"}, {"B4": "12", "C4": "14"}))
+    bp = d / "bp.ixl"
+    reg = api.learn(d / "ref.xlsx", out=bp).blueprint.regions[0]
+    return bp, reg.id, [f.id for f in reg.fields if f.role == "input"]
+
+
+def test_one_source_column_cannot_feed_two_fields_of_a_region(tmp_path):
+    bp, rid, (jan, feb) = _two_input_fields(tmp_path)
+    with pytest.raises(InvalidInputError, match="feeds one field"):
+        api.amend(bp, {"field_bindings": {rid: {jan: "Amount", feb: "Amount"}}})
+    api.amend(bp, {"field_bindings": {rid: {jan: "Amount"}}})
+    h = _sha(bp)
+    with pytest.raises(InvalidInputError, match="feeds one field"):        # also across two amendments
+        api.amend(bp, {"field_bindings": {rid: {feb: "Amount"}}})
+    assert _sha(bp) == h
+
+
+def test_a_bound_column_cannot_also_be_ignored(tmp_path):
+    bp, rid, (jan, _feb) = _two_input_fields(tmp_path)
+    for ign in ({"*": ["Amount"]}, {"tb": ["Amount"]}):
+        with pytest.raises(InvalidInputError, match="also in ignore_columns"):
+            api.amend(bp, {"field_bindings": {rid: {jan: "Amount"}}, "ignore_columns": ign})
+    api.amend(bp, {"field_bindings": {rid: {jan: "Amount"}}, "table_bindings": {rid: "tb"},
+                   "ignore_columns": {"budget": ["Amount"]}})              # another table's column: no conflict
+    with pytest.raises(InvalidInputError, match="also in ignore_columns"):
+        api.amend(bp, {"ignore_columns": {"tb": ["Amount"]}})
+
+
+def test_a_key_cannot_be_both_aliased_and_ignored(tmp_path):
+    bp, _rid, _f = _two_input_fields(tmp_path)
+    with pytest.raises(InvalidInputError, match="also in ignore_keys"):
+        api.amend(bp, {"aliases": {"*": {"Office Rent": "Rent"}}, "ignore_keys": ["office rent"]})
+
+
+def test_a_misspelt_region_or_field_in_any_rule_is_refused(tmp_path):
+    bp, rid, (jan, _feb) = _two_input_fields(tmp_path)
+    h = _sha(bp)
+    for rules in ({"table_bindings": {"nope": "tb"}}, {"key_fields": {"nope": ["key"]}},
+                  {"key_fields": {rid: ["kee"]}}, {"field_bindings": {"nope": {jan: "A"}}},
+                  {"field_bindings": {rid: {jan + "x": "A"}}}, {"historical": {f"{rid}:nope": {"policy": "retain"}}},
+                  {"historical": {f"{rid}:{jan}": {"policy": "retain"}}},          # not a historical field
+                  {"role_overrides": {"S!Z99": "assumption"}}):
+        with pytest.raises(InvalidInputError):
+            api.amend(bp, rules)
+    assert _sha(bp) == h
+    api.amend(bp, {"key_fields": {rid: ["key"]}, "field_bindings": {rid: {jan: "A"}}, "table_bindings": {rid: "tb"}})

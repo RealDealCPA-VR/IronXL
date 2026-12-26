@@ -72,6 +72,12 @@ stay unchanged. `reclassify` approves records moving to another group (a departm
 region already has, in a region not laid out in group blocks. `sections` says which linked section (for example
 Revenue or Expenses) a new record goes into when several could take it.
 
+Rules that contradict each other are refused: one source column bound to two fields of a region, a column both
+bound and ignored, a key both aliased and ignored. `table_bindings` names a table by its file name; next period's
+file, named the same apart from its years, months or quarters, is taken as the same table. A field's `null_policy`
+of `zero` or `default` also covers a field the data does not report at all (a year-to-date file into a full-year
+workbook), provided no column of the data could be that field; the verifier re-reads the data to check that.
+
 ## CLI
 
 `python -m ironxl ...` runs the same command.

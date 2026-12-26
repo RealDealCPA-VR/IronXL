@@ -9,6 +9,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -134,10 +135,11 @@ def _csv(p: Path, raw: bytes, digest: str, delim: str | None) -> Table:
     rows = list(reader)
     if not rows:
         raise InvalidInputError(f"{p.name}: empty data file")
-    header = _columns(p, rows[0], rows[1:])
+    h = _csv_header_row(rows)
+    header = _columns(p, rows[h], rows[h + 1:])
     t = Table(p.stem, str(p), header, sha256=digest, format="csv" if delim != "\t" else "tsv",
               decimal_comma=delim == ";")
-    for i, r in enumerate(rows[1:], start=2):
+    for i, r in enumerate(rows[h + 1:], start=h + 2):
         if not any(cell.strip() for cell in r):
             continue
         rec = {}
@@ -151,6 +153,21 @@ def _csv(p: Path, raw: bytes, digest: str, delim: str | None) -> Table:
         t.rows.append(rec)
         t.lines.append(i)
     return t
+
+
+def _csv_header_row(rows: list[list[str]]) -> int:
+    """Title lines above the header ('ACME LTD', 'Trial balance as at 31/12/2026', blank lines: one text at most
+    each) are not the header: it is the first row of two or more names, none a number, as wide as the rows below."""
+    def filled(r):
+        return [v.strip() for v in r if v.strip()]
+    h = next((i for i, r in enumerate(rows) if len(filled(r)) > 1), None)
+    if not h or not any(filled(r) for r in rows[:h]):
+        return 0
+    below = [r for r in rows[h + 1:] if filled(r)]
+    number = re.compile(r"[-+(]?[$€£¥]?\d[\d.,\s]*\)?-?%?")
+    names = filled(rows[h])
+    return h if below and all(len(r) <= len(rows[h]) for r in below) and all(
+        not number.fullmatch(v) or re.fullmatch(r"(?:19|20)\d\d", v) for v in names) else 0
 
 
 def _json(p: Path, raw: bytes, digest: str) -> list[Table]:
